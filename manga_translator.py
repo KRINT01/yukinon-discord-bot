@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.10"
+MANGA_TRANSLATOR_VERSION = "v17.11"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Bundle 2 dynamic parallel hedge: faster 15s recovery on typical 2-4p X threads, patient 25s on 5-12p batches
@@ -422,10 +422,19 @@ def _is_valid_target_script(tr_text: str, src_text: str, target_lang_name: str) 
         if _SOURCE_EAST_ASIAN_REGEX.search(cleaned):
             return False
         if not THAI_CHAR_REGEX.search(cleaned) and _SOURCE_EAST_ASIAN_REGEX.search(src_text or ""):
-            # Permit English word renderings strictly when source is Katakana-only (no Hiragana/Kanji prose)
-            has_jp_prose = bool(_HIRAGANA_OR_KANJI_REGEX.search(src_text or ""))
-            has_katakana_src = bool(_KATAKANA_REGEX.search(src_text or ""))
-            if has_jp_prose or not (has_katakana_src and re.search(r"[A-Za-z]", cleaned)):
+            # Permit English word renderings when source is Katakana-only OR a short Katakana-dominant
+            # compound term (<= 3 Kanji/Hiragana chars and Katakana >= 2x prose, e.g. `半人工レリック「スート:ハート」`)
+            # so Stage 1/2 English technical labels are NEVER mangled by Google Translate NMT!
+            s_src = src_text or ""
+            hira_cnt = len(re.findall(r"[\u3040-\u309F]", s_src))
+            kanji_cnt = len(re.findall(r"[\u4E00-\u9FFF]", s_src))
+            katakana_cnt = len(_KATAKANA_REGEX.findall(s_src))
+            is_katakana_dominant = (
+                katakana_cnt > 0
+                and hira_cnt == 0
+                and (kanji_cnt == 0 or (kanji_cnt <= 3 and katakana_cnt >= max(4, kanji_cnt * 2)))
+            )
+            if not (is_katakana_dominant and re.search(r"[A-Za-z]", cleaned)):
                 return False
     elif target_lang_name.lower() == "english":
         if not re.search(r"[A-Za-z]", cleaned) and _SOURCE_EAST_ASIAN_REGEX.search(src_text or ""):
@@ -956,8 +965,11 @@ async def _polish_single_chunk_gemma_async(
             "- แปลและเกลาทุกช่องให้เป็นภาษาไทยธรรมชาติ ลื่นไหล สะกดถูกต้อง 100% (ไม่มีคำสะกดผิด ไม่มีสระ/วรรณยุกต์สลับตำแหน่ง)\n"
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อภาษาอังกฤษอยู่แล้ว (เช่น `Kairi Yui`, `Iwato Pharmaceutical`, `OK`, `HP`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
-            "- คำคาตาคานะที่มาจากคำภาษาอังกฤษ (รวมถึงศัพท์เฉพาะ ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนม เช่น `レリック` = `Relic`, `レリクス` = `Relics`, `スート:ハート` = `Suit: Heart`, `ハートビート` = `Heartbeat`, `ブースト` = `Boost`, `レイピア` = `Rapier`, `マナアクセラレーション` = `Mana Acceleration`, `マナリザレクション` = `Mana Resurrection`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่าน (phonetic English word) อย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์ ป้ายหัวข้อ และทุกหน้า ห้ามแปลตรงตัวตามพจนานุกรมไทยเด็ดขาด (ห้ามแปลเป็น `ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) และห้ามเขียนปนกับคำทับศัพท์ไทย (`รีลิกส์`)\n"
-            "- ส่วนคำที่เป็นอักษรคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `生気循環` = `วัฏจักรชีวะ`, `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทาน/คำพูดญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่า/คำคันจิเป็นภาษาอังกฤษ\n"
+            "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
+            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงในคาตาคานะ (ดูจากบริบทเช่น `ノットの名付け親にして彼を弟のように`, `カイリ`, หรือชื่อคนในช่องสิ่งที่ชอบ) ให้ทับศัพท์เสียงอ่านภาษาไทยให้สม่ำเสมอทุกช่องและทุกหน้า (เช่น `ノット` = `น็อต`, `カイリ` = `ไคริ`, `結衣` = `ยุย` หรือ `ยุอิ` อย่างใดอย่างหนึ่งให้เหมือนกันทั้งหมด) ห้ามแปลชื่อตัวละครเป็นคำศัพท์อังกฤษธรรมดาอย่าง `Not` เด็ดขาด\n"
+            "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษ (เช่น `レリック` = `Relic`, `レリクス` = `Relics`, `スート:ハート` = `Suit: Heart`, `ハートビート` = `Heartbeat`, `ブースト` = `Boost`, `レイピア` = `Rapier`, `マナアクセラレーション` = `Mana Acceleration`, `マナリザレクション` = `Mana Resurrection`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่านอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า สำหรับคำผสมคันจิ+คาตาคานะ (เช่น `半人工レリック「スート:ハート」` หรือแม้ OCR เพี้ยนเป็น `半人エレリック「スーツ:ハート」`) ให้แปลส่วนคันจิเป็นไทยและคงศัพท์คาตาคานะเป็นอังกฤษ (`Relic กึ่งเทียม \"Suit: Heart\"`) ห้ามแปลตรงตัวตามพจนานุกรมไทย (`ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) และห้ามเขียนปนกับ `รีลิกส์`\n"
+            "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `生気循環` = `วัฏจักรชีวะ`, `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
+            "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
             "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละคร (ตัวละครหญิง/แต่งหญิงใช้ `ค่ะ`/`คะ`/`นะคะ`/`นะ` ตัวเอกชายพูดกับเพื่อนสนิทใช้ภาษาเป็นกันเอง)\n"
             "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้คงตาม Series context / เสียงอ่านทางการหรือเสียงคานะญี่ปุ่นที่ถูกต้อง (เช่น `あおい` = `อาโออิ`, `せな` = `เซนะ`, `なつき` = `นัตสึกิ`) หรือ Romaji ให้สม่ำเสมอ ห้ามแปลชื่อเฉพาะตรงตัว\n"
@@ -1133,31 +1145,43 @@ async def _polish_manga_translations_gemma_async(
     num_pages = len(batch_results)
     chunks = _split_polish_pages_into_chunks(compact_pages, max_bubbles_per_chunk=22)
     total_chunks = len(chunks)
-    # Build compact cross-chunk Katakana->English terminology anchor from Stage 1 drafts
+    # Build compact cross-chunk terminology & character-name anchor from Stage 1 drafts
+    # so parallel Stage 2 chunks keep every technical term AND character name spelling 100% consistent!
     term_pairs: list[str] = []
+    name_pairs: list[str] = []
     seen_terms: set[str] = set()
+    seen_names: set[str] = set()
     for b in flat_bubbles:
         s_t = (b.get("source_text") or "").strip()
         d_t = (b.get("_raw_translated_text") or b.get("translated_text") or "").strip()
-        if (
-            s_t
-            and d_t
-            and len(s_t) <= 32
-            and len(d_t) <= 40
-            and _KATAKANA_REGEX.search(s_t)
+        spk_l = (b.get("speaker_or_note") or "").lower()
+        if not (s_t and d_t and len(s_t) <= 32 and len(d_t) <= 40):
+            continue
+        is_name_like = any(k in spk_l for k in ("name", "ชื่อ", "character", "ฟูริคานะ", "furigana"))
+        if is_name_like and len(s_t) <= 16:
+            nk = s_t.lower()
+            if nk not in seen_names and len(name_pairs) < 8:
+                seen_names.add(nk)
+                name_pairs.append(f"{s_t}={d_t}")
+        elif (
+            _KATAKANA_REGEX.search(s_t)
             and not _HIRAGANA_OR_KANJI_REGEX.search(s_t)
             and re.search(r"[A-Za-z]", d_t)
         ):
             tk = s_t.lower()
-            if tk not in seen_terms:
+            if tk not in seen_terms and len(term_pairs) < 12:
                 seen_terms.add(tk)
                 term_pairs.append(f"{s_t}={d_t}")
-                if len(term_pairs) >= 12:
-                    break
-    overview_base = " | ".join(overview_lines)
+
+    extra_notes: list[str] = []
+    if name_pairs:
+        extra_notes.append("Consistent character names: " + ", ".join(name_pairs))
     if term_pairs:
-        glossary_note = "Consistent Katakana->English terms across all pages: " + ", ".join(term_pairs)
-        story_overview = f"{overview_base} || {glossary_note}" if overview_base else glossary_note
+        extra_notes.append("Consistent Katakana->English terms: " + ", ".join(term_pairs))
+    overview_base = " | ".join(overview_lines)
+    if extra_notes:
+        glossary_block = " | ".join(extra_notes)
+        story_overview = f"{overview_base} || {glossary_block}" if overview_base else glossary_block
     else:
         story_overview = overview_base
 
@@ -1254,7 +1278,13 @@ async def _polish_manga_translations_gemma_async(
             except Exception:
                 continue
         if rescued:
-            api_log(f"MangaPolish [req={req_id}] -> NMT emergency rescue fixed {rescued}/{len(still_broken)} bubble(s)")
+            sample_dbg = "; ".join(
+                f"{(x.get('source_text') or '')[:24]}->{((x.get('translated_text') or ''))[:24]}"
+                for x in still_broken[:3]
+            )
+            api_log(
+                f"MangaPolish [req={req_id}] -> NMT emergency rescue fixed {rescued}/{len(still_broken)} bubble(s) [{sample_dbg}]"
+            )
 
     updated_summaries = 0
     polished_batch: list[tuple[list[dict], str]] = []
@@ -1753,14 +1783,11 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
         "If a single badge mixes Japanese + English (e.g. `浬 結衣 Kairi Yui`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
-        " - KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD (NEVER LITERAL DICTIONARY THAI): For Katakana words derived from English "
-        "(including in-world terms, titles, codenames, weapons, skills, and technical terms like `レリック` -> `Relic`, `レリクス` -> `Relics`, "
-        "`スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `ブースト` -> `Boost`, `レイピア` -> `Rapier`, "
-        "`マナアクセラレーション` -> `Mana Acceleration`, `マナリザレクション` -> `Mana Resurrection`), ALWAYS render them as their phonetic English word "
-        "consistently across EVERY banner, label, and paragraph on ALL pages! NEVER translate Katakana words literally into Thai dictionary meanings "
-        "(e.g. NEVER `ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) and NEVER mix English (`Relic`) with Thai transliteration (`รีลิกส์`).\n"
-        " - NATIVE KANJI TERMS -> NATURAL THAI: For native Japanese Kanji skill/concept/header names (e.g. `生気循環`, `基本情報`, `固有武器`, `必殺技`), "
-        "translate them into natural Thai (e.g. `วัฏจักรชีวะ`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
+        " - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
+        "   * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it in CONSISTENT Thai phonetic spelling (e.g. `ノット` -> `น็อต`, `カイリ` -> `ไคริ`) across EVERY bubble and page — NEVER turn a character's name into an English dictionary word like `Not`!\n"
+        "   * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `ブースト` -> `Boost`, `レイピア` -> `Rapier`, `マナアクセラレーション` -> `Mana Acceleration`, `マナリザレクション` -> `Mana Resurrection`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds like `半人工レリック「スート:ハート」`, translate the Kanji prefix into Thai and keep the Katakana terms in English (`Relic กึ่งเทียม \"Suit: Heart\"`). NEVER translate these literally into Thai dictionary meanings (`ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) and NEVER mix with `รีลิกส์`.\n"
+        "   * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`生気循環`, `基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `วัฏจักรชีวะ`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
+        " - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
     )
 
 
