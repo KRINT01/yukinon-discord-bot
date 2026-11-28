@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.11"
+MANGA_TRANSLATOR_VERSION = "v17.12"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Bundle 2 dynamic parallel hedge: faster 15s recovery on typical 2-4p X threads, patient 25s on 5-12p batches
@@ -437,6 +437,8 @@ def _is_valid_target_script(tr_text: str, src_text: str, target_lang_name: str) 
             if not (is_katakana_dominant and re.search(r"[A-Za-z]", cleaned)):
                 return False
     elif target_lang_name.lower() == "english":
+        if _SOURCE_EAST_ASIAN_REGEX.search(raw_tr):
+            return False
         if not re.search(r"[A-Za-z]", cleaned) and _SOURCE_EAST_ASIAN_REGEX.search(src_text or ""):
             return False
     return True
@@ -980,6 +982,8 @@ async def _polish_single_chunk_gemma_async(
         lang_guidance = (
             f"- Proofread and polish every bubble into natural, idiomatic, accurately spelled {target_lang_name} manga dialogue.\n"
             f"- Use ONLY pure {target_lang_name} script and standard ASCII punctuation (`...`, `~`, `-`, `!`, `?`, `\"`, `'`) — convert Japanese brackets `「」『』` to standard quotes `\"...\"`, with no emojis or heart/music symbols.\n"
+            "- Keep character names (including Katakana names inferred from page context, e.g. `ノット` -> `Knot`/`Nott` instead of common word `Not`) and in-world technical/system/weapon/skill terms (`Relic`/`Relics`, `Suit: Heart`, `Heartbeat`, `Rapier`) consistent across EVERY banner, label, and page.\n"
+            "- Respect visual cues in `spk` strictly: if `spk` describes a detail zoom/crop (e.g. `Detail: chest/bust close-up`, `Detail: right eye`), translate short ambiguous words (`デカい`, `小さい`) to match what is actually shown (e.g. `Huge` / `Large`, NEVER `Tall` for a bust close-up!).\n"
             "- Keep section banners, table labels, and expression tags concise (1-3 words) so they fit cleanly inside compact label boxes.\n"
             "- Preserve Japanese honorifics directly attached with a hyphen (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).\n"
             "- If `src` has a minor OCR typo or `draft` is truncated/mistranslated, infer the true meaning from surrounding dialogue and complete it cleanly.\n"
@@ -1314,7 +1318,7 @@ def _normalize_and_validate_bubbles(
     target_lang_name: str = "",
 ) -> list[dict]:
     valid = []
-    preserve_english_only = bool(target_lang_name and target_lang_name.lower() != "english")
+    preserve_english_only = bool(target_lang_name)
 
     for idx, item in enumerate(raw_bubbles, 1):
         if not isinstance(item, dict):
@@ -1331,8 +1335,8 @@ def _normalize_and_validate_bubbles(
             or ""
         ).strip()
 
-        # When translating to a non-English target (e.g. Thai), keep standalone pure-English/Latin
-        # banners, names, and unit labels (e.g. `Character Profile`, `Kairi Yui`, `170cm`) untouched on the image!
+        # Keep standalone pure-English/Latin banners, names, and unit labels (e.g. `Character Profile`,
+        # `Kairi Yui`, `170cm`) untouched on the image instead of erasing & re-drawing original English typography!
         if preserve_english_only and _is_pure_english_or_latin_source(_tmp_src):
             continue
 
@@ -1777,7 +1781,16 @@ async def _invoke_manga_batch_single_model(
 
 def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
     if target_lang_name.lower() == "english":
-        return ""
+        return (
+            " - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
+            "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
+            "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
+            "If a single badge mixes Japanese + English (e.g. `浬 結衣 Kairi Yui`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
+            " - CONTEXT-AWARE KATAKANA NAMES & TERMS (READ THE WHOLE PAGE/SHEET FIRST!):\n"
+            "   * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it consistently as a proper name (e.g. `Knot`/`Nott`, `Kairi`) across EVERY bubble and page — NEVER turn a character's name into an unrelated common word like `Not`!\n"
+            "   * TECHNICAL / IN-WORLD TERMS: Keep Katakana technical/system/form/weapon/skill terms (`レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `レイピア` -> `Rapier`) consistent across EVERY banner, label, and paragraph on ALL pages.\n"
+            " - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
+        )
     return (
         " - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
         "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
