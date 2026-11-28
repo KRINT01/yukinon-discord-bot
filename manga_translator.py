@@ -49,12 +49,12 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.12"
+MANGA_TRANSLATOR_VERSION = "v17.13"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
-# Bundle 2 dynamic parallel hedge: faster 15s recovery on typical 2-4p X threads, patient 25s on 5-12p batches
-MANGA_BATCH_HEDGE_DELAY_SMALL_SEC = 15.0
-MANGA_BATCH_HEDGE_DELAY_LARGE_SEC = 25.0
+# Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
+MANGA_BATCH_HEDGE_DELAY_SMALL_SEC = 22.0
+MANGA_BATCH_HEDGE_DELAY_LARGE_SEC = 32.0
 
 # Batch 3: Adaptive Stage 2 polish threshold & disk-backed /tmp streaming root
 MAX_ADAPTIVE_SKIP_POLISH_BUBBLES = 4

@@ -8,6 +8,7 @@ from config import (
     HTTPS,
     GEMINI_API_KEY,
     GEMINI_HEAVY_MODEL,
+    GEMINI_CODE_FLASH_MODEL,
     GEMINI_SEARCH_MODEL,
     GEMINI_FALLBACK_MODEL,
     GEMINI_PREVIEW_MODEL,
@@ -39,10 +40,11 @@ from tools import (
 )
 
 GEMINI_MODEL_HINT_REGEX = re.compile(r"models/([a-zA-Z0-9._-]+)")
-# Allow `gemini-3-flash-preview` while excluding legacy 1.5/2.0/2.5/omni/latest aliases and non-text endpoints
+# Allow `gemini-3.8-flash` (Free Tier coding + free context caching) & `gemini-3-flash-preview`
+# while excluding legacy 1.5/2.0/2.5/3.7/omni/latest aliases and non-text endpoints
 GEMINI_EXCLUDED_SUBSTRINGS = (
     "image", "tts", "audio", "live", "embedding", "aqa", "bison", "gecko",
-    "decision", "hydrogen", "omni", "2.5", "2.0", "1.5", "latest", "3.7", "3.8"
+    "decision", "hydrogen", "omni", "2.5", "2.0", "1.5", "latest", "3.7"
 )
 
 GROQ_EXCLUDED_SUBSTRINGS = (
@@ -767,12 +769,14 @@ async def _discover_active_gemini_flash_model(force_remote: bool = False) -> lis
     2. `gemini-3.1-flash-lite`
     3. `gemini-3-flash-preview`
     4. `gemini-3.6-flash`
+    5. `gemini-3.8-flash` (also prioritized directly via `preferred_models` for coding/complex tasks)
     """
     preferred_seed = [
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
         "gemini-3.6-flash",
+        GEMINI_CODE_FLASH_MODEL,
         GEMINI_SEARCH_MODEL,
         GEMINI_FALLBACK_MODEL,
         GEMINI_PREVIEW_MODEL,
@@ -1309,6 +1313,8 @@ async def call_cloudflare_gemma_chat(
                     continue
                 elif resp.status == 429:
                     _CF_GEMMA_COOLDOWN_UNTIL = time.time() + 300.0
+                elif resp.status >= 500:
+                    _CF_GEMMA_COOLDOWN_UNTIL = time.time() + 60.0
                 api_log(f"Cloudflare ({purpose}) -> {CF_VISION_MODEL} HTTP {resp.status} ({elapsed:.2f}s)")
                 return ""
         except asyncio.CancelledError:
@@ -1353,14 +1359,15 @@ async def _call_cf_gemma_hedged_with_groq(
     tool_ctx: ToolExecutionContext | None = None,
     hedge_with_cf_fast: bool = True,
     allow_groq_hedge_fallback: bool = True,
+    prefer_groq_hedge: bool = False,
 ) -> str:
     """
     Runs Cloudflare Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`) with a parallel backup hedge if it
     exceeds `hedge_delay_sec`:
-    - Prioritizes `CF_CHAT_FAST_MODEL` (`@cf/zai-org/glm-4.7-flash`) ahead of Groq `openai/gpt-oss-20b`
-      across ALL Path B (manga + non-manga) and Path C turns.
-    - Falls back to hedging with Groq only if `CF_CHAT_FAST_MODEL` is cooled down / unavailable
-      AND `allow_groq_hedge_fallback=True`.
+    - When `prefer_groq_hedge=True` (short casual turns), races fast ~0.4s Groq `openai/gpt-oss-20b`
+      first to conserve Cloudflare Neurons (avoids 36.4K output N/M on `glm-4.7-flash`).
+    - Otherwise prioritizes `CF_CHAT_FAST_MODEL` (`@cf/zai-org/glm-4.7-flash`), falling back to
+      Groq when `allow_groq_hedge_fallback=True`.
     """
     cf_available = bool(CF_ACCOUNT_ID and CF_API_TOKEN and time.time() >= _CF_GEMMA_COOLDOWN_UNTIL)
     if not cf_available:
@@ -1399,7 +1406,13 @@ async def _call_cf_gemma_hedged_with_groq(
         except Exception:
             return ""
 
-    if can_cf_fast_hedge:
+    use_groq_first = bool(prefer_groq_hedge and can_groq_hedge)
+    if use_groq_first or not can_cf_fast_hedge:
+        api_log(f"Hedge ({purpose}) -> CF >{hedge_delay_sec:.1f}s; racing Groq backup in parallel")
+        backup_task = asyncio.create_task(
+            _run_fast_groq_hedge(messages, temperature=temperature, purpose=f"{purpose}-Hedge")
+        )
+    else:
         api_log(f"Hedge ({purpose}) -> CF >{hedge_delay_sec:.1f}s; racing {CF_CHAT_FAST_MODEL} in parallel")
         backup_task = asyncio.create_task(
             call_cloudflare_gpt_oss(
@@ -1409,11 +1422,6 @@ async def _call_cf_gemma_hedged_with_groq(
                 is_coding=False,
                 purpose=f"{purpose}-Hedge",
             )
-        )
-    else:
-        api_log(f"Hedge ({purpose}) -> CF >{hedge_delay_sec:.1f}s; racing Groq backup in parallel")
-        backup_task = asyncio.create_task(
-            _run_fast_groq_hedge(messages, temperature=temperature, purpose=f"{purpose}-Hedge")
         )
     tasks = {cf_task, backup_task}
     try:
@@ -1920,8 +1928,9 @@ async def call_groq_multi_image_vision(
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
-    # Cap multi-image payload to 5 frames on Groq to stay safely within free-tier TPM/request limits
-    batch_slice = encoded_images[:5]
+    # Cap multi-image payload to 2 frames & <=2048 output tokens on Groq to stay safely inside its 8,000 TPM ceiling
+    batch_slice = encoded_images[:2]
+    max_tokens = min(int(max_tokens), 2048)
     user_content: list[dict] = []
     for idx, (b64_img, mime_type, fname) in enumerate(batch_slice, 1):
         user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_img}"}})
@@ -1990,7 +1999,8 @@ async def call_groq_chat(
 
     tool_schemas = _get_tools_for_ctx(tool_ctx, OPENAI_TOOLS_BY_MODE)
     is_voice = ("voice" in (purpose or "").lower())
-    token_budget = 6000 if is_coding else 4800
+    # Groq free-tier 8,000 TPM counts input + reasoning + output together; keep input <= 3,800 so replies don't 429/413
+    token_budget = 3800 if is_coding else 3600
     adapted_msgs = _adapt_messages_for_oss_fallback(
         messages, groq_model, has_tools=bool(tool_schemas), is_coding=is_coding, is_voice=is_voice
     )
@@ -2014,11 +2024,11 @@ async def call_groq_chat(
             "model": groq_model,
             "messages": work_msgs,
             "temperature": temperature,
-            "max_tokens": 8192 if is_coding else 2048,
+            "max_tokens": 3800 if is_coding else 2048,
         }
         if "gpt-oss" in groq_model:
             if is_coding:
-                groq_payload["reasoning_effort"] = "high" if "120b" in groq_model else "medium"
+                groq_payload["reasoning_effort"] = "medium"
             else:
                 groq_payload["reasoning_effort"] = "low"
         if allow_tools_now:
@@ -2085,6 +2095,8 @@ async def call_groq_chat(
                     continue
                 if resp.status == 429:
                     _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 60.0
+                elif resp.status == 413:
+                    _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 30.0
                 elif resp.status == 404:
                     _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 3600.0
                     await discover_available_groq_models(force_refresh=True)
@@ -2223,6 +2235,105 @@ async def call_openrouter_multi_image_manga_batch(
             f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} HTTP {status} "
             f"({elapsed:.2f}s): {body_text[:140]}"
         )
+        return ""
+
+    return ""
+
+
+async def call_openrouter_multi_image_vision(
+    encoded_images: list[tuple[str, str, str]],
+    batch_prompt: str,
+    timeout_sec: float = 45.0,
+    max_tokens: int = 3072,
+    purpose: str = "MultiImageOpenRouter",
+) -> str:
+    """
+    General multi-image OCR/Vision fallback via OpenRouter (`nvidia/nemotron-3.5-super-vl:free`,
+    1M context) used ahead of Cloudflare `@cf/qwen/qwen3.8-27b` (~291K output Neurons/M) to
+    protect Cloudflare's 10,000 Neurons/day budget during Google AI Studio outages.
+    """
+    if not encoded_images or not OPENROUTER_API_KEY or not OPENROUTER_MANGA_MODEL:
+        return ""
+    if time.time() < getattr(state, "openrouter_manga_cooldown_until", 0.0):
+        return ""
+
+    or_host = "openrouter." + "ai"
+    or_url = f"{HTTPS}{or_host}/api/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {OPENROUTER_API_KEY}",
+        "Content-Type": "application/json",
+        "HTTP-Referer": "https://yukinon-bot.local",
+        "X-Title": "Yukinon Discord Bot",
+    }
+
+    user_content: list[dict] = []
+    for idx, (b64_img, mime_type, fname) in enumerate(encoded_images, 1):
+        user_content.append({
+            "type": "image_url",
+            "image_url": {"url": f"data:{mime_type};base64,{b64_img}"},
+        })
+        user_content.append({"type": "text", "text": f"[Above: Image {idx}/{len(encoded_images)} (`{fname}`)]"})
+    user_content.append({"type": "text", "text": batch_prompt})
+
+    payload: dict = {
+        "model": OPENROUTER_MANGA_MODEL,
+        "messages": [{"role": "user", "content": user_content}],
+        "temperature": 0.1,
+        "max_tokens": int(max_tokens),
+        "reasoning": {"effort": "low", "exclude": True},
+    }
+
+    session = get_http_session()
+    for attempt in range(2):
+        t0 = time.monotonic()
+        try:
+            async with session.post(
+                or_url, headers=headers, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
+            ) as resp:
+                status = resp.status
+                body_text = await resp.text()
+                elapsed = time.monotonic() - t0
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            state.openrouter_manga_cooldown_until = time.time() + 60.0
+            api_log(
+                f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} failed "
+                f"({type(e).__name__}, {time.monotonic() - t0:.2f}s)"
+            )
+            return ""
+
+        if status == 200:
+            try:
+                data = json.loads(body_text)
+                choices = data.get("choices") or []
+                msg_obj = (choices[0].get("message") or {}) if choices else {}
+                raw_content = msg_obj.get("content") or ""
+                if isinstance(raw_content, list):
+                    raw_content = "".join(
+                        str(p.get("text") or "") for p in raw_content if isinstance(p, dict)
+                    )
+                content = _strip_model_thought_blocks(str(raw_content))
+            except Exception as e:
+                api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} parse error ({type(e).__name__})")
+                return ""
+            if content:
+                state.record_provider_call("openrouter")
+                api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} 200 OK ({elapsed:.2f}s)")
+                return content
+            return ""
+
+        if status == 400 and attempt == 0 and "reasoning" in payload:
+            payload.pop("reasoning", None)
+            continue
+
+        if status == 429:
+            state.openrouter_manga_cooldown_until = time.time() + 120.0
+        elif status in (401, 402, 403):
+            state.openrouter_manga_cooldown_until = time.time() + 1800.0
+        elif status >= 500:
+            state.openrouter_manga_cooldown_until = time.time() + 60.0
+        api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} HTTP {status} ({elapsed:.2f}s)")
         return ""
 
     return ""

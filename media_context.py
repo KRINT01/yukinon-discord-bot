@@ -50,6 +50,7 @@ from llm import (
     call_cloudflare_multi_image_vision_qwen,
     call_groq_vision_chat,
     call_groq_multi_image_vision,
+    call_openrouter_multi_image_vision,
     call_gemini_generate_content_self_healing,
     triage_image_with_decision_1,
     triage_pdf_with_decision_1,
@@ -295,7 +296,7 @@ async def extract_pdf_context_async(
     2) If `pypdf` detects a scanned/image-only PDF (`< 60` selectable chars) and the PDF fits
        within `MAX_NATIVE_INLINE_PDF_BYTES` (20 MB), triages it via Decision-1's native
        `document` block (`application/pdf`) and extracts full content via native Gemini PDF vision
-       (`gemini-3.5-flash-lite` or `gemini-4-hydrogen` for dense tables/diagrams).
+       (`gemini-3.5-flash-lite` or `gemini-4-hydrogen` / `gemini-3.8-flash` for dense tables/diagrams).
     Returns `(formatted_context_block, is_code_or_technical)`.
     """
     pypdf_text = await asyncio.to_thread(parse_pdf_bytes, raw_bytes, max_chars)
@@ -1084,7 +1085,7 @@ def _extract_native_discord_embeds_data(embeds: list[discord.Embed]) -> tuple[li
                 if clean_img and dkey not in seen_dedup_keys:
                     seen_dedup_keys.add(dkey)
                     image_urls.append(clean_img)
-                    break
+                break
 
         if parts:
             meta_blocks.append(f"[Discord Embed #{idx}]\n" + "\n".join(parts))
@@ -1367,42 +1368,42 @@ async def _search_saucenao_async(raw_bytes: bytes, filename: str) -> str:
                 return ""
             data = await resp.json(content_type=None)
 
-        results = data.get("results") or []
-        matches = []
-        for item in results:
-            hdr = item.get("header") or {}
-            sim = float(hdr.get("similarity") or 0.0)
-            if sim < 68.0:
-                continue
-            d = item.get("data") or {}
-            title = d.get("title") or d.get("source") or d.get("eng_name") or d.get("jp_name") or ""
-            part = d.get("part") or ""
-            author = d.get("member_name") or d.get("author") or d.get("creator") or ""
-            if isinstance(author, list):
-                author = ", ".join(str(x) for x in author)
-            characters = d.get("characters") or ""
-            material = d.get("material") or ""
-            pixiv_id = d.get("pixiv_id")
-            ext_urls = d.get("ext_urls") or []
-            if pixiv_id and not any("pixiv.net" in u for u in ext_urls):
-                ext_urls.insert(0, f"{HTTPS}www.pixiv.net/artworks/{pixiv_id}")
+            results = data.get("results") or []
+            matches = []
+            for item in results:
+                hdr = item.get("header") or {}
+                sim = float(hdr.get("similarity") or 0.0)
+                if sim < 68.0:
+                    continue
+                d = item.get("data") or {}
+                title = d.get("title") or d.get("source") or d.get("eng_name") or d.get("jp_name") or ""
+                part = d.get("part") or ""
+                author = d.get("member_name") or d.get("author") or d.get("creator") or ""
+                if isinstance(author, list):
+                    author = ", ".join(str(x) for x in author)
+                characters = d.get("characters") or ""
+                material = d.get("material") or ""
+                pixiv_id = d.get("pixiv_id")
+                ext_urls = d.get("ext_urls") or []
+                if pixiv_id and not any("pixiv.net" in u for u in ext_urls):
+                    ext_urls.insert(0, f"{HTTPS}www.pixiv.net/artworks/{pixiv_id}")
 
-            info_parts = [f"Similarity: {sim:.1f}%"]
-            if title:
-                info_parts.append(f"Title/Source: {title}{f' ({part})' if part else ''}")
-            if material:
-                info_parts.append(f"Series/Material: {material}")
-            if characters:
-                info_parts.append(f"Character(s): {characters}")
-            if author:
-                info_parts.append(f"Artist/Author: {author}")
-            if ext_urls:
-                info_parts.append(f"URLs: {' | '.join(ext_urls[:2])}")
-            matches.append("- " + " | ".join(info_parts))
+                info_parts = [f"Similarity: {sim:.1f}%"]
+                if title:
+                    info_parts.append(f"Title/Source: {title}{f' ({part})' if part else ''}")
+                if material:
+                    info_parts.append(f"Series/Material: {material}")
+                if characters:
+                    info_parts.append(f"Character(s): {characters}")
+                if author:
+                    info_parts.append(f"Artist/Author: {author}")
+                if ext_urls:
+                    info_parts.append(f"URLs: {' | '.join(ext_urls[:2])}")
+                matches.append("- " + " | ".join(info_parts))
 
-        if matches:
-            api_log(f"ReverseImage (SauceNAO) -> {len(matches)} match(es) ({time.monotonic() - t0:.2f}s)")
-            return "=== SauceNAO Reverse Image Matches (Pixiv / Manga / Art) ===\n" + "\n".join(matches[:3])
+            if matches:
+                api_log(f"ReverseImage (SauceNAO) -> {len(matches)} match(es) ({time.monotonic() - t0:.2f}s)")
+                return "=== SauceNAO Reverse Image Matches (Pixiv / Manga / Art) ===\n" + "\n".join(matches[:3])
     except Exception as e:
         api_log(f"ReverseImage (SauceNAO) -> skipped ({type(e).__name__})")
     return ""
@@ -1435,31 +1436,31 @@ async def _search_iqdb_keyless_async(raw_bytes: bytes, filename: str) -> str:
                 return ""
             html_text = await resp.text()
 
-        if "Best match" not in html_text:
-            return ""
-        sim_m = re.search(r"(\d+)%\s*similarity", html_text)
-        if not sim_m or int(sim_m.group(1)) < 72:
-            return ""
-        sim_pct = int(sim_m.group(1))
+            if "Best match" not in html_text:
+                return ""
+            sim_m = re.search(r"(\d+)%\s*similarity", html_text)
+            if not sim_m or int(sim_m.group(1)) < 72:
+                return ""
+            sim_pct = int(sim_m.group(1))
 
-        link_m = re.search(
-            r'Best match.*?href=["\']((?:https?:)?//[^"\']+)["\'][^>]*>\s*<img[^>]*alt=["\']([^"\']*)["\']',
-            html_text,
-            re.DOTALL | re.IGNORECASE,
-        )
-        if not link_m:
-            return ""
-        match_url = link_m.group(1)
-        if match_url.startswith("//"):
-            match_url = "https:" + match_url
-        alt_tags = link_m.group(2).strip()
+            link_m = re.search(
+                r'Best match.*?href=["\']((?:https?:)?//[^"\']+)["\'][^>]*>\s*<img[^>]*alt=["\']([^"\']*)["\']',
+                html_text,
+                re.DOTALL | re.IGNORECASE,
+            )
+            if not link_m:
+                return ""
+            match_url = link_m.group(1)
+            if match_url.startswith("//"):
+                match_url = "https:" + match_url
+            alt_tags = link_m.group(2).strip()
 
-        api_log(f"ReverseImage (IQDB Keyless) -> {sim_pct}% match ({time.monotonic() - t0:.2f}s)")
-        return (
-            f"=== IQDB Reverse Illustration Match ===\n"
-            f"- Similarity: {sim_pct}% | Source Archive URL: {match_url}\n"
-            f"- Detected Tags / Character / Series: {alt_tags}"
-        )
+            api_log(f"ReverseImage (IQDB Keyless) -> {sim_pct}% match ({time.monotonic() - t0:.2f}s)")
+            return (
+                f"=== IQDB Reverse Illustration Match ===\n"
+                f"- Similarity: {sim_pct}% | Source Archive URL: {match_url}\n"
+                f"- Detected Tags / Character / Series: {alt_tags}"
+            )
     except Exception:
         return ""
 
@@ -1479,38 +1480,38 @@ async def _search_tracemoe_async(raw_bytes: bytes, mime_type: str) -> str:
                 return ""
             data = await resp.json()
 
-        docs = data.get("result") or []
-        if not docs:
-            return ""
-        top = docs[0]
-        sim = float(top.get("similarity") or 0.0) * 100.0
-        if sim < 87.0:
-            return ""
+            docs = data.get("result") or []
+            if not docs:
+                return ""
+            top = docs[0]
+            sim = float(top.get("similarity") or 0.0) * 100.0
+            if sim < 87.0:
+                return ""
 
-        anilist = top.get("anilist") or {}
-        title_obj = anilist.get("title") if isinstance(anilist, dict) else {}
-        romaji = (title_obj or {}).get("romaji") or ""
-        english = (title_obj or {}).get("english") or ""
-        native = (title_obj or {}).get("native") or ""
-        mal_id = anilist.get("idMal") if isinstance(anilist, dict) else None
-        ani_id = anilist.get("id") if isinstance(anilist, dict) else None
+            anilist = top.get("anilist") or {}
+            title_obj = anilist.get("title") if isinstance(anilist, dict) else {}
+            romaji = (title_obj or {}).get("romaji") or ""
+            english = (title_obj or {}).get("english") or ""
+            native = (title_obj or {}).get("native") or ""
+            mal_id = anilist.get("idMal") if isinstance(anilist, dict) else None
+            ani_id = anilist.get("id") if isinstance(anilist, dict) else None
 
-        ep = top.get("episode") or "Movie/OVA"
-        from_sec = int(float(top.get("from") or 0))
-        mm, ss = divmod(from_sec, 60)
-        hh, mm = divmod(mm, 60)
-        ts_str = f"{hh:02d}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm:02d}:{ss:02d}"
+            ep = top.get("episode") or "Movie/OVA"
+            from_sec = int(float(top.get("from") or 0))
+            mm, ss = divmod(from_sec, 60)
+            hh, mm = divmod(mm, 60)
+            ts_str = f"{hh:02d}:{mm:02d}:{ss:02d}" if hh > 0 else f"{mm:02d}:{ss:02d}"
 
-        mal_link = f"{HTTPS}myanimelist.net/anime/{mal_id}" if mal_id else (
-            f"{HTTPS}anilist.co/anime/{ani_id}" if ani_id else ""
-        )
-        api_log(f"ReverseImage (trace.moe) -> '{romaji or native}' Ep.{ep} at {ts_str} ({sim:.1f}%, {time.monotonic() - t0:.2f}s)")
-        return (
-            f"=== trace.moe Anime Screenshot Match ===\n"
-            f"- Anime Title: {romaji} / {english} ({native})\n"
-            f"- Episode: {ep} | Exact Scene Timestamp: {ts_str} | Similarity: {sim:.1f}%\n"
-            + (f"- Reference Link: {mal_link}" if mal_link else "")
-        ).strip()
+            mal_link = f"{HTTPS}myanimelist.net/anime/{mal_id}" if mal_id else (
+                f"{HTTPS}anilist.co/anime/{ani_id}" if ani_id else ""
+            )
+            api_log(f"ReverseImage (trace.moe) -> '{romaji or native}' Ep.{ep} at {ts_str} ({sim:.1f}%, {time.monotonic() - t0:.2f}s)")
+            return (
+                f"=== trace.moe Anime Screenshot Match ===\n"
+                f"- Anime Title: {romaji} / {english} ({native})\n"
+                f"- Episode: {ep} | Exact Scene Timestamp: {ts_str} | Similarity: {sim:.1f}%\n"
+                + (f"- Reference Link: {mal_link}" if mal_link else "")
+            ).strip()
     except Exception as e:
         api_log(f"ReverseImage (trace.moe) -> skipped ({type(e).__name__})")
     return ""
@@ -1960,20 +1961,46 @@ async def extract_multi_images_batch_ocr(
     has_cf = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
     gemini_timeout = min(38, 18 + (2 * len(encoded_images)))
     cf_timeout = min(55, 25 + (3 * len(encoded_images)))
+    ocr_hedge_delay = 22.0 if len(encoded_images) >= 5 else 16.0
 
-    async def _run_multi_qwen_vision_fallbacks() -> str:
+    async def _run_multi_vision_fallbacks() -> str:
         prefix = f"{triage_header}\n" if triage_header else ""
-        # Tier 3: Groq Qwen 3.8 27B Vision (reserved exclusively for Vision)
+        # For 3+ frames, OpenRouter (`nemotron-3.5-super-vl:free`, 1M ctx, $0) sees ALL pages in one shot
+        # ahead of Groq (capped at 2 frames for 8K TPM) and 10x heavier Cloudflare Qwen (~291K output N/M).
+        if len(encoded_images) >= 3:
+            or_out = await call_openrouter_multi_image_vision(
+                encoded_images,
+                batch_prompt,
+                timeout_sec=min(55.0, float(cf_timeout)),
+                max_tokens=min(3072, out_tokens),
+                purpose=f"MultiImageOCR-OR({len(encoded_images)}p)",
+            )
+            if or_out:
+                return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{or_out}"
+
+        # Fast Groq Qwen 3.8 27B Vision (reserved strictly for Vision; capped to 2 frames inside llm_providers)
         gq_out = await call_groq_multi_image_vision(
             encoded_images,
             batch_prompt,
-            max_tokens=min(3072, out_tokens),
-            timeout_sec=38,
+            max_tokens=min(2048, out_tokens),
+            timeout_sec=35,
             purpose=f"MultiImageOCR({len(encoded_images)}p)",
         )
         if gq_out:
             return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{gq_out}"
-        # Tier 4: Cloudflare Qwen 3.8 27B Vision Fallback (`@cf/qwen/qwen3.8-27b`, `reasoning_effort="low"`)
+
+        if len(encoded_images) < 3:
+            or_out = await call_openrouter_multi_image_vision(
+                encoded_images,
+                batch_prompt,
+                timeout_sec=45.0,
+                max_tokens=min(3072, out_tokens),
+                purpose=f"MultiImageOCR-OR({len(encoded_images)}p)",
+            )
+            if or_out:
+                return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{or_out}"
+
+        # Last resort: Cloudflare Qwen 3.8 27B Vision (`@cf/qwen/qwen3.8-27b`, `reasoning_effort="low"`)
         cfq_out = await call_cloudflare_multi_image_vision_qwen(
             encoded_images,
             batch_prompt,
@@ -1990,21 +2017,21 @@ async def extract_multi_images_batch_ocr(
             res = await _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
             )
-            return res or await _run_multi_qwen_vision_fallbacks()
+            return res or await _run_multi_vision_fallbacks()
         if has_gemini and not has_cf:
             res = await _call_gemini_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header
             )
-            return res or await _run_multi_qwen_vision_fallbacks()
+            return res or await _run_multi_vision_fallbacks()
         if not has_gemini and not has_cf:
-            return await _run_multi_qwen_vision_fallbacks()
+            return await _run_multi_vision_fallbacks()
 
         gemini_task = asyncio.create_task(
             _call_gemini_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header
             )
         )
-        done, _ = await asyncio.wait({gemini_task}, timeout=16.0)
+        done, _ = await asyncio.wait({gemini_task}, timeout=ocr_hedge_delay)
         if gemini_task in done:
             try:
                 res = gemini_task.result()
@@ -2015,9 +2042,9 @@ async def extract_multi_images_batch_ocr(
             res_cf = await _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
             )
-            return res_cf or await _run_multi_qwen_vision_fallbacks()
+            return res_cf or await _run_multi_vision_fallbacks()
 
-        api_log(f"Hedge (MultiImageOCR {len(encoded_images)}p) -> Gemini >16s; racing Cloudflare batch in parallel")
+        api_log(f"Hedge (MultiImageOCR {len(encoded_images)}p) -> Gemini >{ocr_hedge_delay:.0f}s; racing Cloudflare batch in parallel")
         cf_task = asyncio.create_task(
             _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
@@ -2046,7 +2073,7 @@ async def extract_multi_images_batch_ocr(
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        return await _run_multi_qwen_vision_fallbacks()
+        return await _run_multi_vision_fallbacks()
     finally:
         encoded_images.clear()
 
@@ -2167,9 +2194,17 @@ async def inspect_image_details_deep_async(
                 out = await _call_cf_multi_image_batch(
                     encoded_batch, deep_prompt, timeout_sec=30, max_tokens=2048
                 )
+            if not out and len(encoded_batch) >= 3:
+                out = await call_openrouter_multi_image_vision(
+                    encoded_batch, deep_prompt, timeout_sec=32.0, max_tokens=2048, purpose="Deep Image Detail OR"
+                )
             if not out:
                 out = await call_groq_multi_image_vision(
                     encoded_batch, deep_prompt, max_tokens=2048, timeout_sec=28, purpose="Deep Image Detail Groq"
+                )
+            if not out and len(encoded_batch) < 3:
+                out = await call_openrouter_multi_image_vision(
+                    encoded_batch, deep_prompt, timeout_sec=32.0, max_tokens=2048, purpose="Deep Image Detail OR"
                 )
             if not out:
                 out = await call_cloudflare_multi_image_vision_qwen(
@@ -2213,6 +2248,14 @@ async def inspect_image_details_deep_async(
             max_tokens=3072,
             timeout_sec=22,
             purpose="Deep Image Detail Groq",
+        )
+    if not vis_out:
+        vis_out = await call_openrouter_multi_image_vision(
+            [(b64_img, mime_type, fname)],
+            deep_prompt,
+            timeout_sec=28.0,
+            max_tokens=3072,
+            purpose="Deep Image Detail OR",
         )
     if not vis_out:
         vis_out = await call_cloudflare_vision_fallback_qwen(
@@ -2370,7 +2413,19 @@ async def extract_image_via_transient_ocr(
         if gq_ocr:
             vision_result = gq_ocr
 
-    # Tier 5: Cloudflare Workers AI Qwen 3.8 27B Vision (`@cf/qwen/qwen3.8-27b`, `reasoning_effort="low"`)
+    # Tier 4.5: OpenRouter Vision (`nvidia/nemotron-3.5-super-vl:free`, $0 — avoids 10x CF Neuron burn on Qwen)
+    if not vision_result:
+        or_ocr = await call_openrouter_multi_image_vision(
+            [(b64_img, mime_type, filename)],
+            gemma_ocr_prompt,
+            timeout_sec=28.0,
+            max_tokens=3072,
+            purpose="Image OCR Tier 4.5 OR",
+        )
+        if or_ocr:
+            vision_result = or_ocr
+
+    # Tier 5: Cloudflare Workers AI Qwen 3.8 27B Vision (`@cf/qwen/qwen3.8-27b`, `reasoning_effort="low"`, last resort)
     if not vision_result:
         cfq_ocr = await call_cloudflare_vision_fallback_qwen(
             gemma_ocr_prompt,
@@ -2604,7 +2659,7 @@ async def extract_all_context(
     if getattr(message, "id", 0) and (saved_att_cache_snapshot or embed_images):
         combined_cache_imgs = (saved_att_cache_snapshot + list(embed_images))[:MAX_BATCH_IMAGES]
         await asyncio.to_thread(save_temp_image_cache, message.id, combined_cache_imgs, embed_meta_sections)
-    saved_att_cache_snapshot.clear()
+        saved_att_cache_snapshot.clear()
 
     if embed_images and processed_image_count < MAX_BATCH_IMAGES:
         remaining_slots = MAX_BATCH_IMAGES - processed_image_count

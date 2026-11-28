@@ -37,6 +37,7 @@ from config import (
     TAVILY_API_KEY,
     DDGS_PROXY,
     GEMINI_API_KEY,
+    ENABLE_GEMINI_GROUNDING,
     channel_memory,
     channel_active_topic,
     channel_last_weather,
@@ -676,8 +677,8 @@ async def fetch_webpage_async(url: str, max_chars: int = 14000, timeout_sec: flo
 # PARALLEL ASYNC MULTI-ENGINE SEARCH BACKENDS
 # ==============================================================================
 async def _search_google_ai_studio_grounded_async(query: str) -> list[dict]:
-    """Fast async Gemini Google Search Grounding (auto-throttled for 30m on HTTP 429)."""
-    if not GEMINI_API_KEY or time.time() < state.gemini_grounding_cooldown_until:
+    """Fast async Gemini Google Search Grounding (Paid-Tier opt-in via ENABLE_GEMINI_GROUNDING=1; auto-throttled on 400/403/429/5xx)."""
+    if not ENABLE_GEMINI_GROUNDING or not GEMINI_API_KEY or time.time() < state.gemini_grounding_cooldown_until:
         return []
     payload = {
         "contents": [
@@ -746,6 +747,17 @@ async def _search_google_ai_studio_grounded_async(query: str) -> list[dict]:
                 elif resp.status == 429:
                     state.gemini_grounding_cooldown_until = time.time() + 1800.0
                     api_log(f"Search (Gemini Grounding) -> {model_id} HTTP 429 (cooldown 30m)")
+                    return []
+                elif resp.status in (400, 403):
+                    state.gemini_grounding_cooldown_until = time.time() + 21600.0
+                    api_log(
+                        f"Search (Gemini Grounding) -> {model_id} HTTP {resp.status} "
+                        "(Grounding unavailable on current tier; cooldown 6h)"
+                    )
+                    return []
+                elif resp.status in (500, 503):
+                    state.gemini_grounding_cooldown_until = time.time() + 180.0
+                    api_log(f"Search (Gemini Grounding) -> {model_id} HTTP {resp.status} (cooldown 3m)")
                     return []
         except Exception as e:
             api_log(f"Search (Gemini Grounding) -> {model_id} skipped ({type(e).__name__})")
@@ -1075,7 +1087,7 @@ async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
 
     # Phase 1: Parallel fan-out across fast domain-matched async APIs + soft-capped DDGS
     fast_tasks = []
-    if is_news or is_recency:
+    if ENABLE_GEMINI_GROUNDING and (is_news or is_recency):
         fast_tasks.append(_search_google_ai_studio_grounded_async(dated_q))
     if is_news:
         fast_tasks.append(_search_google_news_rss_async(dated_q, is_thai=is_thai, max_results=3))

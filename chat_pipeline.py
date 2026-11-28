@@ -4,6 +4,7 @@ import time
 
 from config import (
     GEMINI_API_KEY,
+    GEMINI_CODE_FLASH_MODEL,
     CF_CODE_MODEL,
     CF_CHAT_FAST_MODEL,
     GROQ_API_KEY,
@@ -79,7 +80,8 @@ _TONE_CUE_INSTRUCTIONS = {
 async def _extract_and_save_durable_fact_bg(speaker_user, raw_user_query: str):
     """
     Non-blocking background task triggered only when Decision-1 flags `has_durable_user_fact >= 0.80`.
-    Extracts one concise personal fact with Groq/Gemma and saves it as a rolling note (zero reply latency).
+    Uses Cloudflare Gemma 4 -> Google AI Studio Gemma 4 26B -> Groq (aligned with `user_memory.py`
+    so background extraction never collides with Groq's tight 8K TPM interactive bucket).
     """
     uid_str = str(getattr(speaker_user, "id", ""))
     if not uid_str or uid_str in _PASSIVE_FACT_IN_PROGRESS:
@@ -114,8 +116,19 @@ async def _extract_and_save_durable_fact_bg(speaker_user, raw_user_query: str):
             f"User message: {clean_q}"
         )
         msgs = [{"role": "user", "content": extract_prompt}]
-        raw_out = ""
-        if GROQ_API_KEY:
+        # Background utility routing: Cloudflare Gemma 4 -> AI Studio Gemma 4 26B -> Groq last resort
+        raw_out = await call_cloudflare_gemma_chat(
+            msgs, temperature=0.0, max_tokens=160, purpose="PassiveMemoryExtract"
+        )
+        if not raw_out:
+            raw_out = await call_gemma_ai_studio_chat(
+                msgs,
+                temperature=0.0,
+                max_output_tokens=160,
+                purpose="PassiveMemoryExtract",
+                prefer_fast_26b=True,
+            )
+        if not raw_out and GROQ_API_KEY:
             for g_mod in await get_groq_search_and_chat_candidates():
                 try:
                     raw_out = await call_groq_chat(
@@ -125,14 +138,6 @@ async def _extract_and_save_durable_fact_bg(speaker_user, raw_user_query: str):
                         break
                 except Exception:
                     continue
-        if not raw_out:
-            raw_out = await call_gemma_ai_studio_chat(
-                msgs, temperature=0.0, max_output_tokens=160, purpose="PassiveMemoryExtract"
-            )
-        if not raw_out:
-            raw_out = await call_cloudflare_gemma_chat(
-                msgs, temperature=0.0, max_tokens=160, purpose="PassiveMemoryExtract"
-            )
         if not raw_out:
             return
 
@@ -172,7 +177,7 @@ async def query_ai_chat(
     Unified 3-Cloud AI Chat Pipeline (Google AI Studio, Groq LPU, Cloudflare Workers AI):
     - `mode`: `"general"` | `"code"` | `"voice"`
     - Enforces Regex + Decision-1 prompt-injection defense, Gemini Implicit Prefix Caching,
-      dynamic tool subsetting, Fact-Check Arbitration, Paths A/B/C + Hydrogen escalation,
+      dynamic tool subsetting, Fact-Check Arbitration, Paths A/B/C + `gemini-3.8-flash` / Hydrogen escalation,
       prose-only Yukino sanitization, and non-blocking passive durable-fact memory capture.
     """
     raw_user_query = _extract_raw_user_turn(prompt)
@@ -263,7 +268,7 @@ async def query_ai_chat(
     active_topic = "" if isolate_context else update_and_get_channel_topic(raw_user_query, channel_id=channel_id)
     live_clock_str = get_current_thai_datetime_str()
 
-    # TRUE IMPLICIT PREFIX CACHING (Gemini 3.5 / 4):
+    # TRUE IMPLICIT PREFIX CACHING (Gemini 3.8 / 4):
     # `systemInstruction` contains ONLY static persona + static speaker role + permanent `pinned_facts`.
     # All per-turn / auto-updating fields (clock, interaction_count, last_seen, favorite_topics,
     # rolling notes, recent topics, active topic, tone) go into trailing `[ข้อมูลบริบทระบบปัจจุบัน]`!
@@ -518,7 +523,7 @@ async def query_ai_chat(
     # Complexity-driven routing:
     # - Trivial chat (complexity < 0.80, no search/tools/domain) stays on fast Gemma 4 (Path C),
     #   even if a stale `active_topic` lingers in the channel.
-    # - Moderate/high complexity (>= 1.55) or tool/search/social queries promote to Path B (Flash-Lite / Groq).
+    # - Moderate/high complexity (>= 1.55) or tool/search/social queries promote to Path B (Flash / 3.8-Flash / Gemma).
     # - Deep complexity (>= 2.35 coding / >= 2.55 non-coding) escalates directly to Gemini 4 Hydrogen!
     is_trivial_chat = bool(
         complexity_score is not None
@@ -602,13 +607,21 @@ async def query_ai_chat(
             fb_msgs, has_obs = _build_fallback_msgs_with_obs()
             return fb_msgs, (None if has_obs else active_tool_ctx)
 
-        # PATH A: Coding (escalates to Gemini 4 Hydrogen on large code OR high Decision-1 complexity >= 2.35!)
+        # PATH A: Coding & Debugging (Quality-First + Groq 8K TPM aware + `gemini-3.8-flash` Free Tier)
+        # - Complex / >8K chars: `gemini-4-hydrogen` (MEDIUM) -> `gemini-3.8-flash` (MEDIUM) -> Groq `gpt-oss-120b` -> CF `gpt-oss-120b` -> CF `glm-4.7-flash` -> Gemma 4
+        # - Medium (3.5K–8K chars): `gemini-3.8-flash` (LOW, 1M ctx + free caching) -> `gemini-4-hydrogen` -> Groq `gpt-oss-120b` -> CF `gpt-oss-120b` -> CF `glm-4.7-flash` -> Gemma 4
+        # - Short (<=3.5K chars): Groq `gpt-oss-120b` (fast LPU) -> `gemini-3.8-flash` -> `gemini-4-hydrogen` -> CF `gpt-oss-120b` -> CF `glm-4.7-flash` -> Gemma 4
         if is_coding:
-            use_hydrogen_code = (
-                len(user_content) > 13000
+            use_hydrogen_first = (
+                len(user_content) > 8000
                 or (complexity_score is not None and complexity_score >= 2.35 and complexity_conf >= 0.60)
             )
-            if use_hydrogen_code and _can_use_gemini_hydrogen():
+            use_short_groq_first = (not use_hydrogen_first) and (len(user_content) <= 3500)
+            code_gemini_models = [GEMINI_CODE_FLASH_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+            tried_hydrogen = False
+
+            if use_hydrogen_first and _can_use_gemini_hydrogen():
+                tried_hydrogen = True
                 await _notify_heavy("❄️ ขอเวลาไล่ดูโค้ดละเอียดสักครู่นะคะ...")
                 fb_messages, fb_tool_ctx = _fallback_args()
                 ans = await call_gemini_hydrogen_chat(
@@ -621,7 +634,8 @@ async def query_ai_chat(
                 if ans:
                     return ans
 
-            if GROQ_API_KEY:
+            # Short coding queries (<=3.5K chars): Groq LPU first (fits safely inside 8K TPM, ~1s latency)
+            if use_short_groq_first and GROQ_API_KEY:
                 code_candidates = [GROQ_CODE_MODEL] + await get_groq_search_and_chat_candidates()
                 for c_mod in code_candidates:
                     try:
@@ -634,6 +648,49 @@ async def query_ai_chat(
                     except Exception as e:
                         print(f"Groq coding ({c_mod}) warning: {e}")
 
+            # Gemini 3.8 Flash (`gemini-3.8-flash` — 73.7% DeepSWE, 1M ctx, Free Tier + Free Context Caching)
+            if GEMINI_API_KEY:
+                fb_messages, fb_tool_ctx = _fallback_args()
+                ans = await call_gemini_chat_messages(
+                    fb_messages,
+                    temperature=temperature,
+                    purpose="CodeGemini38",
+                    thinking_level="MEDIUM" if use_hydrogen_first else "LOW",
+                    tool_ctx=fb_tool_ctx,
+                    preferred_models=code_gemini_models,
+                )
+                if ans:
+                    return ans
+
+            # Secondary Hydrogen backup for medium/short code if primary models failed
+            if (not tried_hydrogen) and _can_use_gemini_hydrogen():
+                fb_messages, fb_tool_ctx = _fallback_args()
+                ans = await call_gemini_hydrogen_chat(
+                    fb_messages,
+                    thinking_level="LOW",
+                    purpose="CodeHydrogenFallback",
+                    tool_ctx=fb_tool_ctx,
+                    on_heavy_status=on_heavy_status,
+                )
+                if ans:
+                    return ans
+
+            # Groq fallback for medium/heavy code (automatically compacted to <=3,800 input tokens in llm_providers)
+            if (not use_short_groq_first) and GROQ_API_KEY:
+                code_candidates = [GROQ_CODE_MODEL] + await get_groq_search_and_chat_candidates()
+                for c_mod in code_candidates:
+                    try:
+                        fb_messages, fb_tool_ctx = _fallback_args()
+                        ans = await call_groq_chat(
+                            fb_messages, c_mod, temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
+                        )
+                        if ans:
+                            return ans
+                    except Exception as e:
+                        print(f"Groq coding ({c_mod}) warning: {e}")
+
+            # Cloudflare coding/reasoning fallbacks (only reached if Gemini Hydrogen/3.8-Flash + Groq all fail):
+            # `@cf/openai/gpt-oss-120b` -> `@cf/zai-org/glm-4.7-flash` (59.2% SWE-bench, 5.5K in / 36.4K out N/M, thinking ON)
             fb_messages, fb_tool_ctx = _fallback_args()
             ans = await call_cloudflare_gpt_oss(
                 fb_messages, cf_model=CF_CODE_MODEL, temperature=temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
@@ -644,25 +701,18 @@ async def query_ai_chat(
             if CF_CHAT_FAST_MODEL and CF_CHAT_FAST_MODEL != CF_CODE_MODEL:
                 fb_messages, fb_tool_ctx = _fallback_args()
                 ans = await call_cloudflare_gpt_oss(
-                    fb_messages, cf_model=CF_CHAT_FAST_MODEL, temperature=temperature, is_coding=True, purpose="CodeGLM", tool_ctx=fb_tool_ctx
+                    fb_messages, cf_model=CF_CHAT_FAST_MODEL, temperature=temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
                 )
                 if ans:
                     return ans
 
-            if GEMINI_API_KEY:
+            if GEMINI_API_KEY and not is_google_ai_studio_congested():
                 fb_messages, fb_tool_ctx = _fallback_args()
-                ans = await call_gemini_chat_messages(
-                    fb_messages, temperature=temperature, purpose="CodeGemini", thinking_level="LOW", tool_ctx=fb_tool_ctx
+                ans = await call_gemma_ai_studio_chat(
+                    fb_messages, temperature=temperature, max_output_tokens=4096, purpose="Code", tool_ctx=fb_tool_ctx
                 )
                 if ans:
                     return ans
-
-            fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_gemma_ai_studio_chat(
-                fb_messages, temperature=temperature, max_output_tokens=4096, purpose="Code", tool_ctx=fb_tool_ctx
-            )
-            if ans:
-                return ans
 
             fb_messages, fb_tool_ctx = _fallback_args()
             ans = await call_cloudflare_gemma_chat(
@@ -695,8 +745,8 @@ async def query_ai_chat(
                 return ans
 
         # PATH B: Compound Multi-Intent / Native Function-Calling / Search / Fact-Check / Manga & Social Media
-        # Persona-First Priority: Gemini Flash -> Gemma 4 AI Studio (native systemInstruction + tools)
-        # -> Cloudflare Gemma 4 (native tools) -> Cloudflare GLM-4.7-Flash -> Groq (gpt-oss-20b; qwen3.8 reserved for Vision)
+        # Persona-First Priority: Gemini Flash (`3.8-flash` for complex/compound; `3.5-flash-lite` for fast turns)
+        # -> Gemma 4 AI Studio -> Cloudflare Gemma 4 (hedged) -> Groq (`gpt-oss-20b`) -> CF `glm-4.7` (only if not hedged)
         if prefer_high_knowledge_llm and not is_coding:
             target_temp = (
                 0.2
@@ -709,13 +759,22 @@ async def query_ai_chat(
                 else ("VoiceTools" if is_voice_mode else ("MangaSocialChat" if is_japanese_or_social_media else "FactSearchChat"))
             )
 
-            # 1. Gemini Flash (3.5-flash-lite first for MangaSocialChat prose & Path B)
+            # 1. Gemini Flash: use `gemini-3.8-flash` first on complex/compound non-voice turns (free context caching + stronger reasoning);
+            # keep `gemini-3.5-flash-lite` first for fast MangaSocialChat & standard fact/search synthesis.
             if GEMINI_API_KEY:
-                manga_prose_models = (
-                    ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
-                    if (is_japanese_or_social_media and not is_voice_mode and not is_compound)
-                    else None
+                use_38_path_b = bool(
+                    not is_voice_mode
+                    and (
+                        is_compound
+                        or (complexity_score is not None and complexity_score >= 1.95 and complexity_conf >= 0.60)
+                    )
                 )
+                if use_38_path_b:
+                    b_preferred_models = [GEMINI_CODE_FLASH_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+                elif is_japanese_or_social_media and not is_voice_mode:
+                    b_preferred_models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+                else:
+                    b_preferred_models = None
                 try:
                     fb_messages, fb_tool_ctx = _fallback_args()
                     ans = await call_gemini_chat_messages(
@@ -724,7 +783,7 @@ async def query_ai_chat(
                         purpose=b_purpose,
                         thinking_level="MINIMAL" if (is_voice_mode and not active_tool_ctx) else flash_thinking_level,
                         tool_ctx=fb_tool_ctx,
-                        preferred_models=manga_prose_models,
+                        preferred_models=b_preferred_models,
                     )
                     if ans:
                         return ans
@@ -748,9 +807,8 @@ async def query_ai_chat(
                 fb_messages, fb_tool_ctx = _fallback_args()
 
             # 3. Cloudflare Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`) with native parallel tool calling!
-            #    Runs directly with tools when `fb_tool_ctx` is active; when tool-free, hedges with
-            #    `@cf/zai-org/glm-4.7-flash` ahead of Groq `gpt-oss-20b` across ALL Path B turns
-            #    (16s for MangaSocialChat with no Groq preemption; 6.5s for non-manga Path B).
+            # When tool-free (`fb_tool_ctx is None`), hedges with `CF_CHAT_FAST_MODEL` (`glm-4.7-flash`).
+            cf_hedge_ran_cf_fast = (fb_tool_ctx is None)
             ans = await _call_cf_gemma_hedged_with_groq(
                 fb_messages,
                 temperature=target_temp,
@@ -765,18 +823,19 @@ async def query_ai_chat(
                 return ans
             fb_messages, fb_tool_ctx = _fallback_args()
 
-            # 4. Cloudflare Fast Multilingual Fallback (`@cf/zai-org/glm-4.7-flash`, 131K ctx, native tools)
-            ans = await call_cloudflare_gpt_oss(
-                fb_messages,
-                cf_model=CF_CHAT_FAST_MODEL,
-                temperature=target_temp,
-                is_coding=False,
-                purpose=b_purpose,
-                tool_ctx=fb_tool_ctx,
-            )
-            if ans:
-                return ans
-            fb_messages, fb_tool_ctx = _fallback_args()
+            # 4. Cloudflare Fast Multilingual Fallback (`@cf/zai-org/glm-4.7-flash`) — skip if Step 3 already hedged with it!
+            if not cf_hedge_ran_cf_fast:
+                ans = await call_cloudflare_gpt_oss(
+                    fb_messages,
+                    cf_model=CF_CHAT_FAST_MODEL,
+                    temperature=target_temp,
+                    is_coding=False,
+                    purpose=b_purpose,
+                    tool_ctx=fb_tool_ctx,
+                )
+                if ans:
+                    return ans
+                fb_messages, fb_tool_ctx = _fallback_args()
 
             # 5. Groq LPU Chat Fallback (`openai/gpt-oss-20b`; `qwen/qwen3.8-27b` is reserved strictly for Vision)
             if GROQ_API_KEY:
@@ -797,7 +856,10 @@ async def query_ai_chat(
                     except Exception:
                         continue
 
-        # PATH C: Casual Chat, Weather & Voice Chat (Thai-strong Gemma 4 / Gemini Flash-Lite before Groq)
+        # PATH C: Casual Chat, Weather & Voice Chat (Quality-First + Input-Heavy Neuron Optimal)
+        # Cloudflare Gemma 4 (hedged with `@cf/zai-org/glm-4.7-flash` — 5.5K input N/M, 2.1x cheaper per
+        # input-heavy chat turn than CF `gpt-oss-20b` & stronger multilingual reasoning) -> AI Studio Gemma 4
+        # -> CF `glm-4.7-flash` (tool-mode only; skipped if hedge already ran it) -> Gemini Flash-Lite -> Groq `gpt-oss-20b`
         chat_temp = 0.25 if (did_search or is_user_correction or is_weather_query) else temperature
         c_purpose = "VoiceChat" if is_voice_mode else "Chat"
 
@@ -814,6 +876,7 @@ async def query_ai_chat(
                 return ans
 
         fb_messages, fb_tool_ctx = _fallback_args()
+        c_hedge_ran_cf_fast = (fb_tool_ctx is None)
         ans = await _call_cf_gemma_hedged_with_groq(
             fb_messages,
             temperature=chat_temp,
@@ -823,6 +886,7 @@ async def query_ai_chat(
             tool_ctx=fb_tool_ctx,
             hedge_with_cf_fast=True,
             allow_groq_hedge_fallback=True,
+            prefer_groq_hedge=False,
         )
         if ans:
             return ans
@@ -840,17 +904,30 @@ async def query_ai_chat(
             if ans:
                 return ans
 
-        fb_messages, fb_tool_ctx = _fallback_args()
-        ans = await call_cloudflare_gpt_oss(
-            fb_messages,
-            cf_model=CF_CHAT_FAST_MODEL,
-            temperature=chat_temp,
-            is_coding=False,
-            purpose="VoiceChatFallback" if is_voice_mode else "ChatFallback",
-            tool_ctx=fb_tool_ctx,
-        )
-        if ans:
-            return ans
+        if not c_hedge_ran_cf_fast:
+            fb_messages, fb_tool_ctx = _fallback_args()
+            ans = await call_cloudflare_gpt_oss(
+                fb_messages,
+                cf_model=CF_CHAT_FAST_MODEL,
+                temperature=chat_temp,
+                is_coding=False,
+                purpose="VoiceChatFallback" if is_voice_mode else "ChatFallback",
+                tool_ctx=fb_tool_ctx,
+            )
+            if ans:
+                return ans
+
+        if GEMINI_API_KEY and not is_voice_mode:
+            fb_messages, fb_tool_ctx = _fallback_args()
+            ans = await call_gemini_chat_messages(
+                fb_messages,
+                temperature=chat_temp,
+                purpose="ChatGeminiFallback",
+                thinking_level="MINIMAL",
+                tool_ctx=fb_tool_ctx,
+            )
+            if ans:
+                return ans
 
         if GROQ_API_KEY:
             for g_mod in await get_groq_search_and_chat_candidates():
@@ -868,18 +945,6 @@ async def query_ai_chat(
                         return ans
                 except Exception:
                     continue
-
-        if GEMINI_API_KEY and not is_voice_mode:
-            fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_gemini_chat_messages(
-                fb_messages,
-                temperature=chat_temp,
-                purpose="ChatGeminiFallback",
-                thinking_level="MINIMAL",
-                tool_ctx=fb_tool_ctx,
-            )
-            if ans:
-                return ans
 
         return "ตอนนี้ระบบขัดข้องชั่วคราวค่ะ ลองส่งมาใหม่อีกสักครู่นะคะ"
 

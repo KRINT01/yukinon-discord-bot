@@ -8,6 +8,7 @@ from config import (
     HTTPS,
     GEMINI_API_KEY,
     GEMINI_DECISION_MODEL,
+    GEMINI_CODE_FLASH_MODEL,
     CF_ACCOUNT_ID,
     CF_API_TOKEN,
     CF_DECISION_MODEL,
@@ -386,20 +387,22 @@ async def call_gemini_decision_orchestrator(
                 elif resp.status == 400:
                     state.record_decision_stat(elapsed, ok=False)
                     err_txt = await resp.text()
-                    # Do NOT put Decision API on a 3m cooldown if a single message triggered safety filters
+                    # Do NOT put Decision API on cooldown if a single message triggered safety filters
                     if "safety" not in err_txt.lower():
                         state.gemini_decision_cooldown_until = time.time() + 30.0
                     api_log(f"Decision API ({purpose}) -> HTTP 400 ({elapsed:.2f}s): {err_txt[:120]}")
                 else:
                     state.record_decision_stat(elapsed, ok=False)
                     err_txt = await resp.text()
-                    state.gemini_decision_cooldown_until = time.time() + 180.0
+                    # Short 60s cooldown on transient 5xx so routing returns to free 200-RPM Decision-1 quickly
+                    # instead of burning Cloudflare Neurons on Clef-Flash for 3 full minutes
+                    state.gemini_decision_cooldown_until = time.time() + (60.0 if resp.status >= 500 else 180.0)
                     api_log(f"Decision API ({purpose}) -> HTTP {resp.status} ({elapsed:.2f}s): {err_txt[:100]}")
         except asyncio.CancelledError:
             raise
         except Exception as e:
             state.record_decision_stat(time.monotonic() - t0, ok=False)
-            state.gemini_decision_cooldown_until = time.time() + 120.0
+            state.gemini_decision_cooldown_until = time.time() + 60.0
             api_log(f"Decision API ({purpose}) -> skipped ({type(e).__name__})")
 
     if allow_cf_fallback and _can_use_cf_decision_fallback():
@@ -1326,6 +1329,7 @@ async def extract_scanned_pdf_with_gemini_native(
     Phase 2 Native Scanned PDF Extractor:
     Sends raw PDF bytes directly via Gemini `inlineData` (`application/pdf`, up to 20 MB on Render),
     eliminating local PDF rasterization on 0.1 vCPU and unlocking scanned Thai/EN/JP documents.
+    Uses `gemini-4-hydrogen` -> `gemini-3.8-flash` (Free Tier high precision) -> Flash-Lite when `prefer_heavy=True`.
     """
     if not GEMINI_API_KEY or not pdf_bytes or len(pdf_bytes) > MAX_NATIVE_INLINE_PDF_BYTES:
         return ""
@@ -1385,12 +1389,18 @@ async def extract_scanned_pdf_with_gemini_native(
                 payload, timeout_sec=70, purpose="ScannedPDFHeavy"
             )
         if not data:
+            pdf_preferred = (
+                [GEMINI_CODE_FLASH_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+                if prefer_heavy
+                else None
+            )
             data = await call_gemini_generate_content_self_healing(
                 payload,
                 timeout_sec=45,
                 purpose="ScannedPDF",
                 max_models=3,
                 max_wall_sec=75.0,
+                preferred_models=pdf_preferred,
             )
         if not data and not prefer_heavy:
             data = await call_gemini_hydrogen_generate(
