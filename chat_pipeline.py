@@ -29,6 +29,7 @@ from persona import (
     get_speaker_volatile_context,
     sanitize_yukino_output,
     detect_mixed_script_corruption,
+    detect_unexpected_japanese_reply,
     get_current_thai_datetime_str,
     try_instant_datetime_reply,
 )
@@ -62,6 +63,41 @@ from decision_orchestrator import (
 _PASSIVE_FACT_COOLDOWN_UNTIL: dict[str, float] = {}
 _PASSIVE_TOPIC_COOLDOWN_UNTIL: dict[str, float] = {}
 _PASSIVE_FACT_IN_PROGRESS: set[str] = set()
+
+_EXPLICIT_ATTACHMENT_REF_REGEX = re.compile(
+    r"(?:ในรูป|ในภาพ|รูปนั้น|ภาพนั้น|รูปเมื่อกี้|ภาพเมื่อกี้|รูปก่อนหน้า|ภาพก่อนหน้า|"
+    r"ในไฟล์|ไฟล์นั้น|ไฟล์เมื่อกี้|เอกสารนั้น|เอกสารเมื่อกี้|หน้า\s*\d+|ในโค้ด|โค้ดเมื่อกี้|บรรทัดที่\s*\d+|"
+    r"\b(?:the\s+(?:image|photo|picture|file|pdf|doc|document|excel|sheet|code|log|screenshot|post|comic|manga)|"
+    r"that\s+(?:image|file|post|pdf|code)|page\s*\d+|attached\s+file)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_JP_REQ_REGEX = re.compile(
+    r"(ภาษาญี่ปุ่น|เป็นญี่ปุ่น|ตอบ(?:เป็น)?ญี่ปุ่น|แปล(?:เป็น)?ญี่ปุ่น|เขียน(?:เป็น)?ญี่ปุ่น|"
+    r"\b(?:in|into|to)\s+japanese\b|\bjapanese\s+(?:version|translation|reply)\b|日本語で)",
+    re.IGNORECASE,
+)
+
+
+def _infer_target_output_language(raw_query: str, plan: dict) -> str:
+    """Determines intended reply language ('th' | 'en' | 'ja') from explicit plan hint or user's query."""
+    explicit = str((plan or {}).get("target_language") or "").strip().lower()
+    if explicit in ("th", "en", "ja"):
+        return explicit
+    q = URL_REGEX.sub(" ", raw_query or "").strip()
+    if not q:
+        return "th"
+    if _EXPLICIT_JP_REQ_REGEX.search(q):
+        return "ja"
+    has_th = bool(THAI_CHAR_REGEX.search(q))
+    has_kana = bool(re.search(r"[\u3040-\u30FF]", q))
+    if has_kana and not has_th:
+        return "ja"
+    if has_th:
+        return "th"
+    if re.search(r"[A-Za-z]{2,}", q):
+        return "en"
+    return "th"
+
 
 _TONE_CUE_INSTRUCTIONS = {
     "sharp_tease": (
@@ -360,7 +396,19 @@ async def query_ai_chat(
     )
     static_system_prompt = f"{system_prompt}{table_policy_block}\n\n{speaker_static_block}".strip()
 
+    target_language = _infer_target_output_language(raw_user_query, plan)
     volatile_ctx_lines = [f"- เวลาปัจจุบันของระบบ (Real-Time System Clock): **{live_clock_str}**"]
+    if target_language == "th":
+        volatile_ctx_lines.append(
+            "- ภาษาของคำตอบ (Mandatory Output Language): **ต้องตอบเป็นภาษาไทยเท่านั้น** "
+            "แม้ข้อมูลจากการค้นหา ชื่อเกม/อนิเมะ หรือข้อความในภาพจะเป็นภาษาญี่ปุ่นหรือภาษาอังกฤษก็ตาม "
+            "ห้ามสลับไปตอบเป็นภาษาญี่ปุ่นทั้งข้อความเด็ดขาด"
+        )
+    elif target_language == "en":
+        volatile_ctx_lines.append(
+            "- Mandatory Output Language: **Respond in English only** "
+            "(even if search snippets or embedded context contain Japanese or Thai)."
+        )
     speaker_volatile_mem = get_speaker_volatile_context(speaker_user)
     if speaker_volatile_mem:
         volatile_ctx_lines.append(speaker_volatile_mem)
@@ -410,13 +458,25 @@ async def query_ai_chat(
         f"[ข้อมูลบริบทระบบปัจจุบัน]:\n" + "\n".join(volatile_ctx_lines)
     )
 
-    if not has_fresh_attachment and channel_id is not None:
-        cached_ctx = get_cached_channel_attachments(channel_id)
-        if cached_ctx:
-            working_prompt = (
-                f"{working_prompt}\n\n"
-                f"[ไฟล์อ้างอิงล่าสุดในห้องแชทนี้ (เรียงตามลำดับเวลา สามารถเชื่อมโยงข้ามไฟล์ได้)]:\n{cached_ctx}"
-            )
+    # 3-Tier Attachment Cache Gate:
+    # Prevents unrelated earlier manga/PDF attachments from leaking into fresh text questions or buttons
+    # (which bloated prompts past 12.5K chars -> false HeavyDoc & Japanese language drift!).
+    if not has_fresh_attachment and not isolate_context and not is_button_followup and channel_id is not None:
+        ref_prior_prob = float(plan.get("references_prior_prob") or 0.0)
+        explicit_att_ref = bool(_EXPLICIT_ATTACHMENT_REF_REGEX.search(raw_user_query))
+        wants_cached_att = bool(
+            is_coding_prelim
+            or references_prior
+            or ref_prior_prob >= 0.45
+            or explicit_att_ref
+        )
+        if wants_cached_att:
+            cached_ctx = get_cached_channel_attachments(channel_id, code_only=is_coding_prelim)
+            if cached_ctx:
+                working_prompt = (
+                    f"{working_prompt}\n\n"
+                    f"[ไฟล์อ้างอิงล่าสุดในห้องแชทนี้ (เรียงตามลำดับเวลา สามารถเชื่อมโยงข้ามไฟล์ได้)]:\n{cached_ctx}"
+                )
 
     is_compound = (dec_route == "compound" and dec_conf >= 0.55)
 
@@ -1019,6 +1079,56 @@ async def query_ai_chat(
     # Defensive fallback for non-tool models that emit a legacy [MEMO: ...] tag despite the prompt ban; sanitizer strips the tag.
     memo_match = AGENTIC_MEMO_TAG_REGEX.search(raw_answer or "")
     learned_memo = memo_match.group(1).strip() if memo_match else ""
+
+    # Wrong-Language Self-Repair (0ms overhead on normal turns):
+    # Catches rare cases where Japanese search/OCR context pulls the LLM into replying in full Japanese prose
+    # on a Thai or English turn, rewriting cleanly into natural Yukino Thai/English before sanitization.
+    if (
+        raw_answer
+        and target_language in ("th", "en")
+        and detect_unexpected_japanese_reply(raw_answer, raw_user_query, target_lang=target_language)
+    ):
+        api_log(f"LanguageRepair -> unexpected Japanese reply on target_lang={target_language}; rewriting cleanly")
+        if target_language == "th":
+            lang_sys = (
+                "You are Yukino Yukinoshita (ยูกิโนะชิตะ ยูกิโนะ). The draft reply below was mistakenly written in Japanese "
+                "instead of Thai. Translate and rewrite the ENTIRE reply into natural, composed, articulate Thai "
+                "in Yukino's Service Club persona (use 'ฉัน', 'นาย', and polite female particles 'ค่ะ'/'นะคะ'; "
+                "never use 'ครับ', 'จ้า', or 'จ๊ะ'). Preserve all factual content, bullet structure, game/anime proper nouns, "
+                "and Markdown links accurately. Return ONLY the rewritten Thai reply with zero explanations."
+            )
+        else:
+            lang_sys = (
+                "You are Yukino Yukinoshita. The draft reply below was mistakenly written in Japanese instead of English. "
+                "Translate and rewrite the ENTIRE reply into natural, composed, articulate English in Yukino's persona. "
+                "Preserve all factual content, bullet structure, proper nouns, and Markdown links accurately. "
+                "Return ONLY the rewritten English reply with zero explanations."
+            )
+        lang_msgs = [
+            {"role": "system", "content": lang_sys},
+            {"role": "user", "content": f"Draft reply to rewrite:\n{raw_answer}"},
+        ]
+        repaired_lang = ""
+        try:
+            if GEMINI_API_KEY:
+                repaired_lang = await call_gemini_chat_messages(
+                    lang_msgs,
+                    temperature=0.2,
+                    purpose="LanguageRepair",
+                    thinking_level="MINIMAL",
+                )
+            if not repaired_lang:
+                repaired_lang = await call_cloudflare_gemma_chat(
+                    lang_msgs, temperature=0.2, max_tokens=2048, purpose="LanguageRepair"
+                )
+        except Exception as e:
+            api_log(f"LanguageRepair -> skipped ({type(e).__name__})")
+        if (
+            repaired_lang
+            and len(repaired_lang.strip()) >= 20
+            and not detect_unexpected_japanese_reply(repaired_lang, raw_user_query, target_lang=target_language)
+        ):
+            raw_answer = repaired_lang
 
     # Universal single-shot self-repair if BPE sampling produced mixed-script gibberish (e.g. 'โฮชิมachi ส이เซ이')
     corrupted_tokens = detect_mixed_script_corruption(raw_answer, raw_user_query) if raw_answer else []

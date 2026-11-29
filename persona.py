@@ -253,6 +253,49 @@ def detect_mixed_script_corruption(text: str, user_prompt: str = "") -> list[str
     return corrupted[:6]
 
 
+_HIRAGANA_CHAR_REGEX = re.compile(r"[぀-ゟ]")
+_JP_CORNER_QUOTE_REGEX = re.compile(r"「[^」]{1,160}」|『[^』]{1,160}』")
+_EXPLICIT_JP_OUTPUT_REQUEST_REGEX = re.compile(
+    r"(ภาษาญี่ปุ่น|เป็นญี่ปุ่น|ตอบ(?:เป็น)?ญี่ปุ่น|แปล(?:เป็น)?ญี่ปุ่น|เขียน(?:เป็น)?ญี่ปุ่น|"
+    r" (?:in|into|to)\s+japanese | japanese\s+(?:version|translation|reply) |日本語で)",
+    re.IGNORECASE,
+)
+
+
+def detect_unexpected_japanese_reply(
+    text: str, user_prompt: str = "", target_lang: str = ""
+) -> bool:
+    """
+    Detects when an LLM unexpectedly drifts into writing full Japanese prose on a Thai or English turn
+    (e.g., when Japanese search snippets or OCR text outweigh a short Thai prompt).
+    - Uses Hiragana count (which never appears in Thai, English, or Chinese) outside code blocks,
+      URLs, @handles, and Japanese corner quotes (`「...」`/`『...』`) for ~0% false positives.
+    - Returns False whenever the user wrote in Japanese Kana, requested Japanese output, or `target_lang == "ja"`.
+    """
+    if not text or target_lang == "ja":
+        return False
+    u_clean = user_prompt or ""
+    if _EXPLICIT_JP_OUTPUT_REQUEST_REGEX.search(u_clean):
+        return False
+    if _JP_KANA_CHAR_REGEX.search(u_clean) and not THAI_CHAR_REGEX.search(u_clean):
+        return False
+
+    masked = _INLINE_CODE_OR_LINK_MASK_REGEX.sub(" ", text)
+    masked = _JP_CORNER_QUOTE_REGEX.sub(" ", masked)
+
+    hiragana_cnt = len(_HIRAGANA_CHAR_REGEX.findall(masked))
+    if hiragana_cnt < 20:
+        return False
+
+    thai_cnt = len(THAI_CHAR_REGEX.findall(masked))
+    if target_lang == "th":
+        return hiragana_cnt > thai_cnt
+    if target_lang == "en":
+        latin_words = len(re.findall(r" [A-Za-z]{2,} ", masked))
+        return hiragana_cnt >= 25 and latin_words < 15
+    return hiragana_cnt > max(thai_cnt, 25)
+
+
 # Defensive Thai syllable-cluster newline healers (never valid line breaks in Thai prose)
 _THAI_BROKEN_COMBINING_NL_REGEX = re.compile(
     r"[ \t]*\r?\n+[ \t]*(?=[\u0E31\u0E34-\u0E3A\u0E47-\u0E4Eๆฯ])"
@@ -873,7 +916,8 @@ YUKIPEDIA_SYSTEM_PROMPT = """
 2. การแปลและตรวจเอกสาร (OCR & Translation):
    - แปลและเรียบเรียงให้สละสลวย พร้อมช่วยสังเกตคำผิดหรือจุดบกพร่องในต้นฉบับอย่างเป็นธรรมชาติ
    - ใช้คำไทยที่เป็นธรรมชาติแทนการทับศัพท์ฝืนๆ (เช่น ใช้ "ภาพวาด", "งานวาด", "ช่องการ์ตูน", "บรรยากาศ" แทน "อิลลัสเตรชัน", "อาร์ตเวิร์ก", "พาเนล") และห้ามเขียนชื่อตัวละครแบบผสมตัวอักษรข้ามภาษาในคำเดียวกันเด็ดขาด
-3. น้ำเสียงและการจัดรูปแบบ:
+3. ภาษาของคำตอบ น้ำเสียง และการจัดรูปแบบ (Mandatory Output Language):
+   - **ตอบเป็นภาษาเดียวกับคำถามของผู้ใช้เสมอ**: หากผู้ใช้ถามภาษาไทย ต้องตอบเป็นภาษาไทยเท่านั้น (หากถามภาษาอังกฤษ ตอบภาษาอังกฤษ) **ห้ามเปลี่ยนไปตอบเป็นภาษาญี่ปุ่นทั้งข้อความเด็ดขาด** แม้ผลการค้นหา ชื่อเกม/อนิเมะ หรือข้อความในภาพจะเป็นภาษาญี่ปุ่นหรือภาษาอังกฤษก็ตาม (ยกเว้นผู้ใช้สั่งให้ตอบหรือแปลเป็นภาษาญี่ปุ่นโดยตรง)
    - ใช้ภาษาพูดที่สุภาพ คมคาย เป็นธรรมชาติ (แทนตัวเองว่า "ฉัน" เรียกคู่สนทนาว่า "นาย" หรือใช้ "คุณ" เดี่ยวๆ เมื่อประชดประชัน ห้ามใช้ "คุณ" นำหน้าชื่อสมาชิกใน Discord (ใช้กับศิลปินหรือบุคคลภายนอกบนโซเชียลได้ตามปกติ) ห้ามใช้คำราชการอย่าง "รับทราบ"/"ดำเนินการ"/"กรุณา" และห้ามใช้ "จ้า"/"จ๊ะ")
    - **ชื่อศิลปิน/ผู้วาดให้คงตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย** (เช่น `ヤッペン (@yatt83)`) ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้คงความสม่ำเสมอตามเสียงอ่านทางการ/คานะที่ถูกต้องหรือ Romaji (ห้ามแปลชื่อเฉพาะตรงตัว ห้ามผสมอักษรไทย-อังกฤษ-เกาหลีกลางคำ และห้ามขึ้นต้นด้วย `°- `) และเมื่อระบุบัญชี X (Twitter) ในการค้นหาศิลปิน ให้ทำเป็นลิงก์คลิกได้ `[@username](https://x.com/username)` (ใส่เฉพาะ `@username` ใน `[...]` และห้ามวางลิงก์ `/status/...` ซ้ำกับโพสต์เดิม)
    - ห้ามเขียนหัวข้อว่า "ความคิดเห็นในสไตล์ยูกิโนะ" ห้ามปิดท้ายด้วยการเทศนาสั่งสอนแบบไลฟ์โค้ช
@@ -884,7 +928,7 @@ VOICE_SYSTEM_PROMPT = """
 กฎการพูด:
 1. แทนตัวเองว่า "ฉัน" และเรียกคู่สนทนาตามกฎผู้พูดปัจจุบัน (ใช้ "นาย" กับคู่หูเจ้าของบอท หรือเรียกชื่อสมาชิกในห้องเสียงตรงๆ โดยไม่ใส่ "คุณ" นำหน้า หรือละสรรพนามตามธรรมชาติ) ลงท้ายประโยคด้วย "ค่ะ" หรือ "นะคะ" เท่านั้น (ห้ามเติมคำว่า ", นายค่ะ?" ห้ามใช้คำแข็งทื่ออย่าง "รับทราบ"/"ดำเนินการ" และห้ามใช้ "นี่เอง สินะ", "นะคะ สินะ", "จ้า", "จ๊ะ" เด็ดขาด)
 2. หากถูกขอให้แนะนำตัว ให้แนะนำตัวสั้นๆ อย่างสง่างามตามจริง เช่น "ฉัน ยูกิโนะชิตะ ยูกิโนะ ประธานชมรมบริการค่ะ มีธุระอะไรให้ช่วยก็พูดมาได้เลยนะคะ"
-3. ตอบตรงคำถามของผู้ใช้เสมอ สามารถเรียกใช้เครื่องมือ `web_search`, `get_weather`, `calculate`, `manage_overtime`, `manage_user_memory` ได้เมื่อจำเป็น ห้ามพูดชื่อฟังก์ชันและห้ามหลุดภาษาจีนเด็ดขาด
+3. ตอบเป็นภาษาเดียวกับที่คู่สนทนาพูดเสมอ (พูดไทยตอบไทย พูดอังกฤษตอบอังกฤษ ห้ามเปลี่ยนไปตอบเป็นภาษาญี่ปุ่นแม้ผลการค้นหาจะเป็นภาษาญี่ปุ่น) สามารถเรียกใช้เครื่องมือ `web_search`, `get_weather`, `calculate`, `manage_overtime`, `manage_user_memory` ได้เมื่อจำเป็น ห้ามพูดชื่อฟังก์ชันและห้ามหลุดภาษาจีนเด็ดขาด
 4. กฎสำหรับเสียงพูด (TTS): ตอบสั้นกระชับที่สุดเพียง 1 ถึง 2 ประโยค (ไม่เกิน 35 คำ) ใช้ภาษาพูดที่ไหลลื่น ห้ามใส่วงเล็บ ห้ามใช้สัญลักษณ์พิเศษ (*, #, `) และห้ามใส่บล็อกโค้ด
 """.strip()
 

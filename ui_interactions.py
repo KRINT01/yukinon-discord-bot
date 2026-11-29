@@ -209,6 +209,75 @@ def _extract_clean_artist_or_topic_hint(
     return ""
 
 
+_UI_THAI_CHAR_REGEX = re.compile(r"[\u0E00-\u0E7F]")
+_UI_KANA_CHAR_REGEX = re.compile(r"[\u3040-\u30FF]")
+_UI_EXPLICIT_JP_REQ_REGEX = re.compile(
+    r"(ภาษาญี่ปุ่น|เป็นญี่ปุ่น|ตอบ(?:เป็น)?ญี่ปุ่น|แปล(?:เป็น)?ญี่ปุ่น|\b(?:in|into|to)\s+japanese\b|日本語で)",
+    re.IGNORECASE,
+)
+
+
+def _detect_target_language_from_query(user_query: str) -> str:
+    """Determines button follow-up output language from the user's original query (defaults to Thai on bare links)."""
+    q = URL_REGEX.sub(" ", user_query or "").strip()
+    if not q:
+        return "th"
+    if _UI_EXPLICIT_JP_REQ_REGEX.search(q):
+        return "ja"
+    has_th = bool(_UI_THAI_CHAR_REGEX.search(q))
+    has_kana = bool(_UI_KANA_CHAR_REGEX.search(q))
+    if has_kana and not has_th:
+        return "ja"
+    if has_th:
+        return "th"
+    if re.search(r"[A-Za-z]{3,}", q):
+        return "en"
+    return "th"
+
+
+def _build_button_search_hint(user_query: str, bot_reply: str, btn_type: str = "generic") -> str:
+    """
+    Builds a crisp, topic-anchored `[SEARCH_HINT: ...]` for search-enabled follow-up buttons so
+    DDGS/Tavily/Wikipedia search the actual subject + facets instead of raw Thai button boilerplate
+    (e.g. 'PSO2 NGS beginner guide build tips' instead of 'PSO2 NGS ช่วยแนะนำแนวทางการเล่น...').
+    """
+    clean_q = URL_REGEX.sub(" ", user_query or "")
+    clean_q = re.sub(r"[\r\n]+", " ", clean_q).strip()
+    clean_q = re.sub(
+        r"(ตอนนี้มี|มีอะไรบ้าง|เล่นอะไรดี|และเล่น|ช่วยแนะนำ|ช่วยสรุป|ช่วยหา|ช่วยเช็ค|คืออะไร|ดีไหม|คุ้มไหม|น่าเล่นไหม|"
+        r"เป็นยังไง|ต่างกันยังไง|หน่อย|ครับ|ค่ะ|นะคะ|นะ|มั้ย|ไหม|\?)",
+        " ",
+        clean_q,
+        flags=re.IGNORECASE,
+    )
+    clean_q = re.sub(r"\s+", " ", clean_q).strip(" ,.-:")
+
+    # Fall back to English/title entity from bot_reply if original user_query was a bare URL or image
+    if len(clean_q) < 3 and bot_reply:
+        bold_m = re.search(r"\*\*([^*]{3,55})\*\*", bot_reply)
+        if bold_m:
+            clean_q = bold_m.group(1).strip()
+        else:
+            en_m = re.search(r"\b[A-Za-z][A-Za-z0-9_.-]{1,25}(?:[ \t]+[A-Za-z0-9_.-]{1,25}){0,4}\b", bot_reply)
+            if en_m:
+                clean_q = en_m.group(0).strip()
+
+    if len(clean_q) < 2:
+        return ""
+
+    subject = clean_q[:80].strip()
+    facet_map = {
+        "game_build": "beginner guide build tips class progression",
+        "thai_price": "price Thailand model kit scale review",
+        "compare_alt": "comparison vs alternatives specs review",
+        "news_impact": "latest update news impact analysis",
+        "pros_cons": "pros cons review worth it",
+        "generic": "overview details guide",
+    }
+    facet = facet_map.get(btn_type, facet_map["generic"])
+    return f"{subject} {facet}".strip()[:135]
+
+
 _MD_LINK_OR_URL_SPLIT_REGEX = re.compile(r"(\[[^\]]*\]\([^)]+\)|https?://\S+)")
 _UI_CODE_FENCE_SPLIT_REGEX = re.compile(r"(```[\s\S]*?```)")
 _X_LINE_CUE_REGEX = re.compile(r"(?:\bX\b|twitter|x\.com|บัญชี|แอค|ทวิตเตอร์)", re.IGNORECASE)
@@ -544,7 +613,7 @@ class CodeReviewActionView(AutoDisappearingView):
 
     async def _run_followup(self, interaction: discord.Interaction, followup_instruction: str):
         await interaction.response.defer(thinking=True)
-        cached_files = get_cached_channel_attachments(self.channel_id, max_total_chars=45000)
+        cached_files = get_cached_channel_attachments(self.channel_id, max_total_chars=45000, code_only=True)
         composed = (
             f"{followup_instruction}\n\n"
             f"### [บริบทคำถามและการวิเคราะห์ก่อนหน้า]:\n"
@@ -580,6 +649,8 @@ class CodeReviewActionView(AutoDisappearingView):
                 "complexity_score": 2.0,
                 "complexity_confidence": 0.90,
                 "is_button_followup": True,
+                "isolate_context": True,
+                "target_language": _detect_target_language_from_query(self.original_prompt),
             },
             tool_ctx=tool_ctx,
         )
@@ -851,17 +922,20 @@ class GeneralAssistantActionView(AutoDisappearingView):
     ):
         await interaction.response.defer(thinking=True)
 
-        # Prefer THIS message's bound `source_ctx`; only fall back to channel attachment cache if absent
-        fallback_cached_ctx = ""
-        if not self.source_ctx:
-            fallback_cached_ctx = get_cached_channel_attachments(self.channel_id, max_total_chars=12000)
-
         is_deep_img = (instruction == "__DEEP_IMAGE_INSPECT__")
         is_artist_btn = ("ศิลปิน" in btn_label) or ("ผลงาน" in btn_label)
         is_lore_btn = ("ตัวละคร" in btn_label) or ("มุก" in btn_label)
         is_product_btn = ("ราคา" in btn_label) or ("สเกล" in btn_label)
+        is_compare_btn = ("ตัวเลือก" in btn_label) or ("รุ่นใกล้เคียง" in btn_label) or ("สเกล" in btn_label)
+        is_pros_cons_btn = ("ข้อดี" in btn_label)
         is_game_btn = ("Build" in btn_label) or ("แนวทางเล่น" in btn_label)
         is_news_btn = ("ผลกระทบ" in btn_label) or ("แนวโน้ม" in btn_label)
+
+        # Prefer THIS message's bound `source_ctx`; ONLY fall back to channel attachment cache for
+        # art/visual/lore buttons (never leak stale manga/PDF OCR into game/news/product/general buttons!).
+        fallback_cached_ctx = ""
+        if not self.source_ctx and (is_artist_btn or is_deep_img or is_lore_btn):
+            fallback_cached_ctx = get_cached_channel_attachments(self.channel_id, max_total_chars=12000)
 
         deep_visual_block = ""
         if is_deep_img:
@@ -919,15 +993,27 @@ class GeneralAssistantActionView(AutoDisappearingView):
                 self.bot_reply,
                 fallback_cached_ctx,
             )
-        if use_search and is_artist_btn:
-            artist_hint = _extract_clean_artist_or_topic_hint(
-                self.source_ctx,
-                self.bot_reply,
-                fallback_cached_ctx=fallback_cached_ctx,
-                user_query=self.user_query,
-            )
-            if artist_hint:
-                search_hint_tag = f"\n[SEARCH_HINT: {artist_hint}]"
+        if use_search:
+            if is_artist_btn:
+                artist_hint = _extract_clean_artist_or_topic_hint(
+                    self.source_ctx,
+                    self.bot_reply,
+                    fallback_cached_ctx=fallback_cached_ctx,
+                    user_query=self.user_query,
+                )
+                if artist_hint:
+                    search_hint_tag = f"\n[SEARCH_HINT: {artist_hint}]"
+            else:
+                hint_type = (
+                    "game_build" if is_game_btn
+                    else ("thai_price" if ("ราคา" in btn_label)
+                    else ("compare_alt" if is_compare_btn
+                    else ("news_impact" if is_news_btn
+                    else ("pros_cons" if is_pros_cons_btn else "generic"))))
+                )
+                topic_hint = _build_button_search_hint(self.user_query, self.bot_reply, btn_type=hint_type)
+                if topic_hint:
+                    search_hint_tag = f"\n[SEARCH_HINT: {topic_hint}]"
 
         forbid_tables_here = bool(is_artist_btn or is_lore_btn or is_deep_img)
 
@@ -941,7 +1027,8 @@ class GeneralAssistantActionView(AutoDisappearingView):
         # Deterministic button plan:
         # - `complexity_score=1.6` keeps Gemini thinking at `LOW` (prevents Thai prose glitches at MINIMAL)
         # - `is_button_followup=True` prevents slow 32s `HeavyDoc` Hydrogen escalation on 8p manga follow-ups
-        # - `isolate_context=True` prevents earlier posts/artists in `channel_memory` from polluting THIS button's post
+        # - `isolate_context=True` strictly anchors every button to THIS message (never earlier unrelated posts)
+        # - `target_language` locks reply language to the user's original query (Thai/English)
         # - `no_tables=True` blocks pipe tables on artist profiles, character lore, and deep image inspections
         dec_plan = {
             "route": "web_search" if use_search else "chat",
@@ -953,7 +1040,8 @@ class GeneralAssistantActionView(AutoDisappearingView):
             "complexity_score": 1.6,
             "complexity_confidence": 0.90,
             "is_button_followup": True,
-            "isolate_context": bool(self.source_ctx or is_artist_btn or is_deep_img),
+            "isolate_context": True,
+            "target_language": _detect_target_language_from_query(self.user_query),
             "no_tables": forbid_tables_here,
         }
         if btn_search_domain:

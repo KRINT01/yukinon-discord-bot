@@ -491,7 +491,12 @@ def prune_stale_attachments(ttl_sec: int = 1800):
     prune_temp_image_cache()
 
 
-def get_cached_channel_attachments(channel_id: int | None, ttl_sec: int = 1800, max_total_chars: int = 85000) -> str:
+def get_cached_channel_attachments(
+    channel_id: int | None,
+    ttl_sec: int = 1800,
+    max_total_chars: int = 85000,
+    code_only: bool = False,
+) -> str:
     """Returns combined recent attachments for a channel in chronological order within RAM/token bounds."""
     if channel_id is None:
         return ""
@@ -503,6 +508,8 @@ def get_cached_channel_attachments(channel_id: int | None, ttl_sec: int = 1800, 
     selected = []
     used_chars = 0
     for item in reversed(entries):
+        if code_only and not item.get("is_code"):
+            continue
         c = item.get("content") or ""
         if not c:
             continue
