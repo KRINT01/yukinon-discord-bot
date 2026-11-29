@@ -236,7 +236,7 @@ def _extract_verified_x_handles(*texts: str) -> list[str]:
         for m in _X_HANDLE_URL_REGEX.finditer(txt):
             _add(m.group(1))
         for m in re.finditer(
-            r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]{2,30})(?=[/?#\s)\]}>]|$)",
+            r"https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/([A-Za-z0-9_]{2,30})(?=[/?#\s)\]}'>]|$)",
             txt,
             re.IGNORECASE,
         ):
@@ -616,7 +616,7 @@ class CodeReviewActionView(AutoDisappearingView):
 
 
 # ==============================================================================
-# 2. DYNAMIC DOMAIN-TAILORED SUGGESTION VIEW (PHASE 4: DECISION-1 TOP-K RANKING)
+# 2. DYNAMIC DOMAIN-TAILORED SUGGESTION VIEW (PHASE 4-5: DECISION-1 TOP-K RANKING)
 # ==============================================================================
 # Each entry: key -> (label, emoji, instruction, use_search)
 FOLLOWUP_ACTION_REGISTRY: dict[str, tuple[str, str, str, bool]] = {
@@ -686,6 +686,12 @@ FOLLOWUP_ACTION_REGISTRY: dict[str, tuple[str, str, str, bool]] = {
         "คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย และคงชื่อตัวละครให้สอดคล้องกับบริบทก่อนหน้าค่ะ",
         True,
     ),
+    "deep_image_inspect": (
+        "ดูรายละเอียดภาพเพิ่ม",
+        "📌",
+        "__DEEP_IMAGE_INSPECT__",
+        False,
+    ),
 }
 
 
@@ -695,12 +701,14 @@ def _select_dynamic_button_specs(
     has_foreign_dialogue: bool,
     has_artist_or_social: bool,
     triage_type: str,
+    has_visual_image: bool = False,
 ) -> list[tuple[str, str, discord.ButtonStyle, str, bool]] | None:
     """
-    Phase 4 Dynamic Button Ranker:
+    Phase 4-5 Dynamic Button Ranker:
     Selects the top 2-3 follow-up buttons using Decision-1's calibrated `button_scores`
-    (scored at 0 extra latency during the main orchestration pass), while preserving
-    structural pins (`🎨 แปลลงภาพ (In-Bubble)` for visual Japanese comic dialogue) and
+    (11 atomic actions scored at 0 extra latency during the main orchestration pass,
+    including `deep_image_inspect` for fanart/photos without speech bubbles), while preserving
+    the structural pin (`🎨 แปลลงภาพ (In-Bubble)`) for visual Japanese comic dialogue and
     context-aware eligibility guardrails. Returns `None` to fall back to static domain
     defaults if Decision-1 scores are absent or fewer than 2 strong actions qualify.
     """
@@ -731,6 +739,9 @@ def _select_dynamic_button_specs(
             continue
 
         # Context-aware eligibility guardrails to keep buttons sharp and relevant
+        if key == "deep_image_inspect":
+            if not has_visual_image or has_foreign_dialogue:
+                continue
         if key == "find_artist_works":
             if not has_artist_or_social or domain == "product" or triage_type == "real_world_product":
                 continue
@@ -848,6 +859,10 @@ class GeneralAssistantActionView(AutoDisappearingView):
         is_deep_img = (instruction == "__DEEP_IMAGE_INSPECT__")
         is_artist_btn = ("ศิลปิน" in btn_label) or ("ผลงาน" in btn_label)
         is_lore_btn = ("ตัวละคร" in btn_label) or ("มุก" in btn_label)
+        is_product_btn = ("ราคา" in btn_label) or ("สเกล" in btn_label)
+        is_game_btn = ("Build" in btn_label) or ("แนวทางเล่น" in btn_label)
+        is_news_btn = ("ผลกระทบ" in btn_label) or ("แนวโน้ม" in btn_label)
+
         deep_visual_block = ""
         if is_deep_img:
             instruction = (
@@ -893,7 +908,7 @@ class GeneralAssistantActionView(AutoDisappearingView):
                                 "is_code": False,
                                 "timestamp": time.time(),
                             })
-                        break
+                    break
 
         search_hint_tag = ""
         verified_x_handles: list[str] = []
@@ -916,6 +931,13 @@ class GeneralAssistantActionView(AutoDisappearingView):
 
         forbid_tables_here = bool(is_artist_btn or is_lore_btn or is_deep_img)
 
+        btn_search_domain = (
+            "artist_social" if is_artist_btn
+            else ("product_tech" if is_product_btn
+            else ("video_game" if is_game_btn
+            else ("news_realtime" if is_news_btn else "")))
+        )
+
         # Deterministic button plan:
         # - `complexity_score=1.6` keeps Gemini thinking at `LOW` (prevents Thai prose glitches at MINIMAL)
         # - `is_button_followup=True` prevents slow 32s `HeavyDoc` Hydrogen escalation on 8p manga follow-ups
@@ -934,6 +956,9 @@ class GeneralAssistantActionView(AutoDisappearingView):
             "isolate_context": bool(self.source_ctx or is_artist_btn or is_deep_img),
             "no_tables": forbid_tables_here,
         }
+        if btn_search_domain:
+            dec_plan["search_domain"] = btn_search_domain
+            dec_plan["search_domain_confidence"] = 0.95
 
         extra_grounding_rule = (
             " และห้ามแต่งเติมรายละเอียดของภาพ (เช่น ใบหน้า สีหน้า ดวงตา หรือส่วนที่ถูกครอปออกนอกเฟรม) "
@@ -1087,14 +1112,34 @@ def build_contextual_suggestion_view(
         )
         or domain == "social_art"
     )
+    has_visual_image = bool(
+        triage_type in ("anime_fanart", "real_world_product", "manga_comic", "meme_casual")
+        or any(
+            tag in ctx_lower
+            for tag in (
+                "=== embedded image",
+                "=== image",
+                "=== unified multi-image",
+                "=== vision analysis & ocr",
+            )
+        )
+        or (
+            source_message is not None
+            and any(
+                a.filename.lower().endswith(IMAGE_EXTENSIONS)
+                for a in (getattr(source_message, "attachments", None) or [])
+            )
+        )
+    )
 
-    # Phase 4: Prefer Decision-1 dynamic top-K button ranking when calibrated `button_scores` are available
+    # Phase 4-5: Prefer Decision-1 dynamic top-K button ranking when calibrated `button_scores` are available
     dynamic_specs = _select_dynamic_button_specs(
         domain=domain,
         button_scores=(decision_plan or {}).get("button_scores"),
         has_foreign_dialogue=has_foreign_dialogue,
         has_artist_or_social=has_artist_or_social,
         triage_type=triage_type,
+        has_visual_image=has_visual_image,
     )
     if dynamic_specs:
         return GeneralAssistantActionView(

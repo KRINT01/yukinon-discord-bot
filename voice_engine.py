@@ -1586,6 +1586,26 @@ async def handle_spoken_voice_command(
                     )
                     return
 
+        # 4.0 Semantic Microphone / Audio Check via Decision-1 (catches 'เสียงฉันกระตุกไหม', 'ไมค์เบามั้ย', etc.)
+        if (
+            v_action == "mic_test"
+            and v_action_conf >= 0.75
+            and (explicit_wake or human_count_in_vc == 1 or addressed_prob >= 0.60)
+        ):
+            test_reply = (
+                f'ฉันได้ยินเสียงพูดในห้องเสียงชัดเจนแล้วค่ะ (ข้อความที่ได้ยินคือ: **"{cleaned}"**) '
+                "ไม่ต้องพูดย้ำหลายรอบหรอกนะคะ"
+            )
+            test_reply = sanitize_yukino_output(test_reply, cleaned, speaker_user, speaker_name)
+            _record_voice_room_turn(gid, "Yukinon", test_reply, is_bot=True)
+            if text_channel:
+                await text_channel.send(
+                    f"✅ **[🎙️ ทดสอบไมค์ — ได้ยินเสียงของ `{speaker_name}` ชัดเจนค่ะ]:** `{cleaned}`\n"
+                    f"**[🔊 Yukinon Voice]:** {test_reply}"
+                )
+            await speak_in_voice_channel(guild, test_reply, fallback_channel=text_channel)
+            return
+
         # 4A. Natural-language Start Scribe ('เดี๋ยวคุยงานกันนะ ช่วยนั่งฟังจดให้หน่อย')
         if (
             guild

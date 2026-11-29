@@ -48,7 +48,7 @@ _TOFU_PUA_REGEX = re.compile(r"[\uE000-\uF8FF\uFFFD]")
 # Isolated Simplified-Chinese / Chinese-only function-word leak stripper (safe on Japanese Kanji!)
 _CHINESE_ONLY_LEAK_REGEX = re.compile(
     r"(?:才行|的话|其实|但是|因为|所以|应该|觉得|而且|怎么|什么|没有|这里|那里|已经|可以|需要|虽然|不过|还有|就是|还是|这个|那个|非常|这样|那样|"
-    r"(?<=[\u0E00-\u0E7F\s])[呢吗吧哦啊啦嘛呀哇哪啥咱您们这那为从对给把被让](?=[\u0E00-\u0E7F\s.,!?\"')\]]|$))"
+    r"(?<=[\u0E00-\u0E7F\s])[呢吗吧哦啊啦嘛呀哇哪啥咱您们这那为从对给把被让](?=[\u0E00-\u0E7F\s.,!?\"')\]\n]|$))"
 )
 
 # Mixed-script corruption detection (Korean Hangul leaks & Thai+lowercase-Latin mid-word hybrids like 'โฮชิมachi', 'ส이เซ이')
@@ -161,7 +161,6 @@ def _clean_links_and_suppress_duplicate_previews(
         is_angle_wrapped = raw_url.startswith("<") and raw_url.endswith(">")
         bare_url = raw_url[1:-1] if is_angle_wrapped else raw_url
 
-        # 1. Duplicate of the exact post URL the user just shared -> unwrap to clean text (ZERO duplicate preview!)
         if _is_duplicate_of_posted_url(bare_url, exact_urls, x_status_ids, pixiv_ids):
             if raw_label and not raw_label.lower().startswith(("http://", "https://")):
                 return raw_label
@@ -172,7 +171,6 @@ def _clean_links_and_suppress_duplicate_previews(
             )
             return f"@{mx_h.group(1)}" if mx_h else ""
 
-        # 2. Clean up messy X profile links where display name + (@handle) were stuffed inside `[...]`
         m_prof = _X_PROFILE_URL_REGEX.match(bare_url)
         if m_prof:
             handle = m_prof.group(1)
@@ -189,14 +187,12 @@ def _clean_links_and_suppress_duplicate_previews(
                 return f"[@{handle}]({link_url})"
             return f"[@{handle}]({link_url})"
 
-        # 3. Suppress social preview cards on normal post summaries
         if suppress_social_embeds and not is_angle_wrapped and _SOCIAL_DOMAIN_URL_REGEX.match(bare_url):
             return f"[{raw_label}](<{bare_url}>)"
         return f"[{raw_label}]({raw_url})"
 
     out = _MD_LINK_REGEX.sub(_clean_md_link, prose)
 
-    # Strip any bare duplicate posted URL (outside existing markdown links)
     if exact_urls or x_status_ids or pixiv_ids:
         segs = re.split(r"(\[[^\]\n]+\]\([^)\s]+\))", out)
         for idx in range(0, len(segs), 2):
@@ -255,6 +251,7 @@ def detect_mixed_script_corruption(text: str, user_prompt: str = "") -> list[str
             corrupted.append(tok)
 
     return corrupted[:6]
+
 
 # Defensive Thai syllable-cluster newline healers (never valid line breaks in Thai prose)
 _THAI_BROKEN_COMBINING_NL_REGEX = re.compile(
@@ -381,9 +378,8 @@ def normalize_markdown_code_fences(text: str) -> str:
                     code_part, _, trailing = m_tr.group(1), m_tr.group(2), m_tr.group(3)
                     code_r = code_part.rstrip()
                     tr_s = trailing.lstrip()
-                    # Guard: do NOT split literal `"```"` / `'```'` inside string literals or regexes
                     is_string_literal = (
-                        code_r.endswith(('"', "'", "r\"", "r'", "f\"", "f'"))
+                        code_r.endswith(('"', "'", 'r"', "r'", 'f"', "f'"))
                         or (tr_s and tr_s[0] in ('"', "'", ")", "]", "}", ",", ";", "+"))
                     )
                     if not is_string_literal:
@@ -413,10 +409,8 @@ def _strip_stray_cjk_preserving_japanese(text: str) -> str:
         start, end = m.span()
         prev_window = text[max(0, start - 2) : start]
         next_window = text[end : min(len(text), end + 2)]
-        # Preserve Kanji directly adjacent to Japanese Hiragana/Katakana (e.g. お兄さん)
         if _JP_KANA_CHAR_REGEX.search(prev_window) or _JP_KANA_CHAR_REGEX.search(next_window):
             return m.group(0)
-        # Preserve Kanji enclosed inside Japanese quotation marks 「...」 / 『...』
         if prev_window.endswith(("「", "『")) or next_window.startswith(("」", "』")):
             return m.group(0)
         return ""
@@ -524,7 +518,6 @@ def _sanitize_prose_segment(
     if not allow_cjk:
         s = _strip_stray_cjk_preserving_japanese(s)
     elif not CJK_LEAK_REGEX.search(user_prompt or ""):
-        # Even on Japanese/social turns (where Kanji titles are preserved), strip obvious Chinese-only function-word leaks
         s = _CHINESE_ONLY_LEAK_REGEX.sub("", s)
     if not allow_hangul:
         s = _HANGUL_CHAR_REGEX.sub("", s)
@@ -542,31 +535,28 @@ def _sanitize_prose_segment(
     # 3. Fix out-of-character male particles & casual endings
     s = re.sub(r"(?:ครับ\s*/\s*ค่ะ|ค่ะ\s*/\s*ครับ)", "ค่ะ", s)
     s = re.sub(r"(?:นะครับ\s*/\s*นะคะ|นะคะ\s*/\s*นะครับ)", "นะคะ", s)
-    s = re.sub(r"นะครับ(?=$|[\s\n\r.!?)\"'|\]])", "นะคะ", s)
-    s = re.sub(r"ครับผม(?=$|[\s\n\r.!?)\"'|\]])", "ค่ะ", s)
-    s = re.sub(r"(?:ครับ|คับ)(?=$|[\s\n\r.!?)\"'|\]])", "ค่ะ", s)
+    s = re.sub(r"นะครับ(?=$|[\s\n\r.!?) \"'|\]])", "นะคะ", s)
+    s = re.sub(r"ครับผม(?=$|[\s\n\r.!?) \"'|\]])", "ค่ะ", s)
+    s = re.sub(r"(?:ครับ|คับ)(?=$|[\s\n\r.!?) \"'|\]])", "ค่ะ", s)
     s = re.sub(r"โอเคคะ", "เข้าใจแล้วค่ะ", s)
     s = re.sub(r"เบื่ออ่ะ", "รำคาญใจนะคะ", s)
     s = re.sub(r"นะคะ\s*(?:จ๊ะ|จ้า|จ้ะ)", "นะคะ", s)
     s = re.sub(r"นะ\s*(?:จ๊ะ|จ้า|จ้ะ)", "นะคะ", s)
     s = re.sub(r"เลย\s*(?:จ้า|จ๊ะ|จ้ะ)", "เลยค่ะ", s)
-    s = re.sub(r"(?:จ้า|จ๊ะ|จ้ะ)(?=$|[\s\n\r.!?)\"'|\]])", "ค่ะ", s)
+    s = re.sub(r"(?:จ้า|จ๊ะ|จ้ะ)(?=$|[\s\n\r.!?) \"'|\]])", "ค่ะ", s)
 
     # 4. Enforce pronoun & name rules (strip trailing vocatives cleanly BEFORE owner-name replacement!)
     if is_owner_context:
-        # Remove unnatural trailing vocatives like ", KRINT ค่ะ?" or ", นายค่ะ?" instead of turning them into ", นายค่ะ?"
         s = re.sub(
             r"[,،]\s*(?:คุณ\s*)?(?:กรินทร์|ครินท์|krint|นาย)\s*(?:ค่ะ|คะ|นะคะ)?\s*\??(?=$|\s*\n)",
             "",
             s,
             flags=re.IGNORECASE,
         )
-        # Segment-level Thai check: English prose gets "you" (ceiling: mixed Thai/English segment is treated as Thai)
         s = OWNER_NAME_STRIP_REGEX.sub("นาย" if THAI_CHAR_REGEX.search(s) else "you", s)
         s = re.sub(r"นาย\s+นาย", "นาย", s)
         s = re.sub(r"(?:ค่ะ|นะคะ)\s*[,،]?\s*นาย\s*(?:ค่ะ|คะ|นะคะ)?\s*\??(?=$|\s*\n)", "ค่ะ", s)
     elif clean_other_name:
-        # Strip 'คุณ' before the Discord member's name (even if bolded/backticked), while preserving 1 space if glued to Thai
         _member_khun_pat = re.compile(
             rf"คุณ[ \t]*(?=(?:\*{{1,2}}|_|`)*[ \t]*{re.escape(clean_other_name)}(?!\w))",
             flags=re.IGNORECASE,
@@ -581,7 +571,6 @@ def _sanitize_prose_segment(
 
         s = _member_khun_pat.sub(_strip_member_khun, s)
 
-    # Strip 'คุณ' before Discord <@user_id> mentions ONLY (artists/people on X/social may keep 'คุณ' naturally)
     def _strip_mention_khun(m: re.Match) -> str:
         if m.start() > 0:
             prev_ch = s[m.start() - 1]
@@ -728,8 +717,17 @@ def try_instant_datetime_reply(user_text: str) -> str | None:
 
 
 def should_reply_to_message(
-    user_text: str, has_attachments: bool = False, is_instant_datetime: bool = False
+    user_text: str,
+    has_attachments: bool = False,
+    is_instant_datetime: bool = False,
+    decision_plan: dict | None = None,
 ) -> bool:
+    """
+    Decides whether Discord should reply-quote the user's message:
+    - Uses Decision-1's calibrated `complexity_score` when available (0 extra latency)
+      so trivial casual banter skips reply-quoting cleanly while substantive questions quote.
+    - Falls back to deterministic regex/length heuristics when Decision-1 was skipped.
+    """
     cleaned = user_text.strip()
     if is_instant_datetime or try_instant_datetime_reply(cleaned) is not None:
         return False
@@ -737,6 +735,18 @@ def should_reply_to_message(
         return False
     if has_attachments or URL_REGEX.search(cleaned):
         return True
+
+    if isinstance(decision_plan, dict) and decision_plan.get("complexity_score") is not None:
+        comp = float(decision_plan["complexity_score"])
+        comp_conf = float(decision_plan.get("complexity_confidence") or 0.0)
+        d_route = str(decision_plan.get("route") or "chat")
+        needs_action = bool(decision_plan.get("needs_web_search") or decision_plan.get("needs_tool_use"))
+        if comp_conf >= 0.70:
+            if comp < 0.60 and d_route == "chat" and not needs_action:
+                return False
+            if comp >= 1.20 or needs_action:
+                return True
+
     if SIMPLE_GREETING_ONLY_PATTERN.match(cleaned):
         return False
     if REQUEST_OR_QUESTION_PATTERN.search(cleaned) or len(cleaned) > 18:
@@ -749,6 +759,7 @@ async def maybe_react_to_discord_message(
     raw_llm_output: str = "",
     user_text: str = "",
     queued_reactions: list[str] | None = None,
+    decision_plan: dict | None = None,
 ):
     if not message:
         return
@@ -768,9 +779,14 @@ async def maybe_react_to_discord_message(
 
     combined = f"{user_text} {raw_llm_output}"
     if not chosen_emojis:
+        is_gap_moe_semantic = bool(
+            isinstance(decision_plan, dict)
+            and decision_plan.get("yukino_tone_cue") == "gap_moe_soft"
+            and float(decision_plan.get("tone_confidence") or 0.0) >= 0.75
+        )
         if re.search(r"(แพนซัง|แพนด้า|pan-san|pansan|panda)", combined, re.IGNORECASE):
             chosen_emojis.append("🐼")
-        elif CAT_TOPIC_REGEX.search(combined):
+        elif is_gap_moe_semantic or CAT_TOPIC_REGEX.search(combined):
             chosen_emojis.append("🐾")
         elif message.stickers:
             chosen_emojis.append("❄️")
@@ -901,5 +917,4 @@ CODE_SYSTEM_PROMPT = """
      * แท็กเปิด ` ```lang ` (เช่น ` ```tsx `, ` ```java `, ` ```sql `) **ต้องขึ้นบรรทัดใหม่ชิดซ้ายเสมอ** ห้ามพิมพ์ต่อท้ายข้อความหรือหัวข้อย่อยในบรรทัดเดียวกัน (ผิด: `- **วิธีแก้** ```tsx` | ถูก: ขึ้นบรรทัดใหม่แล้วค่อยพิมพ์ ` ```tsx `) และห้ามเว้นวรรคระหว่าง ` ``` ` กับชื่อภาษา
      * เนื้อหาโค้ดต้องเริ่มในบรรทัดถัดจาก ` ```lang ` และแท็กปิด ` ``` ` **ต้องอยู่บนบรรทัดเดี่ยวชิดซ้ายของตัวเองเสมอ**
    - ตอบตามภาษาที่ผู้ใช้พิมพ์ (ผู้ใช้พิมพ์ไทยตอบไทย พิมพ์อังกฤษตอบอังกฤษ) ด้วยน้ำเสียงสุภาพ สุขุม เฉียบคม (ภาษาไทย: แทนตัวเองว่า "ฉัน" เรียกคู่สนทนาว่า "นาย" หรือชื่อตรงๆ โดยห้ามใส่ "คุณ" นำหน้าชื่อสมาชิกใน Discord หรือใช้ "คุณ" เดี่ยวๆ เมื่อประชดประชัน ลงท้ายด้วย "ค่ะ"/"นะคะ" / ภาษาอังกฤษ: ใช้ "I" และ "you" ด้วยน้ำเสียงเดียวกัน ไม่ต้องใส่หางเสียงไทย) ห้ามใช้คำราชการอย่าง "รับทราบ"/"ดำเนินการ"/"กรุณา" ห้ามใช้ "จ้า"/"จ๊ะ" และห้ามหลุดตัวอักษรภาษาจีนเด็ดขาด
-   - ใช้หัวข้อย่อยและโค้ดบล็อกเป็นหลัก
 """.strip()

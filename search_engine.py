@@ -58,8 +58,9 @@ STOPWORD_ENTITIES = {
     "web", "extraction", "error", "readable", "found", "embed",
     "markdown", "json", "html", "table", "tables", "bullet", "bullets", "points", "checklist",
     "items", "in-bubble", "bubble", "ocr", "sfx", "canon", "lore",
-    "yukino", "yukinon", "yuki", "bot", "partner", "owner", "member", "user", "discord",
-    "ot", "ping", "ram", "status", "memory", "profile", "scribe", "voice",
+    "yukino", "yukinon", "yuki", "yukipedia", "bot", "partner", "owner", "member", "user", "discord",
+    "ot", "ping", "ram", "status", "memory", "profile", "scribe", "stopscribe", "voice",
+    "imagine", "manga", "wakeword", "vstatus", "join", "leave", "sync", "ask", "source", "clear", "calc", "menu",
     "hi", "hello", "hey", "thanks", "thank", "please", "sorry", "test", "check",
     "fix", "code", "bug", "log", "run", "try", "lol", "gg",
     "row", "col", "column", "header", "cell", "value", "item", "foo", "bar", "baz",
@@ -1041,7 +1042,7 @@ def _search_ddgs_sync(query: str, region_code: str, timelimit: str | None, max_r
     return hits
 
 
-async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
+async def run_safe_web_search_async(query: str, max_results: int = 5, search_domain: str | None = None) -> str:
     """
     High-speed parallel async multi-engine web search with 5-minute TTL caching + Phase 4 Decision-1 denoising:
     - Fans out fast domain-matched async backends (Gemini Grounding, Google News RSS, Jikan MAL,
@@ -1062,7 +1063,14 @@ async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
     if not clean_q:
         return ""
 
-    cache_key = f"{clean_q.lower()}|{max_results}"
+    dom = (search_domain or "").strip().lower()
+    valid_domains = (
+        "news_realtime", "anime_manga", "video_game", "artist_social", "product_tech", "general_fact"
+    )
+    if dom not in valid_domains:
+        dom = ""
+
+    cache_key = f"{clean_q.lower()}|{max_results}|{dom}"
     cached = _get_cached_search(cache_key)
     if cached:
         api_log(f"Search (Cache Hit) -> q='{clean_q[:45]}'")
@@ -1076,10 +1084,18 @@ async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
     has_en_entity = bool(ENGLISH_ENTITY_REGEX.search(clean_q))
     region_code = "wt-wt" if has_en_entity else ("th-th" if is_thai else "wt-wt")
 
-    is_news = bool(NEWS_QUERY_REGEX.search(clean_q))
-    is_recency = bool(RECENCY_INTENT_REGEX.search(clean_q))
-    is_anime_manga = bool(ANIME_MANGA_QUERY_REGEX.search(clean_q))
-    is_game = bool(GAME_QUERY_REGEX.search(clean_q))
+    if dom:
+        is_news = (dom == "news_realtime")
+        is_recency = (dom == "news_realtime") or bool(RECENCY_INTENT_REGEX.search(clean_q))
+        is_anime_manga = (dom == "anime_manga")
+        is_game = (dom == "video_game")
+        skip_wiki_artist = (dom == "artist_social") or bool(_ARTIST_SOCIAL_SKIP_WIKI_REGEX.search(clean_q))
+    else:
+        is_news = bool(NEWS_QUERY_REGEX.search(clean_q))
+        is_recency = bool(RECENCY_INTENT_REGEX.search(clean_q))
+        is_anime_manga = bool(ANIME_MANGA_QUERY_REGEX.search(clean_q))
+        is_game = bool(GAME_QUERY_REGEX.search(clean_q))
+        skip_wiki_artist = bool(_ARTIST_SOCIAL_SKIP_WIKI_REGEX.search(clean_q))
 
     dated_q = clean_q
     if is_news and not re.search(r"\b202\d\b|\b256\d\b", clean_q):
@@ -1097,7 +1113,7 @@ async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
     elif is_game:
         fast_tasks.append(_search_wikipedia_full_extract_async(clean_q, is_thai=is_thai, max_results=2))
         fast_tasks.append(_search_steam_games_async(clean_q, max_results=1))
-    elif not is_news and not _ARTIST_SOCIAL_SKIP_WIKI_REGEX.search(clean_q):
+    elif not is_news and not skip_wiki_artist:
         fast_tasks.append(_search_wikipedia_full_extract_async(clean_q, is_thai=is_thai, max_results=2))
 
     if TAVILY_API_KEY:
@@ -1180,13 +1196,16 @@ async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
             seen_urls.add(href)
         deduped_candidates.append(item)
 
-    # Phase 4: Single-pass Decision-1 Snippet Relevance & Clickbait Filter (lazy import avoids circular import)
-    if len(deduped_candidates) >= 2 and GEMINI_API_KEY:
+    # Phase 4: Single-pass Decision-1 / Cloudflare Clef-Flash Snippet Relevance & Clickbait Filter
+    if len(deduped_candidates) >= 2:
         try:
-            from llm import filter_search_snippets_with_decision_1
-            selected_items = await filter_search_snippets_with_decision_1(
-                clean_q, deduped_candidates, max_keep=max_results
-            )
+            from llm import filter_search_snippets_with_decision_1, _has_any_decision_backend
+            if _has_any_decision_backend(allow_cf=True):
+                selected_items = await filter_search_snippets_with_decision_1(
+                    clean_q, deduped_candidates, max_keep=max_results
+                )
+            else:
+                selected_items = deduped_candidates[:max_results]
         except Exception as e:
             api_log(f"SearchFilter -> skipped ({type(e).__name__})")
             selected_items = deduped_candidates[:max_results]
@@ -1265,12 +1284,17 @@ async def run_safe_web_search_async(query: str, max_results: int = 5) -> str:
     return output_block
 
 
-def run_safe_web_search_sync(query: str, max_results: int = 5) -> str:
+def run_safe_web_search_sync(query: str, max_results: int = 5, search_domain: str | None = None) -> str:
     """Backward-compatible synchronous wrapper around `run_safe_web_search_async`."""
     try:
         asyncio.get_running_loop()
     except RuntimeError:
-        return asyncio.run(run_safe_web_search_async(query, max_results=max_results))
+        return asyncio.run(
+            run_safe_web_search_async(query, max_results=max_results, search_domain=search_domain)
+        )
     import concurrent.futures
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
-        return pool.submit(asyncio.run, run_safe_web_search_async(query, max_results=max_results)).result(timeout=20)
+        return pool.submit(
+            asyncio.run,
+            run_safe_web_search_async(query, max_results=max_results, search_domain=search_domain),
+        ).result(timeout=20)

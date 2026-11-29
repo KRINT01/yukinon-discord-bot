@@ -1,7 +1,7 @@
 """
 Backward-compatible LLM facade re-exporting the split multi-cloud modules:
 - `llm_providers.py`      : Google AI Studio (Hydrogen, 3.8 Flash, Flash-Lite, Gemma 4), Cloudflare Workers AI, Groq LPU, OpenRouter
-- `decision_orchestrator.py`: 4-Phase `gemini-decision-1` + `@cf/cloudflare/clef-flash` fallback orchestrator
+- `decision_orchestrator.py`: 5-Phase `gemini-decision-1` + `@cf/cloudflare/clef-flash` fallback orchestrator
 - `chat_pipeline.py`      : Unified `query_ai_chat()` pipeline with prefix caching, native tools, and passive memory capture
 """
 
@@ -35,10 +35,13 @@ from llm_providers import (  # noqa: F401
 )
 from decision_orchestrator import (  # noqa: F401
     MAX_NATIVE_INLINE_PDF_BYTES,
+    _has_any_decision_backend,
     call_gemini_decision_orchestrator,
     orchestrate_message_with_decision_1,
     orchestrate_voice_utterance_with_decision_1,
     check_voice_scribe_stop_with_decision_1,
+    validate_favorite_topic_with_decision_1,
+    audit_favorite_topics_with_decision_1,
     filter_search_snippets_with_decision_1,
     arbitrate_fact_check_with_decision_1,
     triage_image_with_decision_1,

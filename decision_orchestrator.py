@@ -30,8 +30,22 @@ from llm_providers import (
 MAX_NATIVE_INLINE_PDF_BYTES = 20 * 1024 * 1024
 
 _ACTION_ROUTES_FOR_MULTI_INTENT = frozenset({
-    "weather", "web_search", "ot_log", "image_gen", "code", "manga_translate"
+    "weather", "web_search", "ot_log", "image_gen", "code", "manga_translate", "memory_op"
 })
+
+# Shared live-search domain selector reused by BOTH `Route` and `VoiceRoute` (0 extra latency!)
+_SEARCH_DOMAIN_DECISION_QUESTION: dict = {
+    "type": "choice",
+    "instructions": "Select the single best live-search domain if external web lookup is needed for this message.",
+    "criteria": {
+        "anime_manga": "Anime, manga, light novel, character lore, episodes, chapters, or Japanese voice actors.",
+        "artist_social": "Illustrator, artist profile, Pixiv, Fanbox, Skeb, X/Twitter art account, or fanart source lookup.",
+        "general_fact": "General knowledge, history, science, places, definitions, or everyday questions.",
+        "news_realtime": "Breaking news, recent events, sports results, drama, live stock/gold/crypto prices, or newly announced updates.",
+        "product_tech": "Consumer hardware, scale model kits, figures, coffee/audio gear, software tools, libraries, or tech specs/prices.",
+        "video_game": "Video games, Steam store prices, RPG classes, builds, weapons, gameplay guides, patch notes, or developers.",
+    },
+}
 
 # Shared ImageTriage questions reused by BOTH standalone `triage_image_with_decision_1`
 # AND Bundle 2 merged `PreRoute` (eliminating a redundant ~700ms multimodal Decision-1 call on uploaded images!)
@@ -145,6 +159,14 @@ _DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS: dict[str, dict] = {
         "instructions": (
             "Would a follow-up button 'Find Artist Profile & Related Works (X/Pixiv)' be genuinely helpful "
             "because the user shared an illustration, fanart, or comic post by an artist?"
+        ),
+    },
+    "btn_deep_image_inspect": {
+        "type": "noul",
+        "instructions": (
+            "Would a follow-up button 'Inspect Fine Visual Details & Framing' be genuinely helpful "
+            "because the user shared an illustration, fanart, real-world photo, scale model kit, or artwork "
+            "without Japanese speech bubbles?"
         ),
     },
 }
@@ -292,7 +314,7 @@ async def _call_cloudflare_clef_decision_fallback(
 ) -> dict:
     """
     Automatic Cloudflare Workers AI `@cf/cloudflare/clef-flash` fallback for `gemini-decision-1`:
-    Same typed `noul`/`choice`/`score` API + up to 4 images, zero output token billing ($0.038/1M input).
+    Same typed `noul`/`choice`/`score` API (up to 64 questions + up to 4 images), zero output token billing.
     """
     if not _can_use_cf_decision_fallback():
         return {}
@@ -349,7 +371,7 @@ async def call_gemini_decision_orchestrator(
     allow_cf_fallback: bool = True,
 ) -> dict:
     """
-    Runs Phase 1-4 semantic orchestration on Google AI Studio `gemini-decision-1` first,
+    Runs Phase 1-5 semantic orchestration on Google AI Studio `gemini-decision-1` first,
     automatically falling back to Cloudflare Workers AI `@cf/cloudflare/clef-flash` if
     Gemini Decision-1 is unconfigured, on cooldown, or returns an error/timeout.
     """
@@ -458,6 +480,7 @@ async def orchestrate_message_with_decision_1(
                 "manga_translate": "User explicitly asks to translate speech bubbles or text inside a manga/comic/image into Thai or English (e.g., 'แปลมังงะ', 'แปลหน้านี้', 'translate bubbles').",
                 "image_gen": "User asks ONLY to draw, generate, or create a new image or illustration from scratch (e.g., 'วาดรูป...', 'สร้างภาพ...', 'draw a...').",
                 "ot_log": "User is ONLY logging, editing, deleting, or requesting a monthly table of overtime (OT) work hours (e.g., 'จด OT', 'สรุป OT').",
+                "memory_op": "User is ONLY asking to view, save, pin, edit, delete, or reset their personal bot memory/profile (e.g., 'จำไว้ว่า...', 'ดูความจำ', 'ปกติเธอจำอะไรเกี่ยวกับฉันบ้าง').",
                 "code": "Programming, debugging, stack traces, Java, Maven, Spring Boot, Oracle SQL, PL/SQL, Node.js, React, Bootstrap, Docker, Kubernetes, config/log files, or screenshots of code/terminal errors.",
                 "weather": "Asking ONLY about weather forecast, rain, temperature, humidity, PM2.5, or bringing an umbrella.",
                 "web_search": "Asking for real-time news, live prices, release dates, game/anime lore facts, looking up an artist's other works, or disputing/fact-checking a statement.",
@@ -472,6 +495,7 @@ async def orchestrate_message_with_decision_1(
                 "Answer NO if the attached PDF, code, or X/Pixiv embed + OCR already provides the full content to summarize or explain."
             ),
         },
+        "search_domain": _SEARCH_DOMAIN_DECISION_QUESTION,
         "needs_tool_use": {
             "type": "noul",
             "instructions": (
@@ -505,12 +529,29 @@ async def orchestrate_message_with_decision_1(
                 "previous response (even politely or subtly). Answer NO for new questions, follow-ups, or normal conversation."
             ),
         },
+        "references_prior_conversation": {
+            "type": "noul",
+            "instructions": (
+                "Answer YES if the latest user message explicitly compares, refers back to, or continues an earlier message, "
+                "earlier post, earlier image, or Active Topic shown in Recent Conversation Context. "
+                "Answer NO if the user is starting a fresh standalone topic or pasting a brand-new unrelated link/image."
+            ),
+        },
         "has_durable_user_fact": {
             "type": "noul",
             "instructions": (
                 "Answer YES only if the user explicitly states a durable personal fact about themselves "
                 "(e.g., their hardware/setup, job/project stack, preferences, pets, hobbies, or recurring goals) "
                 "that is worth remembering across future sessions. Answer NO for questions, transient remarks, or pasted articles/logs."
+            ),
+        },
+        "has_interest_topic": {
+            "type": "noul",
+            "instructions": (
+                "Answer YES if the user is genuinely discussing, asking about, or expressing interest in a specific "
+                "hobby, video game, anime/manga, media franchise, hardware/product, or technical domain worth tracking "
+                "as a user interest topic. Answer NO for greetings, bot commands/tests, generic chitchat, error dumps, "
+                "weather checks, or asking about the bot itself (Yukino/Yukipedia)."
             ),
         },
         "yukino_tone_cue": {
@@ -558,11 +599,14 @@ async def orchestrate_message_with_decision_1(
     try:
         route_ans = answers.get("route") or {}
         search_ans = answers.get("needs_web_search") or {}
+        sdom_ans = answers.get("search_domain") or {}
         tool_ans = answers.get("needs_tool_use") or {}
         comp_ans = answers.get("complexity") or {}
         inj_ans = answers.get("is_prompt_injection") or {}
         corr_ans = answers.get("is_user_correction") or {}
+        ref_prior_ans = answers.get("references_prior_conversation") or {}
         fact_ans = answers.get("has_durable_user_fact") or {}
+        interest_ans = answers.get("has_interest_topic") or {}
         tone_ans = answers.get("yukino_tone_cue") or {}
         btn_ans = answers.get("attach_buttons") or {}
         domain_ans = answers.get("button_domain") or {}
@@ -590,6 +634,9 @@ async def orchestrate_message_with_decision_1(
         search_conf = float(search_ans.get("confidence") or max(search_prob, 1.0 - search_prob))
         needs_search = search_prob >= 0.55
 
+        search_domain = str(sdom_ans.get("choice") or "general_fact")
+        search_domain_conf = float(sdom_ans.get("confidence") or 0.0)
+
         tool_prob = float(tool_ans.get("noul") or 0.0)
         tool_conf = float(tool_ans.get("confidence") or max(tool_prob, 1.0 - tool_prob))
         needs_tools = tool_prob >= 0.45
@@ -604,8 +651,14 @@ async def orchestrate_message_with_decision_1(
         correction_conf = float(corr_ans.get("confidence") or max(correction_prob, 1.0 - correction_prob))
         is_correction = correction_prob >= 0.72
 
+        ref_prior_prob = float(ref_prior_ans.get("noul") or 0.0)
+        references_prior = ref_prior_prob >= 0.55
+
         durable_fact_prob = float(fact_ans.get("noul") or 0.0)
         has_durable_fact = durable_fact_prob >= 0.80
+
+        interest_topic_prob = float(interest_ans.get("noul") or 0.0)
+        has_interest_topic = interest_topic_prob >= 0.72
 
         tone_cue = str(tone_ans.get("choice") or "normal")
         tone_conf = float(tone_ans.get("confidence") or 0.0)
@@ -632,6 +685,8 @@ async def orchestrate_message_with_decision_1(
             domain_conf = 0.99
             needs_search = False
             search_conf = 0.99
+            search_domain = "product_tech"
+            search_domain_conf = 0.90
 
         triage_log = (
             f", img_triage={image_triage['image_type']}({image_triage['image_type_confidence']:.2f})"
@@ -641,7 +696,8 @@ async def orchestrate_message_with_decision_1(
         api_log(
             f"Orchestrator Plan ({purpose}) -> route={chosen_route} ({route_conf:.2f}), "
             f"complexity={complexity_score:.2f} ({complexity_conf:.2f}), "
-            f"search={needs_search} ({search_conf:.2f}), tools={needs_tools} ({tool_conf:.2f}), "
+            f"search={needs_search} ({search_conf:.2f}/{search_domain}:{search_domain_conf:.2f}), "
+            f"tools={needs_tools} ({tool_conf:.2f}), "
             f"buttons={attach_btns} ({buttons_conf:.2f}/{btn_domain}:{domain_conf:.2f}), tone={tone_cue}{triage_log}"
         )
         return {
@@ -651,6 +707,8 @@ async def orchestrate_message_with_decision_1(
             "needs_web_search": needs_search,
             "search_prob": search_prob,
             "search_confidence": search_conf,
+            "search_domain": search_domain,
+            "search_domain_confidence": search_domain_conf,
             "needs_tool_use": needs_tools,
             "tool_prob": tool_prob,
             "tool_confidence": tool_conf,
@@ -661,8 +719,12 @@ async def orchestrate_message_with_decision_1(
             "is_user_correction": is_correction,
             "correction_prob": correction_prob,
             "correction_confidence": correction_conf,
+            "references_prior_conversation": references_prior,
+            "references_prior_prob": ref_prior_prob,
             "has_durable_user_fact": has_durable_fact,
             "durable_fact_prob": durable_fact_prob,
+            "has_interest_topic": has_interest_topic,
+            "interest_topic_prob": interest_topic_prob,
             "yukino_tone_cue": tone_cue,
             "tone_confidence": tone_conf,
             "attach_buttons": attach_btns,
@@ -690,8 +752,8 @@ async def orchestrate_voice_utterance_with_decision_1(
     """
     Phase 3 Multi-Speaker Voice Orchestrator (Single Forward Pass, ~150-300ms, 0 output tokens):
     Evaluates `addressed_to_bot`, `voice_action` (`reply_chat`, `ot_log`, `start_scribe`,
-    `memory_op`, `ignore_side_talk`), and all Phase 1 routing/complexity/guardrail signals
-    simultaneously so group voice rooms stay natural without interrupting human side chatter.
+    `memory_op`, `mic_test`, `ignore_side_talk`), `search_domain`, `has_interest_topic`,
+    and all Phase 1 routing/complexity/guardrail signals simultaneously.
     """
     clean_u = re.sub(r"\s+", " ", (utterance or "")).strip()
     if not clean_u:
@@ -733,7 +795,7 @@ async def orchestrate_voice_utterance_with_decision_1(
                 "Answer YES if the speaker is talking to or commanding the AI assistant Yukino "
                 "(e.g., calling Yukino/Yukinon/bot, asking a question meant for the assistant, "
                 "giving a command like logging OT / checking weather / searching / saving memory / "
-                "starting meeting notes, OR continuing an active back-and-forth with the bot right after it spoke, "
+                "testing microphone / starting meeting notes, OR continuing an active back-and-forth with the bot right after it spoke, "
                 "OR speaking alone with the bot in a 1-human voice channel). "
                 "Answer NO if in a multi-person voice channel (2+ humans) the speaker is talking to another human, "
                 "having side chatter, reacting to a game/video, or muttering casually to themselves."
@@ -745,6 +807,7 @@ async def orchestrate_voice_utterance_with_decision_1(
             "criteria": {
                 "ignore_side_talk": "Human-to-human side conversation, casual exclamation, game callout, or self-muttering NOT intended for the AI assistant.",
                 "memory_op": "Speaker explicitly asks the bot to remember a personal fact, view saved memory, or delete/reset memory.",
+                "mic_test": "Speaker is testing their microphone, audio volume, clarity, or checking whether the bot can hear them (e.g., 'ได้ยินไหม', 'เสียงชัดมั้ย', 'ไมค์เบามั้ย', 'mic test').",
                 "ot_log": "Speaker wants to log, edit, delete, or check overtime (OT) work hours (e.g., 'จด OT', 'สรุป OT', 'บันทึกโอที 6 โมงถึงทุ่มนึง').",
                 "reply_chat": "Speaker is addressing the bot for conversation, a question, live search, weather, calculation, or follow-up.",
                 "start_scribe": "Speaker naturally asks the bot to listen silently, take notes, or record and summarize the upcoming voice discussion/meeting (e.g., 'เดี๋ยวคุยงานกันนะ ช่วยนั่งฟังจดให้หน่อย', 'ช่วยจดประชุมให้ที', 'start taking notes'). NOT for logging OT hours.",
@@ -757,6 +820,7 @@ async def orchestrate_voice_utterance_with_decision_1(
                 "chat": "General voice conversation, greetings, opinions, or quick follow-ups.",
                 "code": "Programming, debugging, SQL, Spring Boot, Docker, Kubernetes, or technical system questions.",
                 "compound": "Combines TWO OR MORE distinct tool requests in one spoken sentence (e.g., check weather AND calculate currency AND save memory).",
+                "memory_op": "Viewing, saving, editing, or deleting personal user memory/profile.",
                 "ot_log": "Logging, editing, deleting, or checking overtime (OT) work hours.",
                 "weather": "Asking about weather forecast, rain, temperature, humidity, PM2.5, or bringing an umbrella.",
                 "web_search": "Asking for real-time news, live prices, release dates, game/anime facts, or fact-checking.",
@@ -769,6 +833,7 @@ async def orchestrate_voice_utterance_with_decision_1(
                 "release dates, or specific factual lookup. Answer NO for casual chat, greetings, weather, OT, or memory."
             ),
         },
+        "search_domain": _SEARCH_DOMAIN_DECISION_QUESTION,
         "needs_tool_use": {
             "type": "noul",
             "instructions": (
@@ -808,6 +873,14 @@ async def orchestrate_voice_utterance_with_decision_1(
                 "Answer NO for questions, side talk, or transient comments."
             ),
         },
+        "has_interest_topic": {
+            "type": "noul",
+            "instructions": (
+                "Answer YES if the speaker is genuinely discussing or asking about a specific hobby, video game, "
+                "anime/manga, media franchise, hardware/product, or technical domain worth tracking as an interest. "
+                "Answer NO for greetings, mic tests, time/weather checks, OT commands, side talk, or bot names."
+            ),
+        },
         "yukino_tone_cue": {
             "type": "choice",
             "instructions": "Select the most fitting conversational nuance for Yukino Yukinoshita's spoken reply.",
@@ -831,11 +904,13 @@ async def orchestrate_voice_utterance_with_decision_1(
         vact_ans = answers.get("voice_action") or {}
         route_ans = answers.get("route") or {}
         search_ans = answers.get("needs_web_search") or {}
+        sdom_ans = answers.get("search_domain") or {}
         tool_ans = answers.get("needs_tool_use") or {}
         comp_ans = answers.get("complexity") or {}
         inj_ans = answers.get("is_prompt_injection") or {}
         corr_ans = answers.get("is_user_correction") or {}
         fact_ans = answers.get("has_durable_user_fact") or {}
+        interest_ans = answers.get("has_interest_topic") or {}
         tone_ans = answers.get("yukino_tone_cue") or {}
 
         addressed_prob = float(addr_ans.get("noul") or 0.0)
@@ -863,6 +938,8 @@ async def orchestrate_voice_utterance_with_decision_1(
 
         search_prob = float(search_ans.get("noul") or 0.0)
         search_conf = float(search_ans.get("confidence") or max(search_prob, 1.0 - search_prob))
+        search_domain = str(sdom_ans.get("choice") or "general_fact")
+        search_domain_conf = float(sdom_ans.get("confidence") or 0.0)
         tool_prob = float(tool_ans.get("noul") or 0.0)
         tool_conf = float(tool_ans.get("confidence") or max(tool_prob, 1.0 - tool_prob))
         complexity_score = float(comp_ans.get("score") if comp_ans.get("score") is not None else 1.0)
@@ -871,6 +948,7 @@ async def orchestrate_voice_utterance_with_decision_1(
         correction_prob = float(corr_ans.get("noul") or 0.0)
         correction_conf = float(corr_ans.get("confidence") or max(correction_prob, 1.0 - correction_prob))
         durable_fact_prob = float(fact_ans.get("noul") or 0.0)
+        interest_topic_prob = float(interest_ans.get("noul") or 0.0)
         tone_cue = str(tone_ans.get("choice") or "normal")
         tone_conf = float(tone_ans.get("confidence") or 0.0)
 
@@ -878,7 +956,7 @@ async def orchestrate_voice_utterance_with_decision_1(
             f"VoiceOrchestrator ({purpose} | vc_humans={human_count_in_vc}) -> "
             f"addressed={addressed_prob:.2f}, action={voice_action} ({voice_action_conf:.2f}), "
             f"route={chosen_route} ({route_conf:.2f}), complexity={complexity_score:.2f}, "
-            f"search={search_prob >= 0.55}, tools={tool_prob >= 0.45}"
+            f"search={search_prob >= 0.55} ({search_domain}), tools={tool_prob >= 0.45}"
         )
         return {
             "addressed_to_bot": addressed_prob >= 0.50,
@@ -892,6 +970,8 @@ async def orchestrate_voice_utterance_with_decision_1(
             "needs_web_search": search_prob >= 0.55,
             "search_prob": search_prob,
             "search_confidence": search_conf,
+            "search_domain": search_domain,
+            "search_domain_confidence": search_domain_conf,
             "needs_tool_use": tool_prob >= 0.45,
             "tool_prob": tool_prob,
             "tool_confidence": tool_conf,
@@ -904,6 +984,8 @@ async def orchestrate_voice_utterance_with_decision_1(
             "correction_confidence": correction_conf,
             "has_durable_user_fact": durable_fact_prob >= 0.80,
             "durable_fact_prob": durable_fact_prob,
+            "has_interest_topic": interest_topic_prob >= 0.72,
+            "interest_topic_prob": interest_topic_prob,
             "yukino_tone_cue": tone_cue,
             "tone_confidence": tone_conf,
             "attach_buttons": False,
@@ -988,6 +1070,155 @@ async def check_voice_scribe_stop_with_decision_1(
         }
     except (AttributeError, TypeError, ValueError) as e:
         api_log(f"ScribeStopCheck -> malformed Decision-1 answers ({type(e).__name__})")
+        return None
+
+
+async def validate_favorite_topic_with_decision_1(
+    candidate: str,
+    user_message: str = "",
+    existing_topics: list[str] | None = None,
+    purpose: str = "TopicValidate",
+) -> dict | None:
+    """
+    Phase 5 Dynamic Favorite-Topic Gatekeeper (0ms reply latency — runs in background, 0 output tokens):
+    Semantically validates whether `candidate` is a genuine user interest (hobby, game, anime/manga,
+    franchise, hardware/product, or technical domain) rather than an AI bot name/feature (`Yukino`,
+    `Yukipedia`), Discord command, UI word, error fragment, or duplicate of an existing topic.
+    """
+    clean_c = re.sub(r"\s+", " ", str(candidate or "")).strip()[:80]
+    if not clean_c or not _has_any_decision_backend(allow_cf=True):
+        return None
+
+    existing_clean = [str(x).strip() for x in (existing_topics or []) if str(x).strip()][:15]
+    existing_str = ", ".join(existing_clean) if existing_clean else "(None)"
+    msg_preview = re.sub(r"\s+", " ", str(user_message or "")).strip()[:500] or "(None)"
+
+    shared_input = (
+        f"Candidate Favorite Topic: {clean_c}\n"
+        f"Existing Saved Favorite Topics: {existing_str}\n"
+        f"User Message Context: {msg_preview}"
+    )
+    questions = {
+        "is_genuine_interest_topic": {
+            "type": "noul",
+            "instructions": (
+                "Is the Candidate Favorite Topic a genuine long-term interest, hobby, video game, anime/manga, "
+                "media franchise, hardware/product line, or technical/professional domain worth saving in a user profile? "
+                "Answer NO for AI bot names/personas or features (e.g. Yukino, Yukinon, Yukipedia), Discord commands/utilities "
+                "(e.g. wakeword, scribe, ot, status, manga, imagine, ping), greetings, generic single words, "
+                "transient weather checks, or code/error/UI fragments."
+            ),
+        },
+        "matches_user_context": {
+            "type": "noul",
+            "instructions": (
+                "In the User Message Context, is the user genuinely discussing, asking about, or showing interest "
+                "in the Candidate Favorite Topic (rather than testing the bot, invoking a bot command, or saying a stray word)?"
+            ),
+        },
+        "is_redundant_with_existing": {
+            "type": "noul",
+            "instructions": (
+                "Is the Candidate Favorite Topic already covered by, a duplicate of, or closely synonymous with "
+                "one of the Existing Saved Favorite Topics (e.g. 'PSO2' when 'PSO2 NGS' is already listed)? "
+                "Answer NO if Existing Saved Favorite Topics is '(None)' or the candidate is a distinct interest."
+            ),
+        },
+    }
+
+    answers = await call_gemini_decision_orchestrator(
+        shared_input, questions, timeout_sec=3.5, purpose=purpose
+    )
+    if not answers:
+        return None
+
+    try:
+        gen_ans = answers.get("is_genuine_interest_topic") or {}
+        ctx_ans = answers.get("matches_user_context") or {}
+        red_ans = answers.get("is_redundant_with_existing") or {}
+
+        gen_prob = float(gen_ans.get("noul") or 0.0)
+        ctx_prob = float(ctx_ans.get("noul") or 0.0)
+        red_prob = float(red_ans.get("noul") or 0.0) if existing_clean else 0.0
+
+        approved = (gen_prob >= 0.75) and (ctx_prob >= 0.60) and (red_prob < 0.70)
+        api_log(
+            f"TopicValidate ('{clean_c[:32]}') -> approved={approved} "
+            f"(genuine={gen_prob:.2f}, ctx={ctx_prob:.2f}, redundant={red_prob:.2f})"
+        )
+        return {
+            "approved": approved,
+            "is_genuine_interest_topic": gen_prob >= 0.75,
+            "genuine_prob": gen_prob,
+            "matches_user_context": ctx_prob >= 0.60,
+            "context_prob": ctx_prob,
+            "is_redundant": red_prob >= 0.70,
+            "redundant_prob": red_prob,
+        }
+    except (AttributeError, TypeError, ValueError) as e:
+        api_log(f"TopicValidate -> malformed Decision-1 answers ({type(e).__name__})")
+        return None
+
+
+async def audit_favorite_topics_with_decision_1(
+    topics: list[str],
+    purpose: str = "TopicAudit",
+) -> list[str] | None:
+    """
+    Phase 5 Batch Favorite-Topics Hygiene Auditor (1 forward pass, up to 16 topics, 0 output tokens):
+    Scores every saved `favorite_topics` entry simultaneously and drops non-interest noise
+    (bot names/features like `Yukipedia`, Discord commands, UI fragments, transient checks)
+    dynamically without relying on hardcoded word lists. Returns `None` on backend outage so
+    existing topics are never dropped during transient API failures.
+    """
+    clean_topics = [re.sub(r"\s+", " ", str(t or "")).strip() for t in (topics or []) if str(t or "").strip()]
+    if not clean_topics:
+        return []
+    if not _has_any_decision_backend(allow_cf=True):
+        return None
+
+    batch = clean_topics[:16]
+    overflow = clean_topics[16:]
+    lines = ["Saved User Favorite Topics to Audit:"]
+    questions: dict[str, dict] = {}
+
+    for idx, t_str in enumerate(batch, 1):
+        lines.append(f"[{idx}] {t_str[:80]}")
+        questions[f"valid_{idx}"] = {
+            "type": "noul",
+            "instructions": (
+                f"Should item [{idx}] ('{t_str[:60]}') be KEPT as a genuine user interest topic "
+                "(hobby, video game, anime/manga, franchise, hardware/product, technical/work domain)? "
+                "Answer NO if it is a Discord bot name/feature (e.g. Yukino, Yukipedia), bot command, "
+                "transient utility (like Weather Forecast), error/code snippet, or meaningless fragment."
+            ),
+        }
+
+    answers = await call_gemini_decision_orchestrator(
+        "\n".join(lines), questions, timeout_sec=3.5, purpose=purpose
+    )
+    if not answers:
+        return None
+
+    try:
+        kept: list[str] = []
+        dropped: list[str] = []
+        for idx, t_str in enumerate(batch, 1):
+            v_ans = answers.get(f"valid_{idx}")
+            if not isinstance(v_ans, dict) or v_ans.get("noul") is None:
+                kept.append(t_str)
+                continue
+            prob = float(v_ans.get("noul") or 0.0)
+            if prob >= 0.55:
+                kept.append(t_str)
+            else:
+                dropped.append(f"{t_str}({prob:.2f})")
+
+        if dropped:
+            api_log(f"TopicAudit -> dropped {len(dropped)}/{len(batch)} noise topic(s): {', '.join(dropped[:5])}")
+        return kept + overflow
+    except (AttributeError, TypeError, ValueError) as e:
+        api_log(f"TopicAudit -> malformed Decision-1 answers ({type(e).__name__})")
         return None
 
 

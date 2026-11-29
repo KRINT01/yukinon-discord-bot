@@ -42,6 +42,7 @@ from config import (
     GEMINI_API_KEY,
     GEMINI_DECISION_MODEL,
     GEMINI_HEAVY_MODEL,
+    GEMINI_CODE_FLASH_MODEL,
     GEMINI_TRANSCRIBE_LIVE_MODEL,
     OPENROUTER_API_KEY,
     OPENROUTER_MANGA_MODEL,
@@ -427,11 +428,12 @@ def _collect_health_metrics() -> dict:
             "cloudflare_image_model": CF_IMAGE_MODEL if CF_API_TOKEN else None,
             "cloudflare_gemma_model": CF_VISION_MODEL if CF_API_TOKEN else None,
             "cloudflare_vision_fallback_model": CF_VISION_FALLBACK_MODEL if CF_API_TOKEN else None,
-            "cloudflare_gpt_oss_models": [CF_CODE_MODEL, CF_CHAT_FAST_MODEL] if CF_API_TOKEN else [],
+            "cloudflare_chat_models": [CF_CODE_MODEL, CF_CHAT_FAST_MODEL] if CF_API_TOKEN else [],
             "gemini_enabled": bool(GEMINI_API_KEY),
             "gemini_decision_orchestrator": GEMINI_DECISION_MODEL if GEMINI_API_KEY else None,
             "gemini_decision_cooldown_sec": decision_cd,
             "gemini_heavy_specialist": GEMINI_HEAVY_MODEL if GEMINI_API_KEY else None,
+            "gemini_code_flash_model": GEMINI_CODE_FLASH_MODEL if GEMINI_API_KEY else None,
             "gemini_hydrogen_cooldown_sec": hydrogen_cd,
             "gemini_transcribe_live_model": GEMINI_TRANSCRIBE_LIVE_MODEL if GEMINI_API_KEY else None,
             "gemini_transcribe_live_cooldown_sec": live_stt_cd,
@@ -495,7 +497,7 @@ async def handle_root(request: web.Request) -> web.Response:
            Gemini Implicit Cache: <code>{tel['gemini_cache_hits']}</code> hit(s), <code>{tel['gemini_cached_tokens_total']:,}</code> tokens</p>
         <p><b>Provider Calls:</b> Flash <code>{pc.get('gemini_flash', 0)}</code> | Hydrogen <code>{pc.get('gemini_hydrogen', 0)}</code> | Gemma <code>{pc.get('gemma_ai_studio', 0)}</code> | Groq <code>{pc.get('groq', 0)}</code> | CF <code>{pc.get('cloudflare', 0)}</code> | OR <code>{pc.get('openrouter', 0)}</code></p>
         <hr style="border: 0; border-top: 1px solid #e5e7eb; margin: 16px 0;">
-        <p><b>Google AI Studio:</b> {"Enabled (Orchestrator: <code>" + str(ai['gemini_decision_orchestrator']) + "</code> | Heavy Specialist: <code>" + str(ai['gemini_heavy_specialist']) + "</code> | Live STT: <code>" + str(ai['gemini_transcribe_live_model']) + "</code> | Gemma 4: <code>" + str(ai['gemma_active_model']) + "</code> | Flash-Lite: <code>" + str(ai['gemini_active_model']) + "</code>)" + gemini_cd_note if ai['gemini_enabled'] else "Disabled"}</p>
+        <p><b>Google AI Studio:</b> {"Enabled (Orchestrator: <code>" + str(ai['gemini_decision_orchestrator']) + "</code> | Heavy: <code>" + str(ai['gemini_heavy_specialist']) + "</code> | Code Flash: <code>" + str(ai['gemini_code_flash_model']) + "</code> | Live STT: <code>" + str(ai['gemini_transcribe_live_model']) + "</code> | Gemma 4: <code>" + str(ai['gemma_active_model']) + "</code> | Flash-Lite: <code>" + str(ai['gemini_active_model']) + "</code>)" + gemini_cd_note if ai['gemini_enabled'] else "Disabled"}</p>
         <p><b>Cloudflare Workers AI:</b> {"Enabled (Decision Fallback: <code>" + str(ai['cloudflare_decision_model']) + "</code> | Code: <code>" + CF_CODE_MODEL + "</code> | Fast: <code>" + CF_CHAT_FAST_MODEL + "</code> | Vision/Gemma: <code>" + str(ai['cloudflare_gemma_model']) + "</code> | Vision Fallback: <code>" + str(ai['cloudflare_vision_fallback_model']) + "</code> | Image: <code>" + str(ai['cloudflare_image_model']) + "</code>)" if ai['cloudflare_enabled'] else "Disabled"}</p>
         <p><b>Groq LPU Acceleration:</b> {"Enabled (Code: <code>" + GROQ_CODE_MODEL + "</code> | Search: <code>" + str(ai['groq_search_model']) + "</code> | Vision: <code>" + str(ai['groq_vision_model']) + "</code>)" if ai['groq_enabled'] else "Disabled"}</p>
         <p><b>OpenRouter Fallback:</b> {"Enabled (MangaBatch: <code>" + str(ai['openrouter_manga_model']) + "</code>)" if ai['openrouter_enabled'] else "Disabled"}</p>
@@ -849,13 +851,15 @@ async def _dispatch_post_tool_side_effects(
     answer: str,
     user_request: str,
     tool_ctx: ToolExecutionContext,
+    decision_plan: dict | None = None,
 ):
-    """Executes queued reactions and FLUX image generations emitted by Native Function Calling."""
+    """Executes queued reactions (with Decision-1 tone cues) and FLUX image generations emitted by Native Function Calling."""
     await maybe_react_to_discord_message(
         message,
         raw_llm_output=answer,
         user_text=user_request,
         queued_reactions=tool_ctx.reactions,
+        decision_plan=decision_plan,
     )
     for img_prompt in tool_ctx.generated_images[:2]:
         await send_generated_image_to_channel(channel, img_prompt, reply_to=message)
@@ -866,7 +870,8 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
     Unified 'Yukipedia Mode' dispatcher:
     1) If image/link + manga translation requested -> runs Manga Localization.
     2) If image/document/reply attached -> runs OCR/Document extraction + Yukipedia analysis.
-    3) Otherwise -> runs Web Search & Decision-1 in parallel for faster Yukipedia answers.
+    3) Otherwise -> runs Decision-1 first (~250ms) to get calibrated `search_domain`, then runs
+       domain-matched Web Search (Jikan/Steam/News RSS/Wikipedia) for sharper Yukipedia answers.
     """
     msg = ctx_or_message.message if hasattr(ctx_or_message, "message") else ctx_or_message
     channel = ctx_or_message.channel
@@ -911,24 +916,21 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
             )
             return
 
-        # Run Web Search and Decision-1 concurrently when no attachment context is present
+        dec_plan = await orchestrate_message_with_decision_1(
+            effective_query,
+            extracted_ctx=extracted_ctx,
+            purpose="Yukipedia",
+            channel_id=channel.id,
+        )
+        search_block = ""
         if effective_query and not extracted_ctx:
-            search_block, dec_plan = await asyncio.gather(
-                run_safe_web_search_async(effective_query[:180], max_results=5),
-                orchestrate_message_with_decision_1(
-                    effective_query,
-                    extracted_ctx="",
-                    purpose="Yukipedia",
-                    channel_id=channel.id,
-                ),
+            yp_domain = (
+                str(dec_plan.get("search_domain") or "").strip().lower()
+                if (dec_plan and float(dec_plan.get("search_domain_confidence") or 0.0) >= 0.65)
+                else None
             )
-        else:
-            search_block = ""
-            dec_plan = await orchestrate_message_with_decision_1(
-                effective_query,
-                extracted_ctx=extracted_ctx,
-                purpose="Yukipedia",
-                channel_id=channel.id,
+            search_block = await run_safe_web_search_async(
+                effective_query[:180], max_results=5, search_domain=yp_domain
             )
 
         composed_prompt = effective_query
@@ -982,7 +984,9 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
             else None
         )
         await _send_response_with_interactive_view(channel, answer, view, reply_to=msg)
-        await _dispatch_post_tool_side_effects(channel, msg, answer, effective_query, tool_ctx)
+        await _dispatch_post_tool_side_effects(
+            channel, msg, answer, effective_query, tool_ctx, decision_plan=dec_plan
+        )
 
 
 @bot.event
@@ -1121,7 +1125,7 @@ async def on_message(message: discord.Message):
     text_without_urls = URL_REGEX.sub("", clean_prompt).strip()
     is_bare_link_only = bool(has_embedded_media_or_link and not text_without_urls and not all_msg_atts)
     has_ambiguous_action_cue = bool(
-        re.search(r"(แปล|วาด|สร้างภาพ|รูป|\bot\b|โอที|translate|draw)", clean_prompt, re.IGNORECASE)
+        re.search(r"(แปล|วาด|สร้างภาพ|รูป|\bot\b|โอที|จำไว้|ความจำ|โปรไฟล์|translate|draw|remember)", clean_prompt, re.IGNORECASE)
     )
     skip_preroute = (
         is_bare_link_only
@@ -1163,6 +1167,20 @@ async def on_message(message: discord.Message):
         )
         await _send_response_with_interactive_view(message.channel, ot_reply, ot_view, reply_to=message)
         return
+
+    if pre_route == "memory_op" and pre_conf >= 0.80:
+        if is_memory_command_text(clean_prompt):
+            preloaded_att_bytes.clear()
+            preencoded_ocr.clear()
+            mem_reply, target_uid = await process_memory_request(message, clean_prompt)
+            mem_view = MemoryActionView(requester_id=message.author.id, target_uid=target_uid)
+            await _send_response_with_interactive_view(message.channel, mem_reply, mem_view, reply_to=message)
+            return
+        # Natural phrasing (e.g. "ปกติเธอจำอะไรเกี่ยวกับฉันไว้บ้าง") -> force native `manage_user_memory` tool!
+        if isinstance(pre_plan, dict):
+            pre_plan = dict(pre_plan)
+            pre_plan["needs_tool_use"] = True
+            pre_plan["tool_confidence"] = max(float(pre_plan.get("tool_confidence") or 0.0), 0.92)
 
     if (has_image_att or has_embedded_media_or_link) and pre_route == "manga_translate" and pre_conf >= 0.78:
         preloaded_att_bytes.clear()
@@ -1226,6 +1244,19 @@ async def on_message(message: discord.Message):
         )
         dec_route = (decision_plan or {}).get("route", "")
         dec_conf = float((decision_plan or {}).get("route_confidence") or 0.0)
+
+        # Ensure Decision-1 probability-promoted compounds & natural memory_op turns always ship native tools
+        if isinstance(decision_plan, dict):
+            if dec_route == "compound" and dec_conf >= 0.55:
+                decision_plan = dict(decision_plan)
+                decision_plan["needs_web_search"] = False
+                decision_plan["needs_tool_use"] = True
+                decision_plan["tool_confidence"] = max(float(decision_plan.get("tool_confidence") or 0.0), 0.95)
+            elif dec_route == "memory_op" and dec_conf >= 0.80:
+                decision_plan = dict(decision_plan)
+                decision_plan["needs_tool_use"] = True
+                decision_plan["tool_confidence"] = max(float(decision_plan.get("tool_confidence") or 0.0), 0.92)
+
         has_hard_code_evidence = bool(
             has_code_att
             or "```" in (clean_prompt or "")
@@ -1303,7 +1334,9 @@ async def on_message(message: discord.Message):
             await heavy_tracker.cleanup()
 
         use_reply = should_reply_to_message(
-            user_request, has_attachments=bool(message.attachments or extracted_ctx or tool_ctx.tools_used)
+            user_request,
+            has_attachments=bool(message.attachments or extracted_ctx or tool_ctx.tools_used),
+            decision_plan=decision_plan,
         )
         reply_target = message if use_reply else None
 
@@ -1351,7 +1384,9 @@ async def on_message(message: discord.Message):
         await _send_response_with_interactive_view(
             message.channel, send_answer, action_view, reply_to=reply_target, allowed_mentions=mass_ping_mentions
         )
-        await _dispatch_post_tool_side_effects(message.channel, message, answer, user_request, tool_ctx)
+        await _dispatch_post_tool_side_effects(
+            message.channel, message, answer, user_request, tool_ctx, decision_plan=decision_plan
+        )
         if has_audio and not use_coder:
             await speak_in_voice_channel(message.guild, answer, fallback_channel=message.channel)
 
@@ -1659,7 +1694,10 @@ async def ask_fast(ctx, *, prompt: str = ""):
             await heavy_tracker.cleanup()
 
         use_reply = should_reply_to_message(
-            effective_prompt, has_attachments=bool(ctx_text or tool_ctx.tools_used), is_instant_datetime=is_dt
+            effective_prompt,
+            has_attachments=bool(ctx_text or tool_ctx.tools_used),
+            is_instant_datetime=is_dt,
+            decision_plan=dec_plan,
         )
         view = (
             build_contextual_suggestion_view(
@@ -1681,7 +1719,9 @@ async def ask_fast(ctx, *, prompt: str = ""):
             else None
         )
         await _send_response_with_interactive_view(ctx.channel, answer, view, reply_to=ctx.message if use_reply else None)
-        await _dispatch_post_tool_side_effects(ctx.channel, ctx.message, answer, effective_prompt, tool_ctx)
+        await _dispatch_post_tool_side_effects(
+            ctx.channel, ctx.message, answer, effective_prompt, tool_ctx, decision_plan=dec_plan
+        )
 
 
 @bot.command(name="code", aliases=["review", "diff", "trace"])
@@ -1696,6 +1736,7 @@ async def ask_code(ctx, *, prompt: str = "วิเคราะห์โค้�
             message=ctx.message,
             mode="code",
         )
+        code_plan = {"route": "code", "route_confidence": 0.99, "needs_web_search": False, "search_confidence": 0.99}
         heavy_tracker = _HeavyStatusTracker(ctx.channel, reply_to=ctx.message)
         try:
             answer, _ = await query_ai_chat(
@@ -1707,7 +1748,7 @@ async def ask_code(ctx, *, prompt: str = "วิเคราะห์โค้�
                 allow_agentic_search=False,
                 has_fresh_attachment=bool(ctx_text),
                 speaker_user=ctx.author,
-                decision_plan={"route": "code", "route_confidence": 0.99, "needs_web_search": False, "search_confidence": 0.99},
+                decision_plan=code_plan,
                 tool_ctx=tool_ctx,
                 on_heavy_status=heavy_tracker.update,
             )
@@ -1720,7 +1761,9 @@ async def ask_code(ctx, *, prompt: str = "วิเคราะห์โค้�
             else None
         )
         await _send_response_with_interactive_view(ctx.channel, answer, view, reply_to=ctx.message)
-        await _dispatch_post_tool_side_effects(ctx.channel, ctx.message, answer, prompt, tool_ctx)
+        await _dispatch_post_tool_side_effects(
+            ctx.channel, ctx.message, answer, prompt, tool_ctx, decision_plan=code_plan
+        )
 
 
 @bot.command(name="source", aliases=["sauce", "whatis", "วาร์ป"])
@@ -1787,7 +1830,9 @@ async def source_command(ctx, *, question: str = ""):
             else None
         )
         await _send_response_with_interactive_view(ctx.channel, answer, view, reply_to=ctx.message)
-        await _dispatch_post_tool_side_effects(ctx.channel, ctx.message, answer, user_q, tool_ctx)
+        await _dispatch_post_tool_side_effects(
+            ctx.channel, ctx.message, answer, user_q, tool_ctx, decision_plan=dec_plan
+        )
 
 
 @bot.command(name="status", aliases=["stat", "ping", "ram"])

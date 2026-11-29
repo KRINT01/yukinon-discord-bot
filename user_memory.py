@@ -41,6 +41,15 @@ _CONSOLIDATION_IN_PROGRESS: set[str] = set()
 _TOPIC_SUMMARIZE_COOLDOWN: dict[str, float] = {}
 _TOPIC_SUMMARIZE_IN_PROGRESS: set[str] = set()
 
+# Auto-extracted `channel_active_topic` entities require >= 2 genuine user mentions within 24h
+# before being promoted into persistent `favorite_topics` (prevents 1-shot noise/phantom transcripts).
+FAVORITE_TOPIC_MIN_MENTIONS = 2
+_FAV_TOPIC_CANDIDATE_TTL_SEC = 86400.0
+_FAV_TOPIC_CANDIDATE_COUNTS: dict[str, dict[str, dict]] = {}
+_TOPIC_GLUE_WORDS = frozenset({
+    "the", "and", "for", "with", "from", "this", "that", "into", "about", "what", "how", "why",
+})
+
 USER_MENTION_REGEX = re.compile(r"<@!?(\d+)>")
 AGENTIC_MEMO_TAG_REGEX = re.compile(r"\[MEMO:\s*([^\]]+?)\s*\]", re.IGNORECASE)
 
@@ -50,13 +59,18 @@ TOPIC_KEYWORDS_MAP = {
     "Anime & Manga": ANIME_MANGA_QUERY_REGEX,
     "Software & Coding": CODE_INTENT_PATTERN,
     "Cats & Pan-san": CAT_TOPIC_REGEX,
-    "Weather Forecast": WEATHER_INTENT_PATTERN,
 }
+
+# In-flight & cooldown guards for background Decision-1 favorite-topic gatekeeper
+_TOPIC_VALIDATE_IN_PROGRESS: set[tuple[str, str]] = set()
+_TOPIC_VALIDATE_COOLDOWN: dict[tuple[str, str], float] = {}
 
 _USER_TAG_REGEX = re.compile(r"^user_\d+$", re.IGNORECASE)
 _FAV_TOPIC_NOISE_TOKENS = frozenset({
-    "partner", "owner", "partner (owner)", "member", "yukino", "yukinon", "yuki",
+    "partner", "owner", "partner (owner)", "member", "yukino", "yukinon", "yuki", "yukipedia",
     "bot", "discord", "ot", "unknown", "user",
+    "ping", "ram", "status", "memory", "profile", "scribe", "stopscribe", "voice",
+    "imagine", "manga", "wakeword", "vstatus", "join", "leave", "sync", "ask", "source", "clear", "calc", "help", "menu",
     "row", "col", "column", "header", "cell", "table", "error", "undefined", "null", "test",
 })
 
@@ -153,9 +167,9 @@ def _looks_like_internal_bot_or_button_prompt(text: str) -> bool:
 
 def _is_blocked_favorite_topic(topic: str, user=None, profile: dict | None = None) -> bool:
     """
-    Blocks Discord usernames, display names, owner names, @handles, URLs,
-    code/stack-trace snippets, filenames/line refs, table placeholders (`Row 1 Col 1`),
-    and internal bot prompts from polluting `favorite_topics`.
+    Blocks Discord usernames, display names, owner names, @handles, URLs, bot command/feature words
+    (e.g. `Yukipedia`, `Yukino`), code/stack-trace snippets, filenames/line refs, table placeholders
+    (`Row 1 Col 1`), and internal bot prompts from polluting `favorite_topics`.
     """
     raw = str(topic or "")
     if "\n" in raw or "\r" in raw:
@@ -197,6 +211,164 @@ def _is_blocked_favorite_topic(topic: str, user=None, profile: dict | None = Non
         if tl == id_n or re.search(rf"(?<!\w){re.escape(id_n)}(?!\w)", tl):
             return True
     return False
+
+
+def _should_promote_auto_favorite_topic(uid_str: str, act_t: str, memo_prompt: str) -> bool:
+    """
+    Requires an auto-extracted `channel_active_topic` to be genuinely mentioned by `uid_str`
+    across `FAVORITE_TOPIC_MIN_MENTIONS` (2) turns within 24h before promoting it into
+    `favorite_topics`. Checks significant token overlap with `memo_prompt` so a stale channel
+    topic lingering for 30 minutes never self-promotes on unrelated turns.
+    """
+    if not uid_str or not act_t or not memo_prompt:
+        return False
+    t_low = act_t.strip().lower()
+    p_low = memo_prompt.strip().lower()
+    if not t_low or not p_low:
+        return False
+
+    sig_tokens = [
+        tok for tok in re.split(r"[^a-z0-9\u0E00-\u0E7F]+", t_low)
+        if len(tok) >= 3 and tok not in _FAV_TOPIC_NOISE_TOKENS and tok not in _TOPIC_GLUE_WORDS
+    ]
+    mentioned_in_turn = (t_low in p_low) or any(tok in p_low for tok in sig_tokens)
+    if not mentioned_in_turn:
+        return False
+
+    now = time.time()
+    bucket = _FAV_TOPIC_CANDIDATE_COUNTS.setdefault(uid_str, {})
+    for old_k in [k for k, v in bucket.items() if (now - float(v.get("ts") or 0.0)) > _FAV_TOPIC_CANDIDATE_TTL_SEC]:
+        bucket.pop(old_k, None)
+
+    entry = bucket.get(t_low)
+    new_cnt = (int(entry.get("count") or 0) + 1) if isinstance(entry, dict) else 1
+    bucket[t_low] = {"count": new_cnt, "ts": now}
+
+    if len(bucket) > 24:
+        for old_k, _ in sorted(bucket.items(), key=lambda kv: float(kv[1].get("ts") or 0.0))[:-24]:
+            bucket.pop(old_k, None)
+
+    if new_cnt >= FAVORITE_TOPIC_MIN_MENTIONS:
+        bucket.pop(t_low, None)
+        return True
+    return False
+
+
+def _bump_topic_candidate_count(uid_str: str, topic_key: str) -> bool:
+    """Generic 2-mention counter (24h TTL) shared by keyword-bucket fallback topics."""
+    if not uid_str or not topic_key:
+        return False
+    now = time.time()
+    t_low = topic_key.strip().lower()
+    bucket = _FAV_TOPIC_CANDIDATE_COUNTS.setdefault(uid_str, {})
+    for old_k in [k for k, v in bucket.items() if (now - float(v.get("ts") or 0.0)) > _FAV_TOPIC_CANDIDATE_TTL_SEC]:
+        bucket.pop(old_k, None)
+    entry = bucket.get(t_low)
+    new_cnt = (int(entry.get("count") or 0) + 1) if isinstance(entry, dict) else 1
+    bucket[t_low] = {"count": new_cnt, "ts": now}
+    if len(bucket) > 24:
+        for old_k, _ in sorted(bucket.items(), key=lambda kv: float(kv[1].get("ts") or 0.0))[:-24]:
+            bucket.pop(old_k, None)
+    if new_cnt >= FAVORITE_TOPIC_MIN_MENTIONS:
+        bucket.pop(t_low, None)
+        return True
+    return False
+
+
+async def _validate_and_promote_favorite_topic_bg(
+    uid_str: str,
+    candidate: str,
+    user_message: str = "",
+    user=None,
+) -> bool:
+    """
+    Phase 5 Background Decision-1 Topic Gatekeeper (0ms user reply latency):
+    Validates a candidate interest topic semantically via `validate_favorite_topic_with_decision_1()`
+    (with automatic Cloudflare Clef-Flash fallback) before saving into `favorite_topics`.
+    Fails closed when no decision backend is available so transient outages never write junk.
+    """
+    global _DIRTY_SINCE_LAST_BACKUP
+    clean_c = re.sub(r"\s+", " ", str(candidate or "")).strip()[:50]
+    if not uid_str or not clean_c:
+        return False
+
+    key = (uid_str, clean_c.lower())
+    now = time.time()
+    if key in _TOPIC_VALIDATE_IN_PROGRESS or now < _TOPIC_VALIDATE_COOLDOWN.get(key, 0.0):
+        return False
+
+    prof = user_profiles.get(uid_str)
+    if not isinstance(prof, dict):
+        return False
+    if _is_blocked_favorite_topic(clean_c, user=user, profile=prof):
+        return False
+    if _mentioned_name_regex(uid_str).search(clean_c):
+        return False
+
+    existing_favs = list(prof.get("favorite_topics") or [])
+    if clean_c.lower() in {f.lower() for f in existing_favs}:
+        return False
+
+    _TOPIC_VALIDATE_IN_PROGRESS.add(key)
+    _TOPIC_VALIDATE_COOLDOWN[key] = now + 120.0
+    try:
+        from llm import validate_favorite_topic_with_decision_1
+
+        verdict = await validate_favorite_topic_with_decision_1(
+            clean_c,
+            user_message=user_message,
+            existing_topics=existing_favs,
+        )
+        if not verdict or not verdict.get("approved"):
+            return False
+
+        # Re-read live profile in case user edited memory while Decision-1 was running
+        live_prof = user_profiles.get(uid_str)
+        if not isinstance(live_prof, dict):
+            return False
+        live_favs = list(live_prof.get("favorite_topics") or [])
+        if clean_c.lower() in {f.lower() for f in live_favs}:
+            return False
+        live_favs.append(clean_c)
+        live_prof["favorite_topics"] = live_favs[-12:]
+        _DIRTY_SINCE_LAST_BACKUP = True
+        await save_user_profiles_local_async()
+        api_log(f"TopicGate APPROVED -> uid={uid_str[-4:]} added favorite_topic '{clean_c}'")
+        return True
+    except Exception as e:
+        api_log(f"TopicGate -> skipped ({type(e).__name__})")
+        return False
+    finally:
+        _TOPIC_VALIDATE_IN_PROGRESS.discard(key)
+
+
+async def propose_semantic_favorite_topic_async(
+    speaker_user,
+    topic: str,
+    user_message: str = "",
+    require_min_mentions: bool = False,
+) -> bool:
+    """
+    Public entry point for background semantic extraction (Thai/EN/JP interests):
+    runs structural hygiene + optional 2-mention gate (for casual 1-off topic discussions)
+    + Decision-1 gatekeeper validation before promoting to `favorite_topics`.
+    """
+    uid_str = str(getattr(speaker_user, "id", ""))
+    clean_t = re.sub(r"\s+", " ", str(topic or "")).strip()[:50]
+    if not uid_str or not clean_t:
+        return False
+    prof = user_profiles.get(uid_str)
+    if not isinstance(prof, dict):
+        return False
+    if _is_blocked_favorite_topic(clean_t, user=speaker_user, profile=prof):
+        return False
+    if clean_t.lower() in {f.lower() for f in (prof.get("favorite_topics") or [])}:
+        return False
+    if require_min_mentions and not _bump_topic_candidate_count(uid_str, f"sem:{clean_t.lower()}"):
+        return False
+    return await _validate_and_promote_favorite_topic_bg(
+        uid_str, clean_t, user_message=user_message, user=speaker_user
+    )
 
 
 # Lowercased names of members each speaker recently @mentioned, with a 15-minute TTL so short Thai
@@ -390,7 +562,7 @@ def _condense_recent_topic_sync(
 
 
 def _scrub_profile_favorite_topics(profile: dict, user=None) -> bool:
-    """Removes polluted Discord names, code/error traces, and table noise from favorite_topics in-place."""
+    """Removes polluted Discord names, bot feature words, code/error traces, and table noise from favorite_topics in-place."""
     raw_favs = list(profile.get("favorite_topics") or [])
     cleaned = [t for t in raw_favs if not _is_blocked_favorite_topic(t, user=user, profile=profile)]
     if cleaned != raw_favs:
@@ -402,7 +574,7 @@ def _scrub_profile_favorite_topics(profile: dict, user=None) -> bool:
 def _scrub_profile_memory(profile: dict, user=None) -> bool:
     """
     Scrubs polluted entries across `favorite_topics`, `recent_topics`, AND `custom_notes`
-    in-place so legacy or accidental code/error/table/button-prompt noise is automatically removed.
+    in-place so legacy or accidental code/error/table/button-prompt/bot-name noise is automatically removed.
     Returns True if any field was modified.
     """
     changed = _scrub_profile_favorite_topics(profile, user=user)
@@ -636,10 +808,40 @@ async def restore_user_profiles_from_discord(bot: discord.Client):
     for uid_key, prof in user_profiles.items():
         if uid_key != META_KEY and isinstance(prof, dict) and _scrub_profile_memory(prof):
             scrubbed_any = True
+
+    # Phase 5: Dynamic Decision-1 batch audit on startup (concurrency- & time-bounded so on_ready stays fast)
+    try:
+        from llm import audit_favorite_topics_with_decision_1, _has_any_decision_backend
+        if _has_any_decision_backend(allow_cf=True):
+            audit_targets = [
+                (uid_key, prof, list(prof.get("favorite_topics") or []))
+                for uid_key, prof in list(user_profiles.items())
+                if uid_key != META_KEY and isinstance(prof, dict) and prof.get("favorite_topics")
+            ]
+            if audit_targets:
+                sem = asyncio.Semaphore(3)
+
+                async def _audit_one(prof_obj: dict, cur_favs: list[str]) -> bool:
+                    async with sem:
+                        audited = await audit_favorite_topics_with_decision_1(cur_favs, purpose="StartupTopicAudit")
+                        if audited is not None and audited != cur_favs:
+                            prof_obj["favorite_topics"] = audited[-12:]
+                            return True
+                        return False
+
+                audit_results = await asyncio.wait_for(
+                    asyncio.gather(*[_audit_one(p, cf) for _, p, cf in audit_targets], return_exceptions=True),
+                    timeout=12.0,
+                )
+                if any(r is True for r in audit_results):
+                    scrubbed_any = True
+    except Exception as e:
+        api_log(f"StartupTopicAudit -> skipped ({type(e).__name__})")
+
     if scrubbed_any:
         _DIRTY_SINCE_LAST_BACKUP = True
         await save_user_profiles_local_async()
-        print("[User Memory] Auto-scrubbed polluted code/error/table/prompt noise from user profiles.", flush=True)
+        print("[User Memory] Auto-scrubbed polluted code/error/table/prompt/topic noise from user profiles.", flush=True)
         await backup_user_profiles_to_discord(force=True)
 
 
@@ -788,9 +990,9 @@ async def _summarize_recent_topic_bg(
             "natural Thai or English matching the conversation) suitable for a `recent_topics` list.\n"
             "STRICT RULES:\n"
             "- NEVER include raw URLs, stack traces, raw code syntax, table borders, or internal prompt text.\n"
-            "- If the message is just a test table, formatting test, or trivial filler, return {\"topic\": \"\"}.\n"
-            "- Examples: \"ดีบัก TypeError ใน FormSearch.tsx\", \"ดูงานวาด อาโออิ เซนะ ของ @hibikamin\", "
-            "\"ปรับสูตรชงเอสเปรสโซ่คั่วกลาง\", \"ถามเรื่องสเปคโมเดล Yamato 1/350\".\n"
+            '- If the message is just a test table, formatting test, or trivial filler, return {"topic": ""}.\n'
+            '- Examples: "ดีบัก TypeError ใน FormSearch.tsx", "ดูงานวาด อาโออิ เซนะ ของ @hibikamin", '
+            '"ปรับสูตรชงเอสเปรสโซ่คั่วกลาง", "ถามเรื่องสเปคโมเดล Yamato 1/350".\n'
             'Return ONLY valid JSON: {"topic": "..."}\n\n'
             f"User input: {clean_u}\n"
             + (f"Bot reply snippet: {clean_a}" if clean_a else "")
@@ -970,6 +1172,16 @@ async def consolidate_user_memory_async(uid_str: str):
             kept_pinned = {_key(x) for x in prof["pinned_facts"]}
             overflow = [x for x in clean_pinned if _key(x) not in kept_pinned]
             prof["custom_notes"] = _dedupe_clean_list(overflow + clean_notes, max_items=8, max_item_len=150)
+            # Phase 5: Piggyback 1-pass Decision-1 batch audit on favorite_topics during memory consolidation
+            cur_favs = list(prof.get("favorite_topics") or [])
+            if len(cur_favs) >= 2:
+                try:
+                    from llm import audit_favorite_topics_with_decision_1
+                    audited_favs = await audit_favorite_topics_with_decision_1(cur_favs, purpose="ConsolidateTopicAudit")
+                    if audited_favs is not None and audited_favs != cur_favs:
+                        prof["favorite_topics"] = audited_favs[-12:]
+                except Exception:
+                    pass
             _DIRTY_SINCE_LAST_BACKUP = True
             await save_user_profiles_local_async()
             api_log(
@@ -1023,8 +1235,9 @@ def record_user_interaction(
     assistant_reply: str = "",
 ):
     """
-    Updates the persistent profile of the speaker with hygiene-filtered topics, interaction count,
-    clean condensed/summarized recent topics, and validated LLM memos.
+    Updates the persistent profile of the speaker with hygiene-filtered topics (2-mention gate for
+    auto-extracted channel topics), interaction count, clean condensed/summarized recent topics,
+    and validated LLM memos.
     """
     global _DIRTY_SINCE_LAST_BACKUP
     if user is None or getattr(user, "bot", False):
@@ -1055,20 +1268,28 @@ def record_user_interaction(
     mention_re = _mentioned_name_regex(uid_str)
     memo_prompt = re.sub(r"[ \t]{2,}", " ", mention_re.sub("", str(user_prompt or ""))).strip()
     favs = list(profile.get("favorite_topics") or [])
+    favs_lower = {f.lower() for f in favs}
+    pending_d1_topic_candidate = ""
     if not is_button_followup and channel_id and channel_id in channel_active_topic:
         act_t = channel_active_topic[channel_id].get("topic", "").strip()
         if (
             act_t
-            and act_t not in favs
+            and act_t.lower() not in favs_lower
             and not _is_blocked_favorite_topic(act_t, user=user, profile=profile)
             and not mention_re.search(act_t)
+            and _should_promote_auto_favorite_topic(uid_str, act_t, memo_prompt)
         ):
-            favs.append(act_t)
+            pending_d1_topic_candidate = act_t
 
     if not is_button_followup and not _looks_like_internal_bot_or_button_prompt(user_prompt):
         for label, pattern in TOPIC_KEYWORDS_MAP.items():
-            if pattern.search(user_prompt) and label not in favs:
+            if (
+                pattern.search(user_prompt)
+                and label.lower() not in favs_lower
+                and _bump_topic_candidate_count(uid_str, f"kw:{label}")
+            ):
                 favs.append(label)
+                favs_lower.add(label.lower())
 
     profile["favorite_topics"] = favs[-12:]
 
@@ -1081,11 +1302,11 @@ def record_user_interaction(
         recents = list(profile.get("recent_topics") or [])
         if not recents or recents[-1].lower() != condensed_recent.lower():
             recents.append(condensed_recent)
-        profile["recent_topics"] = _dedupe_clean_list(recents, max_items=6, max_item_len=80)
-        if wants_bg_summary:
-            _schedule_bg_task(
-                _summarize_recent_topic_bg(uid_str, condensed_recent, memo_prompt, assistant_reply)
-            )
+            profile["recent_topics"] = _dedupe_clean_list(recents, max_items=6, max_item_len=80)
+            if wants_bg_summary:
+                _schedule_bg_task(
+                    _summarize_recent_topic_bg(uid_str, condensed_recent, memo_prompt, assistant_reply)
+                )
 
     if learned_memo:
         clean_memo = re.sub(r"\s+", " ", learned_memo).strip()[:150]
@@ -1101,6 +1322,13 @@ def record_user_interaction(
     # Offload local disk flush to worker thread when inside an active event loop (zero voice jitter)
     if not _schedule_bg_task(save_user_profiles_local_async()):
         save_user_profiles_local()
+
+    if pending_d1_topic_candidate:
+        _schedule_bg_task(
+            _validate_and_promote_favorite_topic_bg(
+                uid_str, pending_d1_topic_candidate, user_message=memo_prompt, user=user
+            )
+        )
 
     if len(profile.get("custom_notes") or []) > 10:
         _schedule_bg_task(consolidate_user_memory_async(uid_str))
@@ -1698,6 +1926,7 @@ def _is_valid_ot_hhmm(hour: int, minute: int, allow_24: bool = False) -> bool:
         return True
     return bool(allow_24 and hour == 24 and minute == 0)
 
+
 THAI_MONTH_NAME_TO_NUM = {name: idx for idx, name in enumerate(THAI_MONTHS) if idx > 0}
 THAI_SHORT_MONTHS = {
     "ม.ค.": 1, "ม.ค": 1, "มค": 1,
@@ -1811,6 +2040,7 @@ def _normalize_colloquial_thai_times_in_ot_text(text: str) -> str:
         lambda m: f" {_parse_thai_small_num(m.group(1)):02d}.{_parse_thai_minutes_suffix(m.group(2), m.group(3)):02d} ",
         s,
     )
+
     # 9. Bare 'X โมง' in OT context (1..6 โมง -> 13..18 evening/afternoon; 7..11 โมง -> 07..11 morning)
     def _bare_mong_repl(m):
         h_raw = _parse_thai_small_num(m.group(1))

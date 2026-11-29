@@ -58,8 +58,9 @@ from decision_orchestrator import (
     arbitrate_fact_check_with_decision_1,
 )
 
-# Cooldown & in-flight guard for passive background user-fact extraction (Phase 1 Decision-1)
+# Separate cooldowns & in-flight guard for passive background user-fact vs interest-topic extraction (Phase 1 + Phase 5 Decision-1)
 _PASSIVE_FACT_COOLDOWN_UNTIL: dict[str, float] = {}
+_PASSIVE_TOPIC_COOLDOWN_UNTIL: dict[str, float] = {}
 _PASSIVE_FACT_IN_PROGRESS: set[str] = set()
 
 _TONE_CUE_INSTRUCTIONS = {
@@ -77,17 +78,28 @@ _TONE_CUE_INSTRUCTIONS = {
 }
 
 
-async def _extract_and_save_durable_fact_bg(speaker_user, raw_user_query: str):
+async def _extract_and_save_durable_fact_bg(
+    speaker_user,
+    raw_user_query: str,
+    extract_fact: bool = True,
+    extract_topic: bool = False,
+):
     """
-    Non-blocking background task triggered only when Decision-1 flags `has_durable_user_fact >= 0.80`.
-    Uses Cloudflare Gemma 4 -> Google AI Studio Gemma 4 26B -> Groq (aligned with `user_memory.py`
-    so background extraction never collides with Groq's tight 8K TPM interactive bucket).
+    Non-blocking background extractor triggered only when Decision-1 flags
+    `has_durable_user_fact` or `has_interest_topic`:
+    - Extracts a unified JSON `{"fact": "...", "topic": "..."}` in ONE background call
+      (Cloudflare Gemma 4 -> Google AI Studio Gemma 4 26B -> Groq fallback).
+    - Saves durable personal facts via `apply_tool_memory_action(..., "add_note", fact)`.
+    - Proposes Thai/EN/JP interest topics through `propose_semantic_favorite_topic_async()`
+      (validated by Decision-1 TopicGate before touching `favorite_topics`).
     """
     uid_str = str(getattr(speaker_user, "id", ""))
     if not uid_str or uid_str in _PASSIVE_FACT_IN_PROGRESS:
         return
     now = time.time()
-    if now < _PASSIVE_FACT_COOLDOWN_UNTIL.get(uid_str, 0.0):
+    do_fact = bool(extract_fact and now >= _PASSIVE_FACT_COOLDOWN_UNTIL.get(uid_str, 0.0))
+    do_topic = bool(extract_topic and now >= _PASSIVE_TOPIC_COOLDOWN_UNTIL.get(uid_str, 0.0))
+    if not do_fact and not do_topic:
         return
 
     clean_q = (raw_user_query or "").strip()[:500]
@@ -98,33 +110,52 @@ async def _extract_and_save_durable_fact_bg(speaker_user, raw_user_query: str):
         _looks_like_code_or_error_or_table,
         _looks_like_internal_bot_or_button_prompt,
         _is_valid_custom_note,
+        apply_tool_memory_action,
+        propose_semantic_favorite_topic_async,
     )
     if _looks_like_code_or_error_or_table(clean_q) or _looks_like_internal_bot_or_button_prompt(clean_q):
         return
 
     _PASSIVE_FACT_IN_PROGRESS.add(uid_str)
-    _PASSIVE_FACT_COOLDOWN_UNTIL[uid_str] = now + 60.0
+    if do_fact:
+        _PASSIVE_FACT_COOLDOWN_UNTIL[uid_str] = now + 60.0
+    if do_topic:
+        _PASSIVE_TOPIC_COOLDOWN_UNTIL[uid_str] = now + 60.0
     try:
+        fact_rule = (
+            "- `fact`: at most ONE concise durable long-term personal fact explicitly stated about the speaker "
+            "(hardware/setup, profession, tech stack, preferences, pets, hobbies, or recurring goals; <= 100 chars, Thai/English). "
+            "Otherwise `\"\"`.\n"
+            if do_fact
+            else "- `fact`: ALWAYS return `\"\"`.\n"
+        )
+        topic_rule = (
+            "- `topic`: at most ONE concise 1-to-4-word interest topic label (Thai/English/Japanese, <= 40 chars, "
+            "e.g. 'Space Battleship Yamato', 'ชงเอสเปรสโซ่', 'UniFi Network', 'Spring Boot', 'PSO2 NGS') ONLY if the user "
+            "is genuinely discussing a hobby, game, anime/manga, franchise, hardware/product, or technical domain. "
+            "Return `\"\"` for bot names/features (Yukino/Yukipedia), Discord commands, weather, greetings, or generic remarks.\n"
+            if do_topic
+            else "- `topic`: ALWAYS return `\"\"`.\n"
+        )
         extract_prompt = (
-            "Extract at most ONE concise, durable long-term personal fact about the speaker "
-            "(hardware/setup, profession, tech stack, preferences, pets, hobbies, or recurring goals) "
-            "from the user message below. Preserve Thai/English naturally in <= 100 chars.\n"
-            'STRICT EXCLUSIONS: Return {"fact": ""} for temporary debugging errors, stack traces, '
-            "code snippets, Markdown/ASCII tables, one-off social media links, or transient chat questions.\n"
-            'If there is NO clear durable personal fact, return {"fact": ""}.\n'
-            'Return ONLY valid JSON: {"fact": "..."}\n\n'
+            "Extract structured user memory metadata from the user message below.\n"
+            f"{fact_rule}"
+            f"{topic_rule}"
+            "STRICT EXCLUSIONS: Return empty strings for temporary debugging errors, stack traces, "
+            "code snippets, Markdown/ASCII tables, one-off social URLs, or bot commands.\n"
+            'Return ONLY valid JSON: {"fact": "...", "topic": "..."}\n\n'
             f"User message: {clean_q}"
         )
         msgs = [{"role": "user", "content": extract_prompt}]
         # Background utility routing: Cloudflare Gemma 4 -> AI Studio Gemma 4 26B -> Groq last resort
         raw_out = await call_cloudflare_gemma_chat(
-            msgs, temperature=0.0, max_tokens=160, purpose="PassiveMemoryExtract"
+            msgs, temperature=0.0, max_tokens=180, purpose="PassiveMemoryExtract"
         )
         if not raw_out:
             raw_out = await call_gemma_ai_studio_chat(
                 msgs,
                 temperature=0.0,
-                max_output_tokens=160,
+                max_output_tokens=180,
                 purpose="PassiveMemoryExtract",
                 prefer_fast_26b=True,
             )
@@ -145,11 +176,22 @@ async def _extract_and_save_durable_fact_bg(speaker_user, raw_user_query: str):
         if not m_json:
             return
         parsed = json.loads(m_json.group(0))
-        fact = re.sub(r"\s+", " ", str(parsed.get("fact") or "")).strip()[:120]
-        if len(fact) >= 6 and _is_valid_custom_note(fact):
-            from user_memory import apply_tool_memory_action
-            await apply_tool_memory_action(speaker_user, "add_note", fact)
-            api_log(f"PassiveMemory -> saved note for uid={uid_str[-4:]}: '{fact[:55]}'")
+
+        if do_fact:
+            fact = re.sub(r"\s+", " ", str(parsed.get("fact") or "")).strip()[:120]
+            if len(fact) >= 6 and _is_valid_custom_note(fact):
+                await apply_tool_memory_action(speaker_user, "add_note", fact)
+                api_log(f"PassiveMemory -> saved note for uid={uid_str[-4:]}: '{fact[:55]}'")
+
+        if do_topic:
+            topic = re.sub(r"\s+", " ", str(parsed.get("topic") or "")).strip()[:48]
+            if len(topic) >= 2:
+                await propose_semantic_favorite_topic_async(
+                    speaker_user,
+                    topic,
+                    user_message=clean_q,
+                    require_min_mentions=(not do_fact),
+                )
     except Exception as e:
         api_log(f"PassiveMemory -> skipped ({type(e).__name__})")
     finally:
@@ -177,8 +219,9 @@ async def query_ai_chat(
     Unified 3-Cloud AI Chat Pipeline (Google AI Studio, Groq LPU, Cloudflare Workers AI):
     - `mode`: `"general"` | `"code"` | `"voice"`
     - Enforces Regex + Decision-1 prompt-injection defense, Gemini Implicit Prefix Caching,
-      dynamic tool subsetting, Fact-Check Arbitration, Paths A/B/C + `gemini-3.8-flash` / Hydrogen escalation,
-      prose-only Yukino sanitization, and non-blocking passive durable-fact memory capture.
+      dynamic tool subsetting, Fact-Check Arbitration, Decision-1 `search_domain` fan-out,
+      `references_prior_conversation` social isolation, Paths A/B/C + `gemini-3.8-flash` / Hydrogen escalation,
+      prose-only Yukino sanitization, and non-blocking passive `{fact, topic}` memory capture.
     """
     raw_user_query = _extract_raw_user_turn(prompt)
     plan = decision_plan or {}
@@ -226,6 +269,13 @@ async def query_ai_chat(
     dec_conf = float(plan.get("route_confidence") or 0.0)
     dec_needs_search = plan.get("needs_web_search")
     dec_search_conf = float(plan.get("search_confidence") or dec_conf)
+    dec_search_domain = str(plan.get("search_domain") or "").strip().lower()
+    dec_search_domain_conf = float(plan.get("search_domain_confidence") or 0.0)
+    effective_search_domain = (
+        dec_search_domain
+        if (dec_search_domain and dec_search_domain_conf >= 0.65)
+        else None
+    )
     dec_needs_tools = plan.get("needs_tool_use")
     dec_tool_conf = float(plan.get("tool_confidence") or 0.0)
     complexity_score = (
@@ -254,15 +304,21 @@ async def query_ai_chat(
 
     is_button_followup = bool(plan.get("is_button_followup"))
     # Auto-isolate brand-new X/Pixiv/Bluesky posts from older unrelated channel posts/artists
-    # unless the user explicitly compares/references an earlier post!
+    # using Decision-1's semantic `references_prior_conversation` signal (regex fallback when absent).
+    if "references_prior_conversation" in plan:
+        references_prior = bool(plan.get("references_prior_conversation"))
+    else:
+        references_prior = bool(
+            re.search(
+                r"(เทียบกับ|อันก่อน|โพสต์ก่อน|รูปก่อน|เมื่อกี้|ก่อนหน้านี้|\b(?:compare|previous|earlier)\b)",
+                raw_user_query,
+                re.IGNORECASE,
+            )
+        )
     is_fresh_social_embed = bool(
         has_fresh_attachment
         and re.search(r"=== Embedded (?:X \(Twitter\)|Pixiv|Bluesky)", prompt)
-        and not re.search(
-            r"(เทียบกับ|อันก่อน|โพสต์ก่อน|รูปก่อน|เมื่อกี้|ก่อนหน้านี้|\b(?:compare|previous|earlier)\b)",
-            raw_user_query,
-            re.IGNORECASE,
-        )
+        and not references_prior
     )
     isolate_context = bool(plan.get("isolate_context") or is_fresh_social_embed)
     active_topic = "" if isolate_context else update_and_get_channel_topic(raw_user_query, channel_id=channel_id)
@@ -455,7 +511,9 @@ async def query_ai_chat(
         and should_run_web_search
     ):
         contextual_q = build_contextual_search_query(raw_user_query, channel_id=channel_id)
-        search_block = await run_safe_web_search_async(contextual_q)
+        search_block = await run_safe_web_search_async(
+            contextual_q, search_domain=effective_search_domain
+        )
         if search_block:
             working_prompt = f"{working_prompt}\n\n{search_block}"
             did_search = True
@@ -608,9 +666,6 @@ async def query_ai_chat(
             return fb_msgs, (None if has_obs else active_tool_ctx)
 
         # PATH A: Coding & Debugging (Quality-First + Groq 8K TPM aware + `gemini-3.8-flash` Free Tier)
-        # - Complex / >8K chars: `gemini-4-hydrogen` (MEDIUM) -> `gemini-3.8-flash` (MEDIUM) -> Groq `gpt-oss-120b` -> CF `gpt-oss-120b` -> CF `glm-4.7-flash` -> Gemma 4
-        # - Medium (3.5K–8K chars): `gemini-3.8-flash` (LOW, 1M ctx + free caching) -> `gemini-4-hydrogen` -> Groq `gpt-oss-120b` -> CF `gpt-oss-120b` -> CF `glm-4.7-flash` -> Gemma 4
-        # - Short (<=3.5K chars): Groq `gpt-oss-120b` (fast LPU) -> `gemini-3.8-flash` -> `gemini-4-hydrogen` -> CF `gpt-oss-120b` -> CF `glm-4.7-flash` -> Gemma 4
         if is_coding:
             use_hydrogen_first = (
                 len(user_content) > 8000
@@ -689,8 +744,7 @@ async def query_ai_chat(
                     except Exception as e:
                         print(f"Groq coding ({c_mod}) warning: {e}")
 
-            # Cloudflare coding/reasoning fallbacks (only reached if Gemini Hydrogen/3.8-Flash + Groq all fail):
-            # `@cf/openai/gpt-oss-120b` -> `@cf/zai-org/glm-4.7-flash` (59.2% SWE-bench, 5.5K in / 36.4K out N/M, thinking ON)
+            # Cloudflare coding/reasoning fallbacks (only reached if Gemini Hydrogen/3.8-Flash + Groq all fail)
             fb_messages, fb_tool_ctx = _fallback_args()
             ans = await call_cloudflare_gpt_oss(
                 fb_messages, cf_model=CF_CODE_MODEL, temperature=temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
@@ -745,8 +799,6 @@ async def query_ai_chat(
                 return ans
 
         # PATH B: Compound Multi-Intent / Native Function-Calling / Search / Fact-Check / Manga & Social Media
-        # Persona-First Priority: Gemini Flash (`3.8-flash` for complex/compound; `3.5-flash-lite` for fast turns)
-        # -> Gemma 4 AI Studio -> Cloudflare Gemma 4 (hedged) -> Groq (`gpt-oss-20b`) -> CF `glm-4.7` (only if not hedged)
         if prefer_high_knowledge_llm and not is_coding:
             target_temp = (
                 0.2
@@ -759,8 +811,6 @@ async def query_ai_chat(
                 else ("VoiceTools" if is_voice_mode else ("MangaSocialChat" if is_japanese_or_social_media else "FactSearchChat"))
             )
 
-            # 1. Gemini Flash: use `gemini-3.8-flash` first on complex/compound non-voice turns (free context caching + stronger reasoning);
-            # keep `gemini-3.5-flash-lite` first for fast MangaSocialChat & standard fact/search synthesis.
             if GEMINI_API_KEY:
                 use_38_path_b = bool(
                     not is_voice_mode
@@ -792,7 +842,6 @@ async def query_ai_chat(
 
             fb_messages, fb_tool_ctx = _fallback_args()
 
-            # 2. Gemma 4 AI Studio (`gemma-4-31b-it` -> `gemma-4-26b-a4b-it`), skipped if AI Studio is in a 503 storm
             if GEMINI_API_KEY and not is_google_ai_studio_congested():
                 ans = await call_gemma_ai_studio_chat(
                     fb_messages,
@@ -806,8 +855,6 @@ async def query_ai_chat(
                     return ans
                 fb_messages, fb_tool_ctx = _fallback_args()
 
-            # 3. Cloudflare Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`) with native parallel tool calling!
-            # When tool-free (`fb_tool_ctx is None`), hedges with `CF_CHAT_FAST_MODEL` (`glm-4.7-flash`).
             cf_hedge_ran_cf_fast = (fb_tool_ctx is None)
             ans = await _call_cf_gemma_hedged_with_groq(
                 fb_messages,
@@ -823,7 +870,6 @@ async def query_ai_chat(
                 return ans
             fb_messages, fb_tool_ctx = _fallback_args()
 
-            # 4. Cloudflare Fast Multilingual Fallback (`@cf/zai-org/glm-4.7-flash`) — skip if Step 3 already hedged with it!
             if not cf_hedge_ran_cf_fast:
                 ans = await call_cloudflare_gpt_oss(
                     fb_messages,
@@ -837,7 +883,6 @@ async def query_ai_chat(
                     return ans
                 fb_messages, fb_tool_ctx = _fallback_args()
 
-            # 5. Groq LPU Chat Fallback (`openai/gpt-oss-20b`; `qwen/qwen3.8-27b` is reserved strictly for Vision)
             if GROQ_API_KEY:
                 groq_search_candidates = await get_groq_search_and_chat_candidates()
                 for g_mod in groq_search_candidates:
@@ -856,10 +901,7 @@ async def query_ai_chat(
                     except Exception:
                         continue
 
-        # PATH C: Casual Chat, Weather & Voice Chat (Quality-First + Input-Heavy Neuron Optimal)
-        # Cloudflare Gemma 4 (hedged with `@cf/zai-org/glm-4.7-flash` — 5.5K input N/M, 2.1x cheaper per
-        # input-heavy chat turn than CF `gpt-oss-20b` & stronger multilingual reasoning) -> AI Studio Gemma 4
-        # -> CF `glm-4.7-flash` (tool-mode only; skipped if hedge already ran it) -> Gemini Flash-Lite -> Groq `gpt-oss-20b`
+        # PATH C: Casual Chat, Weather & Voice Chat
         chat_temp = 0.25 if (did_search or is_user_correction or is_weather_query) else temperature
         c_purpose = "VoiceChat" if is_voice_mode else "Chat"
 
@@ -960,7 +1002,9 @@ async def query_ai_chat(
     search_tag_match = AGENTIC_SEARCH_TAG_REGEX.search(raw_answer) if allow_tag_search else None
     if search_tag_match:
         agent_query = search_tag_match.group(1).strip()[:180]
-        extra_search_block = await run_safe_web_search_async(agent_query)
+        extra_search_block = await run_safe_web_search_async(
+            agent_query, search_domain=effective_search_domain
+        )
         if extra_search_block:
             did_search = True
             prefer_high_knowledge_llm = True
@@ -1054,15 +1098,24 @@ async def query_ai_chat(
             is_coding=is_coding,
             assistant_reply=(answer or "")[:450],
         )
-        # Passive Long-Term Memory Gate: non-blocking extraction when user shares a durable personal fact
-        if (
+        # Passive Long-Term Memory & Semantic Interest Gate (non-blocking 0ms reply latency):
+        # Fires when Decision-1 detects either a durable personal fact OR a genuine interest topic!
+        wants_bg_fact = bool(
             plan.get("has_durable_user_fact")
-            and not is_button_followup
             and not learned_memo
             and not (tool_ctx and tool_ctx.memory_updated_uid)
-        ):
+        )
+        wants_bg_topic = bool(plan.get("has_interest_topic"))
+        if (wants_bg_fact or wants_bg_topic) and not is_button_followup:
             from user_memory import _schedule_bg_task
-            _schedule_bg_task(_extract_and_save_durable_fact_bg(speaker_user, raw_user_query))
+            _schedule_bg_task(
+                _extract_and_save_durable_fact_bg(
+                    speaker_user,
+                    raw_user_query,
+                    extract_fact=wants_bg_fact,
+                    extract_topic=wants_bg_topic,
+                )
+            )
 
     if channel_id is not None and answer:
         if is_user_correction:
