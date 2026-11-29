@@ -520,8 +520,7 @@ class _LowRamParadeeEngine:
     def _split_natural_clauses(text: str) -> list[str]:
         """
         Splits multi-sentence Thai/English text at natural sentence boundaries (`นะคะ `, `ค่ะ `, `. `, `! `, `? `)
-        so each sentence gets a calm end-of-utterance cadence and a 160ms breath pause instead of rushing
-        directly into closing phrases like `ลาก่อนค่ะ`.
+        so each sentence gets a crisp end-of-utterance cadence and a tight 85ms breath pause.
         """
         cleaned = re.sub(r"\s+", " ", (text or "")).strip()
         if not cleaned:
@@ -548,35 +547,26 @@ class _LowRamParadeeEngine:
         out = self.session.run(None, feed)[0]
         return np.asarray(out, dtype=np.float32).reshape(-1)
 
-    def synthesize_waveform(self, text: str, speed: float = 1.05):
+    def synthesize_waveform(self, text: str, speed: float = 1.18):
         clauses = self._split_natural_clauses(text)
         if not clauses:
             return np.zeros(0, dtype=np.float32)
 
         chunk_limit = 420
         space_id = self.vocab.get(" ")
-        comma_id = self.vocab.get(",")
-        clause_gap = np.zeros(int(self.sample_rate * 0.16), dtype=np.float32)
-        chunk_gap = np.zeros(int(self.sample_rate * 0.06), dtype=np.float32)
-        tail_pad = np.zeros(int(self.sample_rate * 0.20), dtype=np.float32)
+        clause_gap = np.zeros(int(self.sample_rate * 0.085), dtype=np.float32)
+        chunk_gap = np.zeros(int(self.sample_rate * 0.045), dtype=np.float32)
+        tail_pad = np.zeros(int(self.sample_rate * 0.12), dtype=np.float32)
+        eff_speed = max(0.75, min(1.50, float(speed)))
 
         clause_wavs: list = []
-        for c_idx, clause_text in enumerate(clauses):
-            # Insert a mild comma pause after `แล้ว ` mid-clause if `,` is supported in vocab
-            prepped_clause = clause_text
-            if comma_id is not None:
-                prepped_clause = re.sub(r"(แล้ว)\s+", r"\1 , ", prepped_clause)
-
-            phonemes = self._text_to_phonemes(prepped_clause)
+        for clause_text in clauses:
+            phonemes = self._text_to_phonemes(clause_text)
             if not phonemes:
                 continue
             all_ids = [self.vocab[c] for c in phonemes if c in self.vocab]
             if not all_ids:
                 continue
-
-            # Gentle deceleration (0.96x) on very short standalone phrases (e.g. `ลาก่อนค่ะ`) so they stay crisp, not rushed or sleepy
-            eff_speed = float(speed) * (0.96 if len(all_ids) <= 22 else 1.0)
-            eff_speed = max(0.75, min(1.50, eff_speed))
 
             id_chunks: list[list[int]] = []
             start = 0
@@ -771,8 +761,8 @@ def _waveform_to_wav_bytes_sync(raw_out, default_sr: int = 24000) -> bytes:
         return b""
     if arr.ndim > 1:
         arr = np.squeeze(arr)
-        if arr.ndim > 1:
-            arr = arr[0]
+    if arr.ndim > 1:
+        arr = arr[0]
 
     if np.issubdtype(arr.dtype, np.floating):
         arr = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=-1.0)
@@ -799,7 +789,7 @@ def _synthesize_paradee_wav_sync(spoken_text: str) -> bytes:
     with _PARADEE_LOCK:
         _PARADEE_LAST_USED_TS = time.time()
         raw_out = model.synthesize_waveform(spoken_text, speed=speed)
-    default_sr = int(getattr(model, "sample_rate", None) or 24000)
+        default_sr = int(getattr(model, "sample_rate", None) or 24000)
     return _waveform_to_wav_bytes_sync(raw_out, default_sr=default_sr)
 
 
@@ -811,8 +801,10 @@ async def _paradee_tts_with_mastering(
     - Serialized by `_PARADEE_ASYNC_LOCK` so concurrent turns never spawn duplicate loader threads.
     - Hard `asyncio.wait_for(..., timeout=TTS_PARADEE_TIMEOUT_SEC)` guarantees instant fallback to
       Google TTS if Render 0.1 vCPU ever stalls (never silences Yukino or blocks Discord heartbeats!).
-    - Native speed via `TTS_PARADEE_SPEED` (default `1.05`) + tempo-compensated cool pitch
-      via `TTS_PARADEE_PITCH` (default `0.94`) + crisp cool EQ (no muffled treble cut).
+    - Crisp, awake Yukino voice: native ONNX speed (`TTS_PARADEE_SPEED`, default `1.18x`) +
+      natural un-darkened pitch (`TTS_PARADEE_PITCH`, default `1.00`, skipping WSOLA smear) +
+      articulate presence EQ (+1.8 dB @ 3.2 kHz, +1.0 dB air @ 7.5 kHz, 110 Hz highpass) +
+      gentle internal dead-pause tightening (`>220ms -> 80ms`).
     """
     ok, skip_reason = _can_safely_load_paradee_now()
     if not ok:
@@ -857,13 +849,16 @@ async def _paradee_tts_with_mastering(
     if abs(pitch - 1.0) >= 0.005:
         comp_atempo = max(0.50, min(2.00, 1.0 / pitch))
         af_parts.append(f"asetrate=24000*{pitch:.4f},aresample=48000,atempo={comp_atempo:.4f}")
-    # Crisp cool Yukino timbre: subtle warmth + light upper-mid taming (no treble shelf so consonants stay sharp)
+    # Crisp, cool, alert Yukino timbre: clean low-end + articulate presence boost + clear consonant air
     af_parts.extend([
-        "equalizer=f=220:t=q:w=1.0:g=1.0",
-        "equalizer=f=2600:t=q:w=1.3:g=-2.0",
-        "lowpass=f=9500",
+        "highpass=f=110",
+        "equalizer=f=3200:t=q:w=1.2:g=1.8",
+        "highshelf=f=7500:g=1.0",
     ])
     paradee_af = ",".join(af_parts)
+    paradee_pause_trim = (
+        "silenceremove=stop_periods=-1:stop_duration=0.22:stop_threshold=-38dB:stop_silence=0.08"
+    )
 
     _schedule_paradee_idle_unload()
 
@@ -872,9 +867,10 @@ async def _paradee_tts_with_mastering(
             _master_tts_audio_sync,
             raw_wav,
             paradee_af,
-            False,
+            True,
             output_format,
             False,
+            paradee_pause_trim,
         )
         if mastered:
             state.active_tts_engine = "paradee"
@@ -1038,12 +1034,13 @@ def _master_tts_audio_sync(
     trim_internal_pauses: bool = True,
     output_format: str = "pcm",
     apply_default_eq: bool = True,
+    pause_trim_filter: str = "",
 ) -> bytes:
     """
-    Single-pass FFmpeg audio mastering chain tuned for Yukino's calm, cool kuudere voice:
-    - `silenceremove` (Google TTS only): tightens dead gaps >160ms down to 70ms; disabled on Paradee to preserve natural clause breaths
+    Single-pass FFmpeg audio mastering chain tuned for Yukino's crisp, cool kuudere voice:
+    - `silenceremove`: tightens dead gaps (>160ms -> 70ms on Google TTS; >220ms -> 80ms on Paradee)
     - `adelay=220:all=1`: prevents Discord Opus from clipping opening syllables
-    - Default EQ (+1.5dB @ 240Hz, -3.0dB @ 3.2kHz) when `apply_default_eq=True`, or custom Paradee cool EQ via `extra_af`
+    - Default EQ (+1.5dB @ 240Hz, -3.0dB @ 3.2kHz) when `apply_default_eq=True`, or custom Paradee crisp EQ via `extra_af`
     - `output_format="pcm"` emits raw 48kHz stereo `s16le` directly for `discord.PCMAudio` (1 ffmpeg spawn total, zero disk I/O).
     - `output_format="mp3"` emits 128kbps MP3 for text-channel fallback file attachments.
     """
@@ -1052,7 +1049,8 @@ def _master_tts_audio_sync(
         stages.append(extra_af)
     if trim_internal_pauses and TTS_SILENCE_TRIM:
         stages.append(
-            "silenceremove=stop_periods=-1:stop_duration=0.16:stop_threshold=-40dB:stop_silence=0.07"
+            pause_trim_filter
+            or "silenceremove=stop_periods=-1:stop_duration=0.16:stop_threshold=-40dB:stop_silence=0.07"
         )
     stages.append("adelay=220:all=1")
     if apply_default_eq:
@@ -1132,7 +1130,7 @@ async def _google_tts_with_yukino_filter(
         )
         if out:
             state.active_tts_engine = "google"
-        return out
+            return out
     except Exception:
         if output_format == "mp3":
             state.active_tts_engine = "google"
@@ -1141,7 +1139,7 @@ async def _google_tts_with_yukino_filter(
             out = await asyncio.to_thread(_decode_audio_to_pcm48k_sync, raw_mp3)
             if out:
                 state.active_tts_engine = "google"
-            return out
+                return out
         except Exception:
             return b""
 
@@ -1150,7 +1148,7 @@ async def synthesize_tts_audio_bytes(text: str, output_format: str = "pcm") -> b
     """
     Consistent in-memory hybrid voice synthesis (zero temp files):
     - Default (`TTS_PRIMARY_ENGINE=paradee`):
-      * Thai / Thai-English mixed: Offline `MakHamTTSParadee` 1.1 INT8 (speed=1.05, pitch=0.94)
+      * Thai / Thai-English mixed: Offline `MakHamTTSParadee` 1.1 INT8 (speed=1.18, pitch=1.00)
         -> Google TTS zero-RAM fallback.
       * Pure English: Google TTS (`tl=en`) for natural English pronunciation.
     - Optional (`TTS_PRIMARY_ENGINE=google`): Google TTS (`tl=th` / `tl=en`).

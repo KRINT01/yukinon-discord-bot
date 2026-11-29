@@ -900,6 +900,8 @@ WHISPER_HALLUCINATIONS = {
     "พากย์ไทยโดย", "ซับไทยโดย", "ซับไทย", "โอ้โห", "อ๋อ", "อืม", "เอ่อ",
     "thank you", "thanks for watching", "you", "bye", ".", "..", "..."
 }
+# Single-word acknowledgments commonly hallucinated on quiet noise by fallback STT (Whisper/Google)
+_LOW_CONF_FALLBACK_NOISE = {"โอเค", "ok", "okay", "ครับ", "ค่ะ"}
 
 
 def _extract_pcm16k_from_wav_bytes(wav_bytes: bytes) -> tuple[bytes, int]:
@@ -929,27 +931,28 @@ def _parse_ws_json_frame(msg: aiohttp.WSMessage) -> dict | None:
     return None
 
 
-async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
+async def _transcribe_wav_bytes_gemini_live_status(wav_bytes: bytes) -> tuple[str, bool]:
     """
     Tier 1 Primary STT: Streams 16kHz mono PCM audio to `gemini-3.5-transcribe-live`
     over Google AI Studio's Multimodal Live WebSocket (`BidiGenerateContent`):
-    - Parses BOTH `BINARY` and `TEXT` JSON frames.
-    - Uses official `inputAudioTranscription` (`languageCodes`, `customVocabulary`, `mode="SMART"`)
-      with manual VAD (`activityStart` / `activityEnd`) for instant utterance finalization.
-    - Reads `serverContent.inputTranscription` (and `interimInputTranscription` fallback).
+    - Returns `(transcript, live_succeeded)`.
+    - Requires explicit completion (`finished=True`, `turnComplete=True`, or `generationComplete=True`)
+      within 4.0s; timed-out unconfirmed guesses (biased customVocabulary snaps like 'Yukino'/'Yukipedia'
+      on room noise) are discarded and marked `live_succeeded=True` so fallback STT is NOT invoked on silence!
+    - Returns `("", False)` ONLY on unconfigured/cooldown/WS errors so fallback STT runs only on real outages.
     """
     if not GEMINI_API_KEY or not GEMINI_TRANSCRIBE_LIVE_MODEL:
-        return ""
+        return "", False
     if time.time() < state.gemini_transcribe_live_cooldown_until:
-        return ""
+        return "", False
 
     try:
         pcm_bytes, sample_rate = _extract_pcm16k_from_wav_bytes(wav_bytes)
     except Exception:
-        return ""
+        return "", True
 
     if len(pcm_bytes) < 3200:
-        return ""
+        return "", True
 
     ws_url = (
         f"wss://{GEMINI_WS_HOST}/ws/"
@@ -1054,7 +1057,9 @@ async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
                 final_parts: list[str] = []
                 latest_interim = ""
                 fallback_model_parts: list[str] = []
-                read_deadline = time.monotonic() + 6.5
+                got_completion = False
+                # Real utterances finalize in ~0.75-1.2s; 4.0s gives ample headroom while cutting silence waits
+                read_deadline = time.monotonic() + 4.0
 
                 while time.monotonic() < read_deadline:
                     rem = max(0.15, read_deadline - time.monotonic())
@@ -1086,6 +1091,7 @@ async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
                             else:
                                 final_parts.append(tr_txt)
                         if input_tr.get("finished"):
+                            got_completion = True
                             break
 
                     interim_tr = sc.get("interimInputTranscription")
@@ -1098,16 +1104,28 @@ async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
                             fallback_model_parts.append(part["text"])
 
                     if sc.get("turnComplete") or sc.get("generationComplete"):
+                        got_completion = True
                         break
+
+                elapsed = time.monotonic() - t0
+                if not got_completion:
+                    spec_preview = re.sub(
+                        r"\s+", " ",
+                        " ".join(final_parts) or latest_interim or "".join(fallback_model_parts),
+                    ).strip()[:60]
+                    api_log(
+                        f"Gemini Transcribe Live ({mode_label}) -> timed out without completion "
+                        f"({elapsed:.2f}s, discarded speculative='{spec_preview}')"
+                    )
+                    return "", True
 
                 chosen_raw = (
                     " ".join(final_parts)
                     if final_parts
-                    else (latest_interim or "".join(fallback_model_parts))
+                    else "".join(fallback_model_parts)
                 )
                 raw_transcript = re.sub(r"\s+", " ", chosen_raw).strip()
                 fixed_transcript = _apply_phonetic_fixes(raw_transcript)
-                elapsed = time.monotonic() - t0
                 if (
                     fixed_transcript
                     and len(fixed_transcript) >= 2
@@ -1118,11 +1136,11 @@ async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
                         f"Gemini Transcribe Live ({mode_label}) -> {GEMINI_TRANSCRIBE_LIVE_MODEL} 200 OK "
                         f"({elapsed:.2f}s): '{fixed_transcript[:80]}'"
                     )
-                    return fixed_transcript
+                    return fixed_transcript, True
                 api_log(
                     f"Gemini Transcribe Live ({mode_label}) -> empty/filtered transcript ({elapsed:.2f}s)"
                 )
-                return ""
+                return "", True
         except Exception as e:
             last_err = f"{type(e).__name__}: {str(e)[:120]}"
             if mode_label == "manual_smart" and ("429" not in last_err and "quota" not in last_err.lower()):
@@ -1138,18 +1156,26 @@ async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
         api_log(
             f"Gemini Transcribe Live -> {GEMINI_TRANSCRIBE_LIVE_MODEL} fallback ({last_err})"
         )
-    return ""
+    return "", False
+
+
+async def transcribe_wav_bytes_gemini_live(wav_bytes: bytes) -> str:
+    """Backward-compatible wrapper returning only the finalized Gemini Live transcript string."""
+    txt, _ = await _transcribe_wav_bytes_gemini_live_status(wav_bytes)
+    return txt
 
 
 async def transcribe_wav_bytes_hybrid(wav_bytes: bytes) -> str:
     """
     3-Tier Hybrid Speech-to-Text Pipeline:
-    - Tier 1: `gemini-3.5-transcribe-live` (Real-time Live API WebSocket, custom Thai/EN/JP vocab)
-    - Tier 2: Groq `whisper-large-v3` (with segment logprob / no_speech_prob VAD filter)
-    - Tier 3: Google SpeechRecognition (`th-TH` / `en-US` cross-check)
+    - Tier 1: `gemini-3.5-transcribe-live` (Real-time Live API WebSocket, custom Thai/EN/JP vocab).
+      When Tier 1 succeeds cleanly (including clean silence / discarded non-speech timeout),
+      returns immediately without falling through to Whisper/Google STT.
+    - Tier 2 (Outage fallback only): Groq `whisper-large-v3` (with segment logprob / no_speech_prob VAD filter)
+    - Tier 3 (Outage fallback only): Google SpeechRecognition (`th-TH` / `en-US` cross-check)
     """
-    live_txt = await transcribe_wav_bytes_gemini_live(wav_bytes)
-    if live_txt:
+    live_txt, live_succeeded = await _transcribe_wav_bytes_gemini_live_status(wav_bytes)
+    if live_succeeded:
         return live_txt
 
     whisper_candidate = ""
@@ -1180,7 +1206,7 @@ async def transcribe_wav_bytes_hybrid(wav_bytes: bytes) -> str:
                         comp_ratio = float(seg.get("compression_ratio", 1.0))
                         seg_text = (seg.get("text") or "").strip()
 
-                        if no_speech > 0.55 or avg_logprob < -1.25 or comp_ratio > 2.4:
+                        if no_speech > 0.45 or avg_logprob < -0.95 or comp_ratio > 2.4:
                             print(
                                 f"[Voice VAD Filter] Dropped noise segment '{seg_text}' "
                                 f"(no_speech={no_speech:.2f}, logprob={avg_logprob:.2f}, comp={comp_ratio:.2f})",
@@ -1193,14 +1219,23 @@ async def transcribe_wav_bytes_hybrid(wav_bytes: bytes) -> str:
                             valid_parts.append(seg_text)
 
                     txt = _apply_phonetic_fixes(" ".join(valid_parts).strip())
-                    if txt and txt.lower() not in WHISPER_HALLUCINATIONS and not NOISE_HALLUCINATION_REGEX.search(txt):
+                    if (
+                        txt
+                        and txt.lower() not in WHISPER_HALLUCINATIONS
+                        and not (low_confidence and txt.lower() in _LOW_CONF_FALLBACK_NOISE)
+                        and not NOISE_HALLUCINATION_REGEX.search(txt)
+                    ):
                         whisper_candidate = txt
         except Exception as e:
             print(f"Groq Whisper STT error (falling back to Google STT): {e}", flush=True)
 
     if not whisper_candidate or low_confidence:
         google_txt = await asyncio.to_thread(transcribe_wav_bytes_google_sync, wav_bytes)
-        if google_txt and google_txt.lower() not in WHISPER_HALLUCINATIONS:
+        if (
+            google_txt
+            and google_txt.lower() not in WHISPER_HALLUCINATIONS
+            and not (not whisper_candidate and google_txt.lower() in _LOW_CONF_FALLBACK_NOISE)
+        ):
             if whisper_candidate and google_txt != whisper_candidate:
                 print(
                     f"[Voice STT Cross-Check] Whisper='{whisper_candidate}' (low conf) -> Using Google STT='{google_txt}'",
@@ -1236,8 +1271,10 @@ def convert_pcm48k_stereo_to_wav16k_sync(pcm_bytes: bytes) -> bytes:
     Zero-subprocess in-memory NumPy DSP converter for live 48kHz stereo Discord PCM -> 16kHz mono WAV:
     1. Stereo-to-mono float32 averaging.
     2. Anti-aliased 3:1 decimation via zero-copy strided 21-tap Blackman-sinc FIR (`fc=6800Hz`).
-    3. Zero-phase FFT bandpass (`180Hz` high-pass cuts PC/UPS/switch fan rumble; `6800Hz` low-pass).
-    4. Capped gentle RMS/peak normalization (`max_gain <= 3.0`, peak <= 0.88 FS).
+    3. Zero-phase FFT bandpass (`120-220Hz` high-pass cuts PC/UPS/switch fan rumble & desk thumps; `6500-7200Hz` low-pass).
+    4. Post-bandpass speech-band energy gate BEFORE gain amplification so non-speech noise/thumps
+       are dropped instead of being boosted 3x louder into STT.
+    5. Capped gentle RMS/peak normalization (`max_gain <= 3.0`, peak <= 0.88 FS).
     Falls back automatically to FFmpeg (`convert_audio_bytes_to_wav_sync`) if NumPy is unavailable.
     """
     if not _HAS_NUMPY or _DECIM_LP_KERNEL is None:
@@ -1289,6 +1326,27 @@ def convert_pcm48k_stereo_to_wav16k_sync(pcm_bytes: bytes) -> bytes:
 
     peak = float(np.max(np.abs(filtered))) if filtered.size else 0.0
     rms = float(np.sqrt(np.mean(filtered * filtered))) if filtered.size else 0.0
+
+    # Post-bandpass speech-band energy gate BEFORE gain amplification:
+    # Rejects sub-bass desk thumps (stripped by high-pass) & faint room noise so 3x gain never amplifies silence!
+    frame_len = 320  # 20ms @ 16kHz
+    n_frames = filtered.size // frame_len
+    if n_frames > 0:
+        frames = filtered[: n_frames * frame_len].reshape(n_frames, frame_len)
+        frame_rms_arr = np.sqrt(np.mean(frames * frames, axis=1))
+        max_band_rms = float(np.max(frame_rms_arr))
+        active_band_frames = int(np.sum(frame_rms_arr >= 160.0))
+    else:
+        max_band_rms = rms
+        active_band_frames = 0
+
+    if peak < 600.0 or max_band_rms < 240.0 or active_band_frames < 8:
+        api_log(
+            f"Voice DSP Dropped Non-Speech -> post-bandpass peak={int(peak)}, "
+            f"max_rms={int(max_band_rms)}, active_frames={active_band_frames}"
+        )
+        return b""
+
     if rms > 1.0 and peak > 1.0:
         target_gain = min(3.0, 3200.0 / rms, (0.88 * 32767.0) / peak)
         if target_gain > 1.02 or peak > (0.88 * 32767.0):
@@ -1413,7 +1471,7 @@ async def handle_spoken_voice_command(
                     speak_ack=True,
                     reason="ถึงขีดจำกัดระยะเวลาหรือจำนวนข้อความสูงสุดอัตโนมัติ",
                 )
-        return
+            return
 
     human_count_in_vc = _count_humans_in_voice_channel(guild)
     explicit_wake = _has_wake_word_prefix_or_near_start(cleaned)
@@ -1618,20 +1676,22 @@ async def handle_spoken_voice_command(
 
 class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):
     """
-    Adaptive Noise-Floor Multi-Speaker VAD Sink tuned for rooms with steady fan noise:
+    Adaptive Noise-Floor Multi-Speaker VAD Sink tuned to eliminate phantom STT triggers:
     - Python 3.13+ safe NumPy int16->float64 RMS calculation (zero `audioop` dependency).
-    - Zero-subprocess NumPy 48kHz->16kHz anti-aliased decimation + 180Hz fan-hum bandpass for STT.
+    - Zero-subprocess NumPy 48kHz->16kHz anti-aliased decimation + bandpass + post-bandpass speech gate.
     - Mode-aware silence flush: snappier `0.85s` in interactive voice chat, patient `1.20s` in Voice Scribe Mode.
-    - Tracks a slow per-speaker ambient noise floor EMA so steady fan hum (rms 30-65) never triggers STT.
+    - Tracks a slow per-speaker ambient noise floor EMA with strict start/peak/frame gates and
+      a 0.35s post-playback echo guard + pre-roll flush so room noise, desk thumps, and bot echo never trigger STT.
     - Preserves per-speaker utterance start timestamps so overlapping multi-speaker conversations
       sort in exact chronological order during Voice Scribe Mode.
     - Caps concurrent STT tasks via `voice_stt_semaphore` (`Semaphore(2)`).
     """
 
-    BASE_SPEECH_RMS_MIN = 95.0
-    CONTINUE_SPEECH_RMS_MIN = 70.0
-    MIN_PEAK_RMS = 130.0
-    MIN_ACTIVE_SPEECH_FRAMES = 7
+    BASE_SPEECH_RMS_MIN = 180.0
+    CONTINUE_SPEECH_RMS_MIN = 120.0
+    MIN_PEAK_RMS = 380.0
+    MIN_ACTIVE_SPEECH_FRAMES = 11
+    POST_PLAYBACK_GUARD_SEC = 0.35
 
     def __init__(self, guild: discord.Guild, text_channel, vc=None):
         super().__init__()
@@ -1648,6 +1708,7 @@ class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):
         self.last_spoken = {}
         self._inflight_tasks: set[asyncio.Task] = set()
         self._last_rms_log = 0.0
+        self._last_playback_ts = 0.0
         self.running = True
         try:
             self._loop = asyncio.get_running_loop()
@@ -1688,21 +1749,28 @@ class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):
         speaker = self._resolve_speaker(user, data)
         if not speaker or speaker.bot:
             return
+
+        now = time.monotonic()
         if self.guild.voice_client and self.guild.voice_client.is_playing():
+            self._last_playback_ts = now
+            with self._lock:
+                self.pre_roll_buffers.clear()
             return
+        if (now - self._last_playback_ts) < self.POST_PLAYBACK_GUARD_SEC:
+            return
+
         try:
             frame_rms = _calc_pcm16_rms(data.pcm)
         except Exception:
             return
 
-        now = time.monotonic()
         gid = int(self.guild.id) if self.guild else 0
         hangover_sec = SCRIBE_HANGOVER_SEC if is_voice_scribe_active(gid) else INTERACTIVE_HANGOVER_SEC
 
         with self._lock:
             floor = self.noise_floors[speaker]
-            start_thresh = max(self.BASE_SPEECH_RMS_MIN, floor * 2.25)
-            cont_thresh = max(self.CONTINUE_SPEECH_RMS_MIN, floor * 1.75)
+            start_thresh = max(self.BASE_SPEECH_RMS_MIN, floor * 3.5)
+            cont_thresh = max(self.CONTINUE_SPEECH_RMS_MIN, floor * 2.4)
 
             buf = self.user_buffers[speaker]
             is_capturing = len(buf) > 0
@@ -1754,7 +1822,7 @@ class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):
                 floor = self.noise_floors.get(user, 45.0)
                 utt_ts = self.utterance_started_at.pop(user, time.time())
                 self.last_spoken.pop(user, None)
-                min_peak = max(self.MIN_PEAK_RMS, floor * 2.6)
+                min_peak = max(self.MIN_PEAK_RMS, floor * 5.0)
                 if active_frames >= self.MIN_ACTIVE_SPEECH_FRAMES and peak >= min_peak and len(pcm_bytes) >= 38400:
                     ready_payloads.append((user, pcm_bytes, utt_ts))
 
@@ -1801,7 +1869,7 @@ class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):
                         floor = self.noise_floors.get(user, 45.0)
                         utt_ts = self.utterance_started_at.pop(user, time.time())
                         self.last_spoken.pop(user, None)
-                        min_peak = max(self.MIN_PEAK_RMS, floor * 2.6)
+                        min_peak = max(self.MIN_PEAK_RMS, floor * 5.0)
                         if (
                             active_frames >= self.MIN_ACTIVE_SPEECH_FRAMES
                             and peak >= min_peak
@@ -1847,4 +1915,4 @@ class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):
             else:
                 print(f"[Voice STT] Audio captured from {user.display_name}, but STT returned empty text.", flush=True)
         except Exception as e:
-            print(f"Voice PCM processing error ({getattr(user, 'display_name', 'unknown')}): {e}", flush=True)
+            print(f"Voice PCM processing error ({getattr(user, 'display_name', '?')}): {e}", flush=True)
