@@ -2096,11 +2096,22 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             interaction, answer, view, chunked_header="❄️ เช็คที่มาให้แล้วค่ะ:"
         )
 
-    @bot.tree.command(name="manga", description="แปลหน้ามังงะในช่องคำพูดพร้อมใส่คำแปลลงในภาพ (รองรับไฟล์แนบและลิงก์ X/Pixiv)")
+    @bot.tree.command(name="manga", description="แปลหน้ามังงะในช่องคำพูดพร้อมใส่คำแปลลงในภาพ (รองรับสูงสุด 12 ไฟล์แนบ หรือลิงก์ X/Pixiv)")
     @app_commands.describe(
         language="ภาษาปลายทางที่ต้องการแปล",
         link="วางลิงก์ X (Twitter), Pixiv/phixiv หรือลิงก์รูปมังงะ (รองรับหลายหน้าในโพสต์เดียว)",
-        attachment="แนบไฟล์รูปหน้ามังงะ (ถ้าไม่ได้วางลิงก์)",
+        page1="รูปหน้ามังงะหน้าที่ 1 (ถ้าไม่ได้วางลิงก์)",
+        page2="รูปหน้ามังงะหน้าที่ 2 (ไม่บังคับ)",
+        page3="รูปหน้ามังงะหน้าที่ 3 (ไม่บังคับ)",
+        page4="รูปหน้ามังงะหน้าที่ 4 (ไม่บังคับ)",
+        page5="รูปหน้ามังงะหน้าที่ 5 (ไม่บังคับ)",
+        page6="รูปหน้ามังงะหน้าที่ 6 (ไม่บังคับ)",
+        page7="รูปหน้ามังงะหน้าที่ 7 (ไม่บังคับ)",
+        page8="รูปหน้ามังงะหน้าที่ 8 (ไม่บังคับ)",
+        page9="รูปหน้ามังงะหน้าที่ 9 (ไม่บังคับ)",
+        page10="รูปหน้ามังงะหน้าที่ 10 (ไม่บังคับ)",
+        page11="รูปหน้ามังงะหน้าที่ 11 (ไม่บังคับ)",
+        page12="รูปหน้ามังงะหน้าที่ 12 (ไม่บังคับ)",
     )
     @app_commands.choices(
         language=[
@@ -2112,25 +2123,41 @@ def register_app_commands(bot: discord.ext.commands.Bot):
         interaction: discord.Interaction,
         language: str = "Thai",
         link: str = "",
-        attachment: discord.Attachment | None = None,
+        page1: discord.Attachment | None = None,
+        page2: discord.Attachment | None = None,
+        page3: discord.Attachment | None = None,
+        page4: discord.Attachment | None = None,
+        page5: discord.Attachment | None = None,
+        page6: discord.Attachment | None = None,
+        page7: discord.Attachment | None = None,
+        page8: discord.Attachment | None = None,
+        page9: discord.Attachment | None = None,
+        page10: discord.Attachment | None = None,
+        page11: discord.Attachment | None = None,
+        page12: discord.Attachment | None = None,
     ):
-        if not link.strip() and attachment is None:
+        collected_attachments = [
+            att for att in (page1, page2, page3, page4, page5, page6, page7, page8, page9, page10, page11, page12)
+            if att is not None
+        ]
+        if not link.strip() and not collected_attachments:
             await interaction.response.send_message(
-                "แนบรูปมังงะหรือวางลิงก์ X (Twitter) / Pixiv / phixiv มาด้วยนะคะ ไม่อย่างนั้นฉันแปลให้ไม่ได้ค่ะ",
+                "แนบรูปมังงะ (รองรับสูงสุด 12 หน้า) หรือวางลิงก์ X (Twitter) / Pixiv / phixiv มาด้วยนะคะ ไม่อย่างนั้นฉันแปลให้ไม่ได้ค่ะ",
                 ephemeral=True,
             )
             return
 
         lang_label = "ภาษาไทย" if language.lower() == "thai" else "ภาษาอังกฤษ"
+        page_note = f"ทั้ง {len(collected_attachments)} หน้านี้" if len(collected_attachments) > 1 else "หน้านี้"
         await interaction.response.send_message(
-            f"เดี๋ยวฉันแปลหน้านี้เป็น{lang_label}ให้ รอสักครู่นะคะ"
+            f"เดี๋ยวฉันแปล{page_note}เป็น{lang_label}ให้ รอสักครู่นะคะ"
         )
 
         class _FakeMangaMsg:
             def __init__(self):
                 self.id = 0
                 self.content = link.strip()
-                self.attachments = [attachment] if attachment is not None else []
+                self.attachments = collected_attachments
                 self.embeds = []
                 self.stickers = []
                 self.reference = None

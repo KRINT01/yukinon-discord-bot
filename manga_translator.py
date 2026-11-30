@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.18"
+MANGA_TRANSLATOR_VERSION = "v17.19"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -280,13 +280,31 @@ def _mark_gemini_model_cooldown(model_id: str, duration_sec: float) -> None:
     set_google_model_cooldown(model_id, duration_sec)
 
 
+_LANG_URL_STRIP_REGEX = re.compile(r"https?://\S+", re.IGNORECASE)
+_TARGET_TH_EXPLICIT_REGEX = re.compile(
+    r"(?:(?:to|into|->|=>)\s*(?:thai|th)\b|เป็นไทย|แปลไทย|ภาษาไทย)",
+    re.IGNORECASE,
+)
+_TARGET_EN_EXPLICIT_REGEX = re.compile(
+    r"(?:(?:to|into|->|=>)\s*(?:english|eng|en)\b|เป็นอิ้ง|แปลอิ้ง|เป็นอังกฤษ|แปลอังกฤษ|ภาษาอังกฤษ)",
+    re.IGNORECASE,
+)
+_TARGET_TH_TOKEN_REGEX = re.compile(r"(?:\b(?:thai|th)\b|ไทย)", re.IGNORECASE)
+_TARGET_EN_TOKEN_REGEX = re.compile(r"(?:\b(?:english|eng|en)\b|อังกฤษ|อิ้ง)", re.IGNORECASE)
+
+
 def _detect_target_translation_lang(user_prompt: str) -> tuple[str, str]:
-    lower_p = user_prompt.lower()
-    if any(k in lower_p for k in ("english", "eng", "อังกฤษ", "เป็นอิ้ง", "แปลอิ้ง", " to en")):
-        return "en", "English"
-    if any(k in lower_p for k in ("thai", "ไทย", "เป็นไทย", "แปลไทย", " to th")):
+    # Strip URLs first so paths like `/en/` or `/th/` inside a link never override user language args
+    cleaned_p = _LANG_URL_STRIP_REGEX.sub(" ", user_prompt or "").strip()
+    if _TARGET_TH_EXPLICIT_REGEX.search(cleaned_p):
         return "th", "Thai"
-    if THAI_CHAR_REGEX.search(user_prompt):
+    if _TARGET_EN_EXPLICIT_REGEX.search(cleaned_p):
+        return "en", "English"
+    if _TARGET_EN_TOKEN_REGEX.search(cleaned_p):
+        return "en", "English"
+    if _TARGET_TH_TOKEN_REGEX.search(cleaned_p):
+        return "th", "Thai"
+    if THAI_CHAR_REGEX.search(cleaned_p):
         return "th", "Thai"
     return "en", "English"
 
