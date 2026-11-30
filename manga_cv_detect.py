@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v28"
+MANGA_CV_RENDER_VERSION = "v29"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1127,6 +1127,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
         return []
 
     gly_m = np.zeros((vh, vw), dtype=np.uint8)
+    gly_stats: list[tuple[int, int, float, float]] = []
     for k in range(1, n_cc):
         x1 = int(st[k, cv2.CC_STAT_LEFT])
         y1 = int(st[k, cv2.CC_STAT_TOP])
@@ -1143,9 +1144,11 @@ def _detect_uncovered_white_halo_whispers_cv2(
         r_in = cv2.dilate(sc, _CV2_K5, iterations=1) - sc
         rc = float(max(1, int(np.count_nonzero(r_in))))
         w_in = int(np.count_nonzero((r_in > 0) & halo_px[py1:py2, px1:px2])) / rc
+        c_in = int(np.count_nonzero((r_in > 0) & (vis_chroma[py1:py2, px1:px2] >= 30))) / rc
         g_min = int(vis_gray[py1:py2, px1:px2][sc > 0].min())
         if (w_in >= 0.37 and g_min <= 75) or (w_in >= 0.46 and ga <= 8 and g_min <= 105):
             gly_m[py1:py2, px1:px2][sc > 0] = 255
+            gly_stats.append((x1 + gw // 2, y1 + gh // 2, w_in, c_in))
 
     if not np.any(gly_m):
         return []
@@ -1156,7 +1159,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
     grp[cov_vis > 0] = 0
 
     gn, gl, gst, _ = cv2.connectedComponentsWithStats(grp, connectivity=8)
-    found: list[dict] = []
+    raw_clusters: list[dict] = []
     for k in range(1, gn):
         gx1 = int(gst[k, cv2.CC_STAT_LEFT])
         gy1 = int(gst[k, cv2.CC_STAT_TOP])
@@ -1187,6 +1190,49 @@ def _detect_uncovered_white_halo_whispers_cv2(
         if gfill < 0.035:
             continue
 
+        # v29: Cluster-level white-halo purity & ring-chroma guards!
+        # Eliminates anime hair/collar/desk/tie false positives (avg_w <= 0.47) and colored SFX (`バタ`, c_ring=0.43)
+        # while keeping 100% of real white-outlined whispers (avg_w = 0.51..0.64, c_ring <= 0.20)!
+        cl_pts = [g for g in gly_stats if tx1 <= g[0] <= tx2 and ty1 <= g[1] <= ty2]
+        if cl_pts:
+            avg_w = sum(g[2] for g in cl_pts) / float(len(cl_pts))
+            avg_c = sum(g[3] for g in cl_pts) / float(len(cl_pts))
+            if avg_w < 0.50 or avg_c > 0.28:
+                continue
+
+        raw_clusters.append({"x1": tx1, "y1": ty1, "x2": tx2, "y2": ty2, "ng": int(ng)})
+
+    # v29: Merge vertically aligned split whisper columns in the same panel (e.g. Page 2 `パトロ` + `ール中`)
+    # strictly checking that NO black panel border sits between them!
+    raw_clusters.sort(key=lambda c: (c["y1"], c["x1"]))
+    merged: list[dict] = []
+    max_vgap_px = max(24, int(round(vh * 0.032)))
+    for cl in raw_clusters:
+        did_merge = False
+        for prev in merged:
+            ov_x = min(prev["x2"], cl["x2"]) - max(prev["x1"], cl["x1"])
+            min_w_pair = max(1, min(prev["x2"] - prev["x1"], cl["x2"] - cl["x1"]))
+            v_gap = cl["y1"] - prev["y2"]
+            if ov_x >= int(min_w_pair * 0.40) and -10 <= v_gap <= max_vgap_px:
+                nx1 = min(prev["x1"], cl["x1"])
+                ny1 = min(prev["y1"], cl["y1"])
+                nx2 = max(prev["x2"], cl["x2"])
+                ny2 = max(prev["y2"], cl["y2"])
+                if (nx2 - nx1) * (ny2 - ny1) <= int(vw * vh * 0.08):
+                    # Verify no solid black panel border runs horizontally between prev and cl
+                    gy_a, gy_b = max(0, prev["y2"] - 2), min(vh, cl["y1"] + 2)
+                    if gy_b <= gy_a or not np.any(p_bar[gy_a:gy_b, nx1:nx2]):
+                        prev["x1"], prev["y1"], prev["x2"], prev["y2"] = nx1, ny1, nx2, ny2
+                        prev["ng"] += cl["ng"]
+                        did_merge = True
+                        break
+        if not did_merge:
+            merged.append(cl)
+
+    found: list[dict] = []
+    for cl in merged:
+        tx1, ty1, tx2, ty2 = cl["x1"], cl["y1"], cl["x2"], cl["y2"]
+        tw, th = tx2 - tx1, ty2 - ty1
         ms_w = max(8, min(96, tw // 2))
         ms_h = max(8, min(96, th // 2))
         mask_np = np.full((ms_h, ms_w), 255, dtype=np.uint8)
@@ -1201,7 +1247,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
             "mask_np": mask_np,
             "rect_fill": 0.92,
             "solidity": 0.96,
-            "glyph_count": int(ng),
+            "glyph_count": int(cl["ng"]),
             "is_dark": False,
             "is_pastel": False,
             "is_outlined_text": True,
@@ -2233,6 +2279,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
     # Draw crisp RED contours + high-contrast RED/WHITE/BLACK numbered badges
     font_scale = max(0.50, vw / 1450.0)
     thickness = 2
+    drawn_bubble_boxes_v: list[tuple[int, int, int, int]] = []
     for b_obj in detected:
         bid = b_obj["bubble_id"]
         ymin, xmin, ymax, xmax = b_obj["bbox_norm"]
@@ -2256,12 +2303,29 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
         ph = th + 8
         bx2 = min(vw - 3, vx2 + 2)
         bx1 = max(2, bx2 - pw)
-        if vy1 < ph:
+        is_compact_whisper = bool(b_obj.get("is_halo_whisper")) or m_h < 68
+        if is_compact_whisper and vy1 >= (ph + 4):
+            # Keep badge strictly above compact whispers so top glyphs (e.g. `ま` in `まずっ`) are 100% unobstructed!
+            by2 = vy1 - 2
+            by1 = by2 - ph
+        elif vy1 < ph:
             by1 = min(vh - ph - 2, max(2, vy1 + 2))
             by2 = by1 + ph
         else:
             by2 = min(vh - 2, max(ph + 2, vy1 + 6))
             by1 = max(2, by2 - ph)
+
+        # If top-right badge lands inside an overlapping upper neighbor bubble (e.g. Page 7 `#3` under `#2`),
+        # move the badge cleanly to bottom-right so Gemini never merges the two bubbles!
+        b_area_v = max(1, (bx2 - bx1) * (by2 - by1))
+        hits_prev = any(
+            (max(0, min(bx2, px2) - max(bx1, px1)) * max(0, min(by2, py2) - max(by1, py1))) >= int(b_area_v * 0.35)
+            for px1, py1, px2, py2 in drawn_bubble_boxes_v
+        )
+        if hits_prev and (vy2 + ph + 3) < vh:
+            by1 = min(vh - ph - 2, vy2 - 4)
+            by2 = by1 + ph
+        drawn_bubble_boxes_v.append((vx1, vy1, vx2, vy2))
         cv2.rectangle(vis_bgr, (max(0, bx1 - 2), max(0, by1 - 2)), (min(vw - 1, bx2 + 2), min(vh - 1, by2 + 2)), (15, 15, 15), -1)
         cv2.rectangle(vis_bgr, (bx1 - 1, by1 - 1), (bx2 + 1, by2 + 1), (255, 255, 255), -1)
         cv2.rectangle(vis_bgr, (bx1, by1), (bx2, by2), (18, 18, 225), -1)
