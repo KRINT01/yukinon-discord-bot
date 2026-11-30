@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v26"
+MANGA_CV_RENDER_VERSION = "v27"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -543,16 +543,22 @@ def _recover_tiny_exclamation_ovals_cv2(
         if sol < 0.90:
             continue
 
-        # Surrounding 9x9 ring must show dark oval outline / gray panel
+        # Surrounding rim: accept EITHER 9x9 gray/dark panel surround OR tight 5x5 dark oval outline
+        # on a white panel (catches thin-bordered tiny ovals like Page 6 `は、はい。` with sol>=0.95)!
         py1, px1 = max(0, by - 7), max(0, bx - 7)
         py2, px2 = min(vh, by + bh + 7), min(vw, bx + bw + 7)
         vfm = np.zeros((py2 - py1, px2 - px1), dtype=np.uint8)
         vfm[by - py1 : by + bh - py1, bx - px1 : bx + bw - px1] = fc
+        vring5 = cv2.dilate(vfm, _CV2_K5, iterations=1) - vfm
         vring9 = cv2.dilate(vfm, _CV2_K9, iterations=1) - vfm
-        rcnt = float(max(1, int(np.count_nonzero(vring9))))
-        r9_135 = float(np.count_nonzero((vring9 > 0) & (vis_gray[py1:py2, px1:px2] < 135))) / rcnt
-        r9_175 = float(np.count_nonzero((vring9 > 0) & (vis_gray[py1:py2, px1:px2] < 175))) / rcnt
-        if r9_135 < 0.36 or r9_175 < 0.60:
+        r5_cnt = float(max(1, int(np.count_nonzero(vring5))))
+        r9_cnt = float(max(1, int(np.count_nonzero(vring9))))
+        r5_165 = float(
+            np.count_nonzero((vring5 > 0) & (vis_gray[py1:py2, px1:px2] < 165) & (vis_chroma[py1:py2, px1:px2] < 40))
+        ) / r5_cnt
+        r9_135 = float(np.count_nonzero((vring9 > 0) & (vis_gray[py1:py2, px1:px2] < 135))) / r9_cnt
+        r9_175 = float(np.count_nonzero((vring9 > 0) & (vis_gray[py1:py2, px1:px2] < 175))) / r9_cnt
+        if not ((r9_135 >= 0.36 and r9_175 >= 0.60) or (r5_165 >= 0.58 and sol >= 0.95 and rf >= 0.76)):
             continue
 
         vin = cv2.erode(fc, _CV2_K5, iterations=1)
@@ -564,13 +570,13 @@ def _recover_tiny_exclamation_ovals_cv2(
         if in_w < 0.62:
             continue
 
-        v_ink = np.where((vin > 0) & (vg_s < 125) & (vc_s < 28), np.uint8(255), np.uint8(0))
+        v_ink = np.where((vin > 0) & (vg_s < 135) & (vc_s < 28), np.uint8(255), np.uint8(0))
         vn, _, vst, _ = cv2.connectedComponentsWithStats(v_ink, connectivity=8)
         gly = sum(
             1
             for k in range(1, vn)
             if (3 <= int(vst[k, cv2.CC_STAT_WIDTH]) <= 28 and 3 <= int(vst[k, cv2.CC_STAT_HEIGHT]) <= 30 and int(vst[k, cv2.CC_STAT_AREA]) >= 8)
-            or (2 <= int(vst[k, cv2.CC_STAT_WIDTH]) <= 6 and 2 <= int(vst[k, cv2.CC_STAT_HEIGHT]) <= 6 and 4 <= int(vst[k, cv2.CC_STAT_AREA]) <= 18)
+            or (1 <= int(vst[k, cv2.CC_STAT_WIDTH]) <= 6 and 2 <= int(vst[k, cv2.CC_STAT_HEIGHT]) <= 6 and 4 <= int(vst[k, cv2.CC_STAT_AREA]) <= 18)
         )
         big_art = sum(
             1

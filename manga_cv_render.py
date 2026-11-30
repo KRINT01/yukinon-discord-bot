@@ -707,7 +707,7 @@ def _fit_text_binary_search(
 
 
 # ==============================================================================
-# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v26)
+# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v27)
 # ==============================================================================
 def _fast_dilate_mask_cv2(mask_u8: "np.ndarray", kernel_half: int = 3) -> "np.ndarray":
     wh, ww = mask_u8.shape
@@ -1540,8 +1540,18 @@ def _clean_direct_on_art_box_cv2(
     """
     height, width = img_bgr.shape[:2]
     bw, bh = raw_x2 - raw_x1, raw_y2 - raw_y1
-    if bw < 16 or bh < 16:
+    if bw < 8 or bh < 8 or max(bw, bh) < 18:
         return None
+    # v27: Pad ultra-narrow single-column/single-line whispers (e.g. 14px wide `まずっ` / `ゲヘナの…？`
+    # or 15px tall `ハァ…`) by a few pixels so white-halo glyph validation sees the full outline!
+    if bw < 22:
+        px_pad = (22 - bw + 1) // 2
+        raw_x1, raw_x2 = max(0, raw_x1 - px_pad), min(width, raw_x2 + px_pad)
+        bw = raw_x2 - raw_x1
+    if bh < 22:
+        py_pad = (22 - bh + 1) // 2
+        raw_y1, raw_y2 = max(0, raw_y1 - py_pad), min(height, raw_y2 + py_pad)
+        bh = raw_y2 - raw_y1
 
     sub_g = base_gray[raw_y1:raw_y2, raw_x1:raw_x2]
     sub_bgr = img_bgr[raw_y1:raw_y2, raw_x1:raw_x2]
@@ -1699,6 +1709,84 @@ def _clean_direct_on_art_box_cv2(
         raw_y2 = sy1 + new_y2_loc
         bh = raw_y2 - raw_y1
 
+    # v27: Horizontal edge-glyph continuation snap for clipped white-outlined text blocks
+    # (e.g. Page 6 `#7 セリカちゃんの言った通りになったなぁ。` when box_2d drifts right onto polka dots).
+    # Strictly chroma-guarded (`max_halo_ch <= 28`) so colored hair/skin outlines are NEVER absorbed!
+    if verified_white_halo:
+        max_lr = min(max(24, int(bw * 0.45)), int(width * 0.095))
+        hx1 = max(0, raw_x1 - max_lr)
+        hx2 = min(width, raw_x2 + max_lr)
+        hy1 = max(0, raw_y1 - 4)
+        hy2 = min(height, raw_y2 + 4)
+        st_bgr = img_bgr[hy1:hy2, hx1:hx2]
+        st_g = base_gray[hy1:hy2, hx1:hx2]
+        st_ch = st_bgr.max(axis=2) - st_bgr.min(axis=2)
+        col_dk_h = (st_g < 75).mean(axis=0)
+        rx1_l, rx2_l = raw_x1 - hx1, raw_x2 - hx1
+        l_wall = 0
+        for xx in range(rx1_l - 1, -1, -1):
+            if col_dk_h[xx] >= 0.70:
+                l_wall = xx + 3
+                break
+        r_wall = hx2 - hx1
+        for xx in range(rx2_l, hx2 - hx1):
+            if col_dk_h[xx] >= 0.70:
+                r_wall = xx - 3
+                break
+        hk_h = _CV2_K7 if is_hi_res_c4 else _CV2_K5
+        wp_h = (st_g >= 225) & (st_ch <= 24)
+        dp_h = (st_g <= 110) & (st_ch <= 38)
+        d_on_w = dp_h & (cv2.dilate(wp_h.astype(np.uint8), hk_h, iterations=1) > 0)
+        n_hc2, hl2, hst2, _ = cv2.connectedComponentsWithStats(d_on_w.astype(np.uint8) * 255, connectivity=8)
+        max_hgly2 = max(36, int(max(width, height) * 0.042))
+        max_hgap = max(12, min(int(width * 0.028), 32))
+        # Build mask of compact white-ringed glyphs (rejects long curved hair/halo lines!)
+        gly_strip = np.zeros_like(st_g)
+        for hk_j in range(1, n_hc2):
+            gcw = int(hst2[hk_j, cv2.CC_STAT_WIDTH])
+            gch = int(hst2[hk_j, cv2.CC_STAT_HEIGHT])
+            gca = int(hst2[hk_j, cv2.CC_STAT_AREA])
+            max_col_w = max(28, int(width * 0.036))
+            is_compact_g = (2 <= gcw <= max_hgly2 and 2 <= gch <= max_hgly2)
+            is_vert_cursive = (3 <= gcw <= max_col_w and gch <= int((hy2 - hy1) * 0.96) and gch >= int(gcw * 1.8))
+            if (is_compact_g or is_vert_cursive) and gca >= 6:
+                gx0, gy0 = int(hst2[hk_j, cv2.CC_STAT_LEFT]), int(hst2[hk_j, cv2.CC_STAT_TOP])
+                p0x, p0y = max(0, gx0 - 3), max(0, gy0 - 3)
+                p1x, p1y = min(hx2 - hx1, gx0 + gcw + 3), min(hy2 - hy1, gy0 + gch + 3)
+                scm = (hl2[p0y:p1y, p0x:p1x] == hk_j).astype(np.uint8)
+                hrg = cv2.dilate(scm, hk_h, iterations=1) - scm
+                hrc = float(max(1, int(np.count_nonzero(hrg))))
+                wr_j = int(np.count_nonzero((hrg > 0) & wp_h[p0y:p1y, p0x:p1x])) / hrc
+                cr_j = int(np.count_nonzero((hrg > 0) & (st_ch[p0y:p1y, p0x:p1x] >= 36))) / hrc
+                if wr_j >= 0.24 and cr_j <= 0.55 and gch >= 3:
+                    gly_strip[p0y:p1y, p0x:p1x][scm > 0] = 255
+        n_gc, _, gst_c, _ = cv2.connectedComponentsWithStats(gly_strip, connectivity=8)
+        new_x1_l, new_x2_l = rx1_l, rx2_l
+        for _ in range(3):
+            chg_h = False
+            for gk in range(1, n_gc):
+                gcx = int(gst_c[gk, cv2.CC_STAT_LEFT])
+                gcy = int(gst_c[gk, cv2.CC_STAT_TOP])
+                gcw = int(gst_c[gk, cv2.CC_STAT_WIDTH])
+                gch = int(gst_c[gk, cv2.CC_STAT_HEIGHT])
+                if gcx < l_wall or (gcx + gcw) > r_wall:
+                    continue
+                if gcx < new_x1_l and (new_x1_l - (gcx + gcw)) <= max_hgap:
+                    near_in = gly_strip[max(0, gcy - 8) : min(hy2 - hy1, gcy + gch + 8), new_x1_l : min(hx2 - hx1, new_x1_l + max_hgap * 2)]
+                    if np.count_nonzero(near_in) >= 16:
+                        new_x1_l = min(new_x1_l, max(l_wall, gcx - 5))
+                        chg_h = True
+                if (gcx + gcw) > new_x2_l and (gcx - new_x2_l) <= max_hgap:
+                    near_in = gly_strip[max(0, gcy - 8) : min(hy2 - hy1, gcy + gch + 8), max(0, new_x2_l - max_hgap * 2) : new_x2_l]
+                    if np.count_nonzero(near_in) >= 16:
+                        new_x2_l = max(new_x2_l, min(r_wall, gcx + gcw + 5))
+                        chg_h = True
+            if not chg_h:
+                break
+        raw_x1 = hx1 + new_x1_l
+        raw_x2 = hx1 + new_x2_l
+        bw = raw_x2 - raw_x1
+
     pad = 8
     wx1, wy1 = max(0, raw_x1 - pad), max(0, raw_y1 - pad)
     wx2, wy2 = min(width, raw_x2 + pad), min(height, raw_y2 + pad)
@@ -1718,7 +1806,19 @@ def _clean_direct_on_art_box_cv2(
     dk_h = in_box & (w_g <= dk_h_thr) & (w_ch <= 48)
     wh_h = in_box & (w_g >= wh_h_thr) & (w_ch <= 38)
     if verified_white_halo:
-        dk_h_seed = np.where(dk_h & (cv2.dilate(wh_h.astype(np.uint8), k_h, iterations=1) > 0), np.uint8(255), np.uint8(0))
+        # v27: Keep only compact white-ringed text strokes so intruding hair/halo outlines inside a wide
+        # box_2d (e.g. Page 6 `#7` shifted right) are NEVER erased!
+        dk_cand_wh = np.where(dk_h & (cv2.dilate(wh_h.astype(np.uint8), k_h, iterations=1) > 0), np.uint8(255), np.uint8(0))
+        n_whc, wh_l, wh_st, _ = cv2.connectedComponentsWithStats(dk_cand_wh, connectivity=8)
+        max_wh_gly = max(46, int(max(width, height) * 0.048))
+        dk_h_seed = np.zeros_like(dk_cand_wh)
+        max_wh_col_w = max(32, int(width * 0.040))
+        for wk in range(1, n_whc):
+            wgw, wgh, wga = int(wh_st[wk, cv2.CC_STAT_WIDTH]), int(wh_st[wk, cv2.CC_STAT_HEIGHT]), int(wh_st[wk, cv2.CC_STAT_AREA])
+            is_wh_gly = (2 <= wgw <= max_wh_gly and 2 <= wgh <= max_wh_gly)
+            is_wh_cursive = (3 <= wgw <= max_wh_col_w and wgh <= int(bh * 0.96) and wgh >= int(wgw * 1.8))
+            if (is_wh_gly or is_wh_cursive) and wga >= 4:
+                dk_h_seed[wh_l == wk] = 255
     elif (not has_cv_bubbles) and (not use_white_text):
         # On 0-CV cover/CG illustrations (e.g. `重く、沈む` over blue sky + wall), take ALL dark text strokes
         # (excluding full-width straight window bars) even when the interior shows colored blue sky!
@@ -1821,7 +1921,52 @@ def _clean_direct_on_art_box_cv2(
         blended = bg_after.astype(np.float32) * (1.0 - m_pill[:, :, None]) + scrim_col * m_pill[:, :, None]
         img_bgr[raw_y1:raw_y2, raw_x1:raw_x2] = np.clip(blended, 0, 255).astype(np.uint8)
 
-    return raw_x1, raw_y1, raw_x2, raw_y2, fg_rgb, stroke_rgb, (raw_x1, raw_y1, raw_x2, raw_y2)
+    # v27: Refine Case 4 text placement box:
+    # 1) If an overly wide/shifted white-halo box was cleaned (e.g. Page 6 `#7` shifted onto dots/hair),
+    #    center the text right over the actual erased glyphs instead of empty/art areas.
+    # 2) If a single-column vertical whisper (e.g. `まずっ`, `ゲヘナの…？`, `あとで…`) is narrow,
+    #    widen text placement slightly without crossing solid black panel frames!
+    tx1, ty1, tx2, ty2 = raw_x1, raw_y1, raw_x2, raw_y2
+    if is_hollow_outlined and verified_white_halo and np.any(erase_bool):
+        # Compute 2nd-98th percentile erased glyph span (immune to isolated hair/border speckles!)
+        eys_e, exs_e = np.nonzero(erase_bool)
+        if eys_e.size >= 24:
+            ex1_abs = wx1 + int(np.percentile(exs_e, 2))
+            ey1_abs = wy1 + int(np.percentile(eys_e, 2))
+            ex2_abs = wx1 + int(np.percentile(exs_e, 98)) + 1
+            ey2_abs = wy1 + int(np.percentile(eys_e, 98)) + 1
+            if (ex2_abs - ex1_abs) >= 16 and (ex2_abs - ex1_abs) < int(bw * 0.75):
+                tx1, tx2 = max(raw_x1, ex1_abs - 6), min(raw_x2, ex2_abs + 6)
+            if (ey2_abs - ey1_abs) >= 16 and (ey2_abs - ey1_abs) < int(bh * 0.78):
+                ty1, ty2 = max(raw_y1, ey1_abs - 4), min(raw_y2, ey2_abs + 4)
+
+    tbw, tbh = tx2 - tx1, ty2 - ty1
+    if verified_white_halo and tbw < max(46, int(width * 0.055)) and tbh >= int(tbw * 1.15):
+        want_extra = max(10, (max(52, int(width * 0.062)) - tbw) // 2)
+        # Scan left & right inside [ty1..ty2] for solid black panel walls so text never crosses a border
+        l_lim = max(4, tx1 - want_extra)
+        r_lim = min(width - 4, tx2 + want_extra)
+        row_strip = base_gray[ty1:ty2, l_lim:r_lim]
+        if row_strip.size > 0:
+            col_dk = (row_strip < 75).mean(axis=0)
+            lx_rel = tx1 - l_lim
+            for xx in range(lx_rel - 1, -1, -1):
+                if col_dk[xx] >= 0.68:
+                    l_lim = l_lim + xx + 3
+                    break
+            rx_rel = tx2 - l_lim
+            if rx_rel < col_dk.size:
+                for xx in range(rx_rel, col_dk.size):
+                    if col_dk[xx] >= 0.68:
+                        r_lim = (tx1 - lx_rel) + xx - 3
+                        break
+        if r_lim > l_lim + tbw:
+            tx1, tx2 = l_lim, r_lim
+    elif verified_white_halo and tbh < max(26, int(height * 0.028)) and tbw >= int(tbh * 1.3):
+        extra_y = max(4, (max(28, int(height * 0.030)) - tbh) // 2)
+        ty1, ty2 = max(4, ty1 - extra_y), min(height - 4, ty2 + extra_y)
+
+    return tx1, ty1, tx2, ty2, fg_rgb, stroke_rgb, (tx1, ty1, tx2, ty2)
 
 
 def _clean_unmarked_open_bubble_and_measure_box_cv2(
@@ -1835,7 +1980,7 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
 ) -> tuple[int, int, int, int, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]] | None:
     height, width = img_bgr.shape[:2]
     bw, bh = raw_x2 - raw_x1, raw_y2 - raw_y1
-    if bw < 16 or bh < 16:
+    if bw < 8 or bh < 8 or max(bw, bh) < 18:
         return None
 
     sub_g = base_gray[raw_y1:raw_y2, raw_x1:raw_x2]
@@ -1898,7 +2043,12 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
         # ink density so hollow display text over sky+wall (e.g. `重く、沈む`, bg_std=23.5, ink=0.28)
         # routes to Case 4 stroke-only inpainting instead of smearing the whole box!
         max_bg_std = 32.0 if has_cv_bubbles else 16.0
-        if bg_std > max_bg_std or ((not has_cv_bubbles) and ink_ratio > 0.16):
+        # v27: Reject bimodal patterned backgrounds (e.g. blue polka dots mixing pure-white dots/halos
+        # with saturated color >= 42) so white-outlined text like Page 6 `#7` routes to Case 4 stroke-only inpaint!
+        pure_white_frac = float(np.count_nonzero((sub_g >= 235) & (ch_band <= 18))) / float(total_px)
+        sat_color_frac = float(np.count_nonzero(ch_band >= 42)) / float(total_px)
+        is_patterned_bg = (pure_white_frac >= 0.15 and sat_color_frac >= 0.12)
+        if is_patterned_bg or bg_std > max_bg_std or ((not has_cv_bubbles) and ink_ratio > 0.16):
             return _fallback_case4()
 
         pad_x, pad_y = 6, 8
