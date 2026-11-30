@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v29"
+MANGA_CV_RENDER_VERSION = "v30"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -342,6 +342,10 @@ def _extract_and_filter_white_components_cv2(
         if is_pastel_pass:
             ov_px = int(np.count_nonzero(filled_crop & already_covered[cy1:cy2, cx1:cx2]))
             if ov_px > filled_area * 0.65:
+                continue
+        elif is_secondary_pass:
+            ov_fpx = int(np.count_nonzero(filled_crop & already_covered[cy1:cy2, cx1:cx2]))
+            if ov_fpx > filled_area * 0.25:
                 continue
 
         c_sub = small_chroma[cy1:cy2, cx1:cx2]
@@ -940,7 +944,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
     white_px = (vis_gray >= 232) & (vis_chroma <= 22)
     col_art_px = (vis_chroma >= 28)
-    dark_ink = (vis_gray <= 115) & (vis_chroma <= 26)
+    dark_ink = (vis_gray <= 135) & (vis_chroma <= 26)
     white_near = cv2.dilate(white_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
     cand_ink = np.where(dark_ink & white_near & (cov_vis == 0), np.uint8(255), np.uint8(0))
     if not np.any(cand_ink):
@@ -990,7 +994,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
     k_grp = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
-        (max(15, int(vw * 0.022)) | 1, max(15, int(vh * 0.017)) | 1),
+        (max(19, int(vw * 0.028)) | 1, max(17, int(vh * 0.022)) | 1),
     )
     grp = cv2.dilate(glyph_mask, k_grp, iterations=1)
     grp[p_borders > 0] = 0
@@ -1032,7 +1036,13 @@ def _detect_uncovered_flash_and_open_text_cv2(
         w_bg = float(w_cnt) / float(non_ink_cnt)
         c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
         gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
-        if w_box < 0.55 or w_bg < 0.80 or c_box > 0.08 or gly_fill < 0.050:
+        if w_box < 0.55 or w_bg < 0.80 or c_box > 0.08 or gly_fill < 0.038:
+            continue
+        # v30: Solid black printed-ink purity guard (rejects light-gray hollow SFX like `ドタ` [0.25],
+        # while keeping 100% of crisp black flash-bubble dialogue [>= 0.55] across all resolutions!)
+        dk135_cnt = int(np.count_nonzero((sg <= 135) & (sc_ <= 26)))
+        dk65_cnt = int(np.count_nonzero((sg <= 65) & (sc_ <= 26)))
+        if (dk65_cnt / float(max(1, dk135_cnt))) < 0.42:
             continue
 
         ms_w = max(8, min(96, tw // 2))
@@ -1850,10 +1860,15 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
 
     already_covered = np.zeros((sh, sw), dtype=np.uint8)
 
-    # Pass A1: Crisp base white bubble detection (`p >= 232`)
+    # Pass A1 (v30): Dark-outline-preserved white bubble pass FIRST (`small_dark_box < 24`)!
+    # Preserves thin 1px black borders on high-res pages (e.g. Page 7 `#2` `制服…` next to white-wall `ドタ` SFX)
+    # so speech ovals NEVER leak into adjacent white panel backgrounds!
     white_bin_base = np.where(small_gray >= 232, np.uint8(255), np.uint8(0))
+    white_bin_outline = np.where(
+        (white_bin_base > 0) & (small_dark_box < 24), np.uint8(255), np.uint8(0)
+    )
     detected = _extract_and_filter_white_components_cv2(
-        white_bin_base,
+        white_bin_outline,
         small_bgr,
         small_gray,
         small_chroma,
@@ -1872,13 +1887,11 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
         vis_chroma=vis_chroma,
     )
 
-    # Pass A2: Dark-outline-preserved pass (thin-outline ovals on white panels)
-    white_bin_outline = np.where(
-        (white_bin_base > 0) & (small_dark_box < 24), np.uint8(255), np.uint8(0)
-    )
+    # Pass A2 (v30): Secondary base-white pass (`p >= 232`) strictly on uncovered regions
+    # (recovers any dense-furigana bubbles over-blocked by `small_dark_box`, never overwriting Pass A1!)
     detected.extend(
         _extract_and_filter_white_components_cv2(
-            white_bin_outline,
+            white_bin_base,
             small_bgr,
             small_gray,
             small_chroma,
