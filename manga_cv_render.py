@@ -32,6 +32,8 @@ from manga_cv_detect import (
     _collect_margin_labels_cv2,
     _extract_and_filter_white_components_cv2,
     _recover_gutter_merged_white_bubbles_cv2,
+    _recover_border_gapped_narration_boxes_cv2,
+    _detect_uncovered_flash_and_open_text_cv2,
     _extract_bw_soft_shaded_bubbles_cv2,
     _detect_colored_ui_banners_cv2,
     _detect_pastel_table_labels_cv2,
@@ -306,15 +308,15 @@ def _sanitize_text_for_manga_font(text: str) -> str:
     # Unicode combining-mark invariant: ensure Thai above/below vowels always precede tone marks
     if THAI_CHAR_REGEX.search(s):
         s = _THAI_TONE_BEFORE_VOWEL_REGEX.sub(r"\2\1", s)
-        # Insert clean spacing where Thai text collides directly with Latin words, opening parens, or opening quotes
-        s = re.sub(r"([\u0E00-\u0E5B])([A-Za-z(])", r"\1 \2", s)
-        s = re.sub(r"([A-Za-z)])([\u0E00-\u0E5B])", r"\1 \2", s)
-        # Pad paired double/single quotes cleanly when touching Thai text on either side
-        # (e.g. `ฉันชื่อ"ยุย"ค่ะ` -> `ฉันชื่อ "ยุย" ค่ะ`) without misplacing spaces inside closing quotes or English contractions
-        s = re.sub(r'([\u0E00-\u0E5B])"([^"\n]+)"', r'\1 "\2"', s)
-        s = re.sub(r'"([^"\n]+)"([\u0E00-\u0E5B])', r'"\1" \2', s)
-        s = re.sub(r"([\u0E00-\u0E5B])'([^'\n]+)'", r"\1 '\2'", s)
-        s = re.sub(r"'([^'\n]+)'([\u0E00-\u0E5B])", r"'\1' \2", s)
+    # Insert clean spacing where Thai text collides directly with Latin words, opening parens, or opening quotes
+    s = re.sub(r"([\u0E00-\u0E5B])([A-Za-z(])", r"\1 \2", s)
+    s = re.sub(r"([A-Za-z)])([\u0E00-\u0E5B])", r"\1 \2", s)
+    # Pad paired double/single quotes cleanly when touching Thai text on either side
+    # (e.g. `ฉันชื่อ"ยุย"ค่ะ` -> `ฉันชื่อ "ยุย" ค่ะ`) without misplacing spaces inside closing quotes or English contractions
+    s = re.sub(r'([\u0E00-\u0E5B])"([^"\n]+)"', r'\1 "\2"', s)
+    s = re.sub(r'"([^"\n]+)"([\u0E00-\u0E5B])', r'"\1" \2', s)
+    s = re.sub(r"([\u0E00-\u0E5B])'([^'\n]+)'", r"\1 '\2'", s)
+    s = re.sub(r"'([^'\n]+)'([\u0E00-\u0E5B])", r"'\1' \2", s)
     s = re.sub(r"\(\s*\)|\[\s*\]|'\s*'|\"\s*\"", "", s)
     s = re.sub(r"\s+([,.;:!?])", r"\1", s)
     s = re.sub(r"\s+", " ", s).strip()
@@ -704,7 +706,7 @@ def _fit_text_binary_search(
 
 
 # ==============================================================================
-# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER
+# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v23)
 # ==============================================================================
 def _fast_dilate_mask_cv2(mask_u8: "np.ndarray", kernel_half: int = 3) -> "np.ndarray":
     wh, ww = mask_u8.shape
@@ -1282,8 +1284,9 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         hb = (x1 + 3, y1 + 1, x2 - 3, y2 - 1)
         return [[hb[0], hb[1], hb[2], hb[3], fg_rgb, stroke_rgb, trans_text, hb]]
 
-    # Pass C White-Paper / White-Halo Outlined Text Cluster
+    # Pass A5 (Radial Flash / Open Text) & Pass C (White-Paper / White-Halo Outlined Text Cluster)
     if bool(cv_obj.get("is_outlined_text")):
+        is_flash_open = bool(cv_obj.get("is_flash_or_open_text"))
         bw_c = x2 - x1
         bh_c = y2 - y1
         sub_bgr_raw = img_bgr[y1:y2, x1:x2]
@@ -1292,17 +1295,18 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         p75_g = float(np.percentile(sub_g_raw, 75))
         white_bg_ratio = float(np.count_nonzero((sub_g_raw >= 235) & (sub_ch_raw <= 18))) / float(max(1, sub_g_raw.size))
 
-        # Clean white paper (character sheets / open white panels): erase ONLY compact text glyphs
-        # to pure white while shielding BOTH colored artwork AND large dark artwork blobs (e.g. dark
-        # tights/legs or portrait frames intruding into a corner/edge of the text bounding box)!
+        # Clean white paper / radial-flash white center: erase ONLY compact interior text glyphs
+        # to pure white while shielding colored artwork, large dark art blobs, AND (for Pass A5
+        # radial flash bubbles) any border-touching radiating flash spokes!
         safe_tx1, safe_ty1, safe_tx2, safe_ty2 = x1, y1, x2, y2
         if p75_g >= 245.0 and white_bg_ratio >= 0.52:
-            pad_w = 4
+            pad_w = 2 if is_flash_open else 4
             ex1, ey1 = max(0, x1 - pad_w), max(0, y1 - pad_w)
             ex2, ey2 = min(width, x2 + pad_w), min(height, y2 + pad_w)
             sub_bgr = img_bgr[ey1:ey2, ex1:ex2]
             sub_g = base_gray[ey1:ey2, ex1:ex2]
             sub_ch = sub_bgr.max(axis=2) - sub_bgr.min(axis=2)
+            sub_h, sub_w = sub_g.shape[:2]
             non_chroma = _build_true_chroma_art_shield_cv2(sub_bgr, chroma_thresh=30, is_dark=False)
 
             max_gly_dim = max(44, int(max(width, height) * 0.045))
@@ -1312,21 +1316,31 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             glyph_only = np.zeros_like(dark_all)
             dark_art = np.zeros_like(dark_all)
             for dk in range(1, dn_cc):
+                dgx = int(d_st[dk, cv2.CC_STAT_LEFT])
+                dgy = int(d_st[dk, cv2.CC_STAT_TOP])
                 dgw = int(d_st[dk, cv2.CC_STAT_WIDTH])
                 dgh = int(d_st[dk, cv2.CC_STAT_HEIGHT])
                 dga = int(d_st[dk, cv2.CC_STAT_AREA])
-                if dgw > max_gly_dim or dgh > max_gly_dim or dga > max_gly_area:
+                touches_outer_rim = (
+                    dgx <= 1 or dgy <= 1 or (dgx + dgw) >= (sub_w - 1) or (dgy + dgh) >= (sub_h - 1)
+                )
+                if (
+                    dgw > max_gly_dim
+                    or dgh > max_gly_dim
+                    or dga > max_gly_area
+                    or (is_flash_open and touches_outer_rim)
+                ):
                     dark_art[d_lbls == dk] = 255
                 else:
                     glyph_only[d_lbls == dk] = 255
 
             art_shield = np.where((non_chroma == 0) | (dark_art > 0), np.uint8(255), np.uint8(0))
             if np.any(art_shield):
-                art_shield = cv2.dilate(art_shield, _CV2_K7, iterations=1)
+                art_shield = cv2.dilate(art_shield, _CV2_K5 if is_flash_open else _CV2_K7, iterations=1)
             erase_u8 = cv2.dilate(glyph_only, _CV2_K5, iterations=1)
             sub_bgr[(erase_u8 > 0) & (art_shield == 0)] = (255, 255, 255)
 
-            # Trim text placement box away from intruding legs/ribbons/portrait frames
+            # Trim text placement box away from intruding legs/ribbons/portrait frames (or flash spokes)
             art_in_box = art_shield[y1 - ey1 : y2 - ey1, x1 - ex1 : x2 - ex1]
             if np.any(art_in_box):
                 safe_place = np.where(art_in_box == 0, np.uint8(255), np.uint8(0))
@@ -1379,11 +1393,14 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                 fg_rgb = (15, 15, 15)
                 stroke_rgb = (250, 250, 250)
 
-        # Only widen horizontally when the source cluster is a vertical JP column (`bh > bw * 1.15`)
-        # AND no artwork was trimmed from the bounding box!
+        # Widen horizontally on vertical JP columns ONLY when no artwork was trimmed;
+        # for radial flash bubbles, keep widening compact so text stays cleanly inside the white center!
         box_was_trimmed = (safe_tx1, safe_ty1, safe_tx2, safe_ty2) != (x1, y1, x2, y2)
         if (not box_was_trimmed) and bh_c > int(bw_c * 1.15):
-            extra_x = min(28, max(16, int(bw_c * 0.28)))
+            if is_flash_open:
+                extra_x = min(10, max(4, int(bw_c * 0.12)))
+            else:
+                extra_x = min(28, max(16, int(bw_c * 0.28)))
             tx1 = max(4, safe_tx1 - extra_x)
             tx2 = min(width - 4, safe_tx2 + extra_x)
         else:
@@ -1507,17 +1524,20 @@ def _clean_direct_on_art_box_cv2(
 ) -> tuple[int, int, int, int, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]] | None:
     """
     Case 4 fallback for `box_2d` dialogue that has NO classic white/pastel/black enclosed bubble
-    (e.g. full-color CG/fantasy stories with white/black outlined text directly on dark or colored
-    artwork, semi-transparent visual-novel dialogue bars, or highly saturated colored bubbles):
+    (e.g. thin white-outlined side-whispers like `まずっ` / `ゲヘナの…？` on dark panels, full-color
+    CG/fantasy stories with white/black outlined text, semi-transparent VN bars, or colored bubbles):
     1) Verifies genuine high-contrast text strokes (`p95 - p05 >= 60` + compact glyph CCs) so
        blank artwork/faces are never overwritten.
-    2) Erases the original text + outline/drop-shadow ring via fast TELEA inpainting.
-    3) If the underlying art is visually busy (`bg_std > 42`), blends a subtle feathered scrim
+    2) On pages with CV bubbles, validates white-halo outlined glyphs using a tight 5x5 immediate
+       ring (`w_ratio >= 0.24`, `halo_glyphs >= 3`) — catching thin 1-2px white-outlined whispers
+       while rejecting anime faces and hands!
+    3) Erases the original text + outline/drop-shadow ring via fast TELEA inpainting.
+    4) If the underlying art is visually busy (`bg_std > 42`), blends a subtle feathered scrim
        so the translated text remains effortlessly legible without harsh rectangular blocks.
     """
     height, width = img_bgr.shape[:2]
     bw, bh = raw_x2 - raw_x1, raw_y2 - raw_y1
-    if bw < 18 or bh < 16:
+    if bw < 16 or bh < 16:
         return None
 
     sub_g = base_gray[raw_y1:raw_y2, raw_x1:raw_x2]
@@ -1526,26 +1546,27 @@ def _clean_direct_on_art_box_cv2(
     total_px = max(1, sub_g.size)
 
     if has_cv_bubbles:
-        w_halo_px = (sub_g >= 225) & (sub_ch <= 30)
-        d_any_px = (sub_g <= 140)
+        # Tight 5x5 ring checks the immediate 1-2px white outline around dark achromatic whisper text
+        w_halo_px = (sub_g >= 215) & (sub_ch <= 34)
+        d_any_px = (sub_g <= 145) & (sub_ch <= 40)
         if not np.any(w_halo_px) or not np.any(d_any_px):
             return None
-        w_near_d = cv2.dilate(w_halo_px.astype(np.uint8), _CV2_K7, iterations=1) > 0
+        w_near_d = cv2.dilate(w_halo_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
         d_cand = np.where(d_any_px & w_near_d, np.uint8(255), np.uint8(0))
         n_hc, h_lbls, h_st, _ = cv2.connectedComponentsWithStats(d_cand, connectivity=8)
         halo_glyphs = 0
         for hk in range(1, n_hc):
             hgw, hgh, hga = int(h_st[hk, cv2.CC_STAT_WIDTH]), int(h_st[hk, cv2.CC_STAT_HEIGHT]), int(h_st[hk, cv2.CC_STAT_AREA])
-            if 3 <= hgw <= 44 and 3 <= hgh <= 46 and hga >= 8:
+            if 2 <= hgw <= 44 and 2 <= hgh <= 46 and hga >= 5:
                 hx1, hy1 = int(h_st[hk, cv2.CC_STAT_LEFT]), int(h_st[hk, cv2.CC_STAT_TOP])
-                p_x1, p_y1 = max(0, hx1 - 4), max(0, hy1 - 4)
-                p_x2, p_y2 = min(bw, hx1 + hgw + 4), min(bh, hy1 + hgh + 4)
+                p_x1, p_y1 = max(0, hx1 - 3), max(0, hy1 - 3)
+                p_x2, p_y2 = min(bw, hx1 + hgw + 3), min(bh, hy1 + hgh + 3)
                 sc_m = (h_lbls[p_y1:p_y2, p_x1:p_x2] == hk).astype(np.uint8)
-                hring = cv2.dilate(sc_m, _CV2_K7, iterations=1) - sc_m
+                hring = cv2.dilate(sc_m, _CV2_K5, iterations=1) - sc_m
                 hrcnt = max(1, int(np.count_nonzero(hring)))
-                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.45:
+                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.24:
                     halo_glyphs += 1
-        if halo_glyphs < 4:
+        if halo_glyphs < 3:
             return None
 
     p05, p50, p95 = [float(v) for v in np.percentile(sub_g, (5, 50, 95))]
@@ -1574,7 +1595,7 @@ def _clean_direct_on_art_box_cv2(
     else:
         primary_white = True if bright_ratio >= 0.008 else (bright_ratio >= dark_ratio)
 
-    min_req_glyphs = 3 if has_cv_bubbles else 2
+    min_req_glyphs = 2
     use_white_text = primary_white
     colored_text_mode = False
 
@@ -1678,7 +1699,7 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
 ) -> tuple[int, int, int, int, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]] | None:
     height, width = img_bgr.shape[:2]
     bw, bh = raw_x2 - raw_x1, raw_y2 - raw_y1
-    if bw < 18 or bh < 16:
+    if bw < 16 or bh < 16:
         return None
 
     sub_g = base_gray[raw_y1:raw_y2, raw_x1:raw_x2]
@@ -1760,7 +1781,7 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
     ink_ratio = float(np.count_nonzero(sub_g < 155)) / float(total_px)
     if white_ratio < 0.38 or ink_ratio < 0.010:
         return _fallback_case4()
-    if has_cv_bubbles and bw >= 28 and bh >= 24:
+    if has_cv_bubbles and bw >= 24 and bh >= 22:
         mx_i, my_i = max(2, int(bw * 0.10)), max(2, int(bh * 0.10))
         inner_g = sub_g[my_i : bh - my_i, mx_i : bw - mx_i]
         inner_ink = np.where(inner_g < 145, np.uint8(255), np.uint8(0))
@@ -1771,7 +1792,15 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
             if (3 <= int(in_st[k_i, cv2.CC_STAT_WIDTH]) <= 44 and 3 <= int(in_st[k_i, cv2.CC_STAT_HEIGHT]) <= 46 and int(in_st[k_i, cv2.CC_STAT_AREA]) >= 8)
             or (2 <= int(in_st[k_i, cv2.CC_STAT_WIDTH]) <= 5 and 2 <= int(in_st[k_i, cv2.CC_STAT_HEIGHT]) <= 5 and 4 <= int(in_st[k_i, cv2.CC_STAT_AREA]) <= 16)
         )
-        if inner_gly < 3:
+        # v23: Small 1-2 character exclamation ovals (e.g. `くっ`, `あっ`, `ん？`) only have 1-2 glyphs inside;
+        # keep strict `inner_gly >= 3` on larger open boxes to block blank panel/art hallucinations!
+        is_compact_small_oval = (
+            bw <= max(85, int(width * 0.095))
+            and bh <= max(95, int(height * 0.095))
+            and ink_ratio >= 0.015
+        )
+        min_inner_gly = 1 if is_compact_small_oval else 3
+        if inner_gly < min_inner_gly:
             return None
 
     pad_x, pad_y = 8, 12

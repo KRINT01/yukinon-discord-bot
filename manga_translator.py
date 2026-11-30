@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.13"
+MANGA_TRANSLATOR_VERSION = "v17.14"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -595,7 +595,7 @@ async def _recover_omitted_pages_async(
     Automatic safeguard for multi-page batches: if a page had >=2 CV bubbles and Gemini
     omitted >=50% of them OR skipped a high-confidence rectangular narration box (`rect_fill >= 0.90`),
     re-runs ONLY that single page (up to `max_pages_to_recover` pages, ~2-3s each) so white
-    caption boxes (e.g. Page 1 narration) are never silently lost!
+    caption boxes (e.g. Page 1 narration or Pass A4b gapped boxes) are never silently lost!
     """
     num_pages = len(pages_input)
     if num_pages <= 1:
@@ -1482,12 +1482,12 @@ def _parse_manga_pages_batch_json(
             if any(b or s for b, s in results):
                 return results
 
-        if expected_pages == 1 and isinstance(parsed, dict) and "bubbles" in parsed:
-            bubbles = _normalize_and_validate_bubbles(
-                parsed.get("bubbles") or [], target_lang_name=target_lang_name
-            )
-            summary = _sanitize_text_for_manga_font(str(parsed.get("summary") or "").strip())
-            return [(bubbles, summary)]
+    if expected_pages == 1 and isinstance(parsed, dict) and "bubbles" in parsed:
+        bubbles = _normalize_and_validate_bubbles(
+            parsed.get("bubbles") or [], target_lang_name=target_lang_name
+        )
+        summary = _sanitize_text_for_manga_font(str(parsed.get("summary") or "").strip())
+        return [(bubbles, summary)]
 
     if expected_pages == 1:
         b, s = _parse_manga_bubbles_json(raw_text, target_lang_name=target_lang_name)
@@ -1782,25 +1782,25 @@ async def _invoke_manga_batch_single_model(
 def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
     if target_lang_name.lower() == "english":
         return (
-            " - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
+            "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
             "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
             "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
             "If a single badge mixes Japanese + English (e.g. `浬 結衣 Kairi Yui`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
-            " - CONTEXT-AWARE KATAKANA NAMES & TERMS (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-            "   * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it consistently as a proper name (e.g. `Knot`/`Nott`, `Kairi`) across EVERY bubble and page — NEVER turn a character's name into an unrelated common word like `Not`!\n"
-            "   * TECHNICAL / IN-WORLD TERMS: Keep Katakana technical/system/form/weapon/skill terms (`レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `レイピア` -> `Rapier`) consistent across EVERY banner, label, and paragraph on ALL pages.\n"
-            " - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
+            "  - CONTEXT-AWARE KATAKANA NAMES & TERMS (READ THE WHOLE PAGE/SHEET FIRST!):\n"
+            "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it consistently as a proper name (e.g. `Knot`/`Nott`, `Kairi`) across EVERY bubble and page — NEVER turn a character's name into an unrelated common word like `Not`!\n"
+            "    * TECHNICAL / IN-WORLD TERMS: Keep Katakana technical/system/form/weapon/skill terms (`レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `レイピア` -> `Rapier`) consistent across EVERY banner, label, and paragraph on ALL pages.\n"
+            "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
         )
     return (
-        " - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
+        "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
         "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
         "If a single badge mixes Japanese + English (e.g. `浬 結衣 Kairi Yui`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
-        " - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-        "   * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it in CONSISTENT Thai phonetic spelling (e.g. `ノット` -> `น็อต`, `カイリ` -> `ไคริ`) across EVERY bubble and page — NEVER turn a character's name into an English dictionary word like `Not`!\n"
-        "   * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `ブースト` -> `Boost`, `レイピア` -> `Rapier`, `マナアクセラレーション` -> `Mana Acceleration`, `マナリザレクション` -> `Mana Resurrection`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds like `半人工レリック「スート:ハート」`, translate the Kanji prefix into Thai and keep the Katakana terms in English (`Relic กึ่งเทียม \"Suit: Heart\"`). NEVER translate these literally into Thai dictionary meanings (`ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) and NEVER mix with `รีลิกส์`.\n"
-        "   * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`生気循環`, `基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `วัฏจักรชีวะ`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
-        " - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
+        "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
+        "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it in CONSISTENT Thai phonetic spelling (e.g. `ノット` -> `น็อต`, `カイリ` -> `ไคริ`) across EVERY bubble and page — NEVER turn a character's name into an English dictionary word like `Not`!\n"
+        "    * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `ブースト` -> `Boost`, `レイピア` -> `Rapier`, `マナアクセラレーション` -> `Mana Acceleration`, `マナリザレクション` -> `Mana Resurrection`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds like `半人工レリック「スート:ハート」`, translate the Kanji prefix into Thai and keep the Katakana terms in English (`Relic กึ่งเทียม \"Suit: Heart\"`). NEVER translate these literally into Thai dictionary meanings (`ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) and NEVER mix with `รีลิกส์`.\n"
+        "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`生気循環`, `基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `วัฏจักรชีวะ`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
+        "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
     )
 
 
@@ -1814,8 +1814,9 @@ async def extract_and_translate_manga_pages_batch(
     """
     Set-of-Mark (SoM) CV-Anchored Multi-Page Manga Batch Pipeline:
     1) Streams each page from `/tmp` (or raw `bytes`) 1-at-a-time to detect enclosed speech bubbles,
-       colored UI section banners, pastel table row labels, and dark/light text blocks via vectorized
-       OpenCV+NumPy and stamps high-contrast RED/WHITE/BLACK badges without keeping raw page buffers in RAM.
+       border-gapped narration boxes, radial-line flash bubbles, colored UI section banners, pastel
+       table row labels, and dark/light text blocks via vectorized OpenCV+NumPy and stamps
+       high-contrast RED/WHITE/BLACK badges without keeping raw page buffers in RAM.
     2) Calls `MangaBatch` across:
        `gemini-3.5-flash-lite` -> `gemini-3.1-flash-lite` -> (newer >3.5 `flash-lite`)
        -> `gemma-4-31b-it` -> `gemma-4-26b-a4b-it`
@@ -1895,22 +1896,26 @@ and translate EVERY SINGLE Japanese speech bubble, narration/caption box, sectio
 
 CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
- - Each page header lists the exact numbered badge IDs present on that page (`[1, 2, ..., K]`).
- - You MUST inspect and output an entry for EVERY SINGLE badge ID `1..K` on that page — NEVER skip a badge ID, NEVER merge two separate badges into one entry, and NEVER put text from a DIFFERENT bubble into another bubble's badge ID!
- - Double-check which exact RED/WHITE NUMBERED badge touches the bubble, banner, table label, or caption whose Japanese text you are reading before assigning `"bubble_id"`.
- - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
-{en_preserve_rule} - CRITICAL ANTI-DUPLICATE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, or pure SFX with NO dialogue/label text visually inside badge `k`, you MUST set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER copy or duplicate text from a neighboring bubble onto an empty face/body badge!
-2. UNMARKED / BORDERLESS DIALOGUE (`bubble_id: null`):
- - ALSO scan every panel for real Japanese dialogue, narration, or profile text written WITHOUT a numbered badge around it.
- - For each unmarked Japanese text block, add a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, transcribe `"source_text"`, and provide `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY that Japanese text in its OWN panel — NEVER over faces, hands, or artwork!).
- - NEVER merge unbadged text from another panel into an earlier panel's badge!
- - NEVER output floating handwritten SFX (e.g. ドーン, トスッ, ポスン, ムチッ, ぐっ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
+  - Each page header lists the exact numbered badge IDs present on that page (`[1, 2, ..., K]`).
+  - You MUST inspect and output an entry for EVERY SINGLE badge ID `1..K` on that page — NEVER skip a badge ID, NEVER merge two separate badges into one entry, and NEVER put text from a DIFFERENT bubble into another bubble's badge ID!
+  - Double-check which exact RED/WHITE NUMBERED badge touches the bubble, banner, table label, or caption whose Japanese text you are reading before assigning `"bubble_id"`.
+  - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
+{en_preserve_rule}  - CRITICAL ANTI-DUPLICATE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, or pure SFX with NO dialogue/label text visually inside badge `k`, you MUST set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER copy or duplicate text from a neighboring bubble onto an empty face/body badge!
+2. MANDATORY SECOND SWEEP FOR UNMARKED / UNBADGED DIALOGUE (`bubble_id: null`):
+  - DO NOT stop after completing the numbered badge list `[1..K]`! CV detection only marks some bubbles — you MUST perform a second sweep across EVERY panel on EVERY page specifically looking for UNBADGED Japanese dialogue:
+    * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
+    * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
+    * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
+    * **Borderless spoken mumbles or white-outlined side-whispers** (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `たはは…`, `いらっしゃいませー`).
+  - For EACH unbadged Japanese dialogue/narration/whisper block found, add a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, transcribe `"source_text"`, and provide `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY that Japanese text in its OWN panel — NEVER over faces, hands, or artwork!).
+  - NEVER merge unbadged text from another panel into an earlier panel's badge, and NEVER repeat text that already belongs to a numbered badge into an extra `bubble_id: null` entry!
+  - NEVER output floating handwritten SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ぜぇ, はぁ, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
- - Identify the actual character speaking each bubble visually (follow the tail; never copy one character's name onto every bubble).
- - Keep character names, titles/ranks, and faction names consistent across all pages using accurate Japanese phonetics.
- - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
- - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
- - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
+  - Identify the actual character speaking each bubble visually (follow the tail; never copy one character's name onto every bubble).
+  - Keep character names, titles/ranks, and faction names consistent across all pages using accurate Japanese phonetics.
+  - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
+  - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
+  - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
 4. Return ONLY valid JSON matching this exact structure for all {num_pages} page(s) (write `summary` in {target_lang_name}):
 {{
   "pages": [
@@ -1940,9 +1945,14 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
         for idx, (b64_img, fname, cv_cnt) in enumerate(b64_pages, 1):
             if cv_cnt > 0:
                 badge_ids_str = ", ".join(str(i) for i in range(1, cv_cnt + 1))
-                badge_note = f"NUMBERED BADGES ON THIS PAGE: [{badge_ids_str}] (account for EVERY badge ID strictly inside its own red outline; add bubble_id=null for any unbadged Japanese dialogue/text in other panels)"
+                badge_note = (
+                    f"NUMBERED BADGES ON THIS PAGE: [{badge_ids_str}] "
+                    "(account for EVERY badge ID strictly inside its own red outline; do NOT stop after the badges — "
+                    "also scan every panel for unbadged radial flash bubbles, tiny exclamation ovals, gapped caption boxes, "
+                    "or spoken side-whispers and emit them with bubble_id=null + box_2d)"
+                )
             else:
-                badge_note = "no numbered badges (use bubble_id=null + box_2d for any dialogue)"
+                badge_note = "no numbered badges (scan every panel and use bubble_id=null + box_2d for all dialogue/captions/whispers)"
             parts.append({"text": f"=== PAGE {idx} ({fname} | {badge_note}) ==="})
             parts.append({"inlineData": {"mimeType": mime_type, "data": b64_img}})
 
@@ -2160,9 +2170,14 @@ async def extract_and_translate_manga_bubbles(
     )
     if cv_bubbles:
         badge_ids_str = ", ".join(str(i) for i in range(1, len(cv_bubbles) + 1))
-        badge_note = f"RED/WHITE NUMBERED BADGES ON THIS PAGE: [{badge_ids_str}] (account for EVERY badge ID strictly inside its own red outline!)"
+        badge_note = (
+            f"RED/WHITE NUMBERED BADGES ON THIS PAGE: [{badge_ids_str}] "
+            "(account for EVERY badge ID strictly inside its own red outline; do NOT stop after the badges — "
+            "also scan every panel for unbadged radial flash bubbles, tiny exclamation ovals, gapped caption boxes, "
+            "or spoken side-whispers and emit them with bubble_id=null + box_2d!)"
+        )
     else:
-        badge_note = "no numbered badges (use bubble_id=null + box_2d)"
+        badge_note = "no numbered badges (scan every panel and use bubble_id=null + box_2d for all dialogue/captions/whispers)"
 
     en_preserve_rule = _build_english_preservation_prompt_rule(target_lang_name)
 
@@ -2174,15 +2189,21 @@ Translate EVERY SINGLE Japanese speech bubble, narration/caption box, section ba
 
 CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
- - Output an entry for EVERY SINGLE badge ID listed above — NEVER skip a badge ID, NEVER merge two separate badges, and NEVER put text from a different bubble into another bubble's badge ID!
- - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
-{en_preserve_rule} - CRITICAL ANTI-DUPLICATE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, or pure SFX with NO dialogue/label text inside it, set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER copy text from a nearby bubble onto an empty face/body badge!
-2. UNMARKED / BORDERLESS DIALOGUE (`bubble_id: null`):
- - For real Japanese dialogue, narration, or profile text WITHOUT a numbered badge (e.g. vertical text on open white panels), output a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, `"source_text"`, and `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY the Japanese text in its own panel).
- - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
+  - Output an entry for EVERY SINGLE badge ID listed above — NEVER skip a badge ID, NEVER merge two separate badges, and NEVER put text from a different bubble into another bubble's badge ID!
+  - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
+{en_preserve_rule}  - CRITICAL ANTI-DUPLICATE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, or pure SFX with NO dialogue/label text inside it, set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER copy text from a nearby bubble onto an empty face/body badge!
+2. MANDATORY SECOND SWEEP FOR UNMARKED / UNBADGED DIALOGUE (`bubble_id: null`):
+  - DO NOT stop after completing the numbered badge list! Perform a second sweep across EVERY panel specifically looking for UNBADGED Japanese dialogue:
+    * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
+    * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
+    * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
+    * **Borderless spoken mumbles or white-outlined side-whispers** (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `たはは…`, `いらっしゃいませー`).
+  - For EACH unbadged Japanese dialogue/narration/whisper/profile block found, output a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, `"source_text"`, and `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY the Japanese text in its own panel — NEVER over faces, hands, or artwork!).
+  - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
+  - NEVER output floating handwritten SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ぜぇ, はぁ, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
- - Identify the actual speaker visually; keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics (e.g. `あおい` -> `อาโออิ`, `せな` -> `เซนะ`) or Romaji — NEVER translate Japanese proper names literally; match Thai/English tone to visual gender (never use male Thai `ครับ`/`ผม` for female characters/guards).
- - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
+  - Identify the actual speaker visually; keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics (e.g. `あおい` -> `อาโออิ`, `せな` -> `เซนะ`) or Romaji — NEVER translate Japanese proper names literally; match Thai/English tone to visual gender (never use male Thai `ครับ`/`ผม` for female characters/guards).
+  - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{
   "summary": "Brief 1-sentence scene context in {target_lang_name}",
@@ -2417,9 +2438,9 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
     - `manga_semaphore` (`Semaphore(1)`) OOM guard with queue waiting notice
     - Disk-backed `/tmp` job page streaming (input & rendered output pages stay on disk, keeping
       raw 1-12p buffers out of container RAM during 20-60s Vision API waits and Stage 3 uploads)
-    - Vectorized OpenCV + NumPy CV Set-of-Mark (SoM) detection (white, pastel, corner, dark, UI banners/labels)
-      & render masking
-    - Shared `llm.py` Google AI Studio catalog & cooldowns + dynamic `15s`/`25s` `3.5-flash-lite` -> `3.1-flash-lite` hedge
+    - Vectorized OpenCV + NumPy CV Set-of-Mark (SoM) detection (white, pastel, corner, dark,
+      gapped narration boxes, radial-line flash bubbles, UI banners/labels) & render masking
+    - Shared `llm.py` Google AI Studio catalog & cooldowns + dynamic `22s`/`32s` `3.5-flash-lite` -> `3.1-flash-lite` hedge
     - Adaptive Stage 2 Gemma 4 text-only localization polish (auto-skips on clean <=4-bubble 1p strips;
       always-on parallel-chunked for multi-page batches & dense pages)
     - Throttled live Discord progress messages (1/3 -> 2/3 -> 3/3 -> auto-delete)
@@ -2694,7 +2715,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                                 f"🎨 **3/3** กำลังใส่คำแปลลงภาพ (`{page_idx}/{num_pages}` หน้า)...",
                                 force=False,
                             )
-                        await asyncio.sleep(0.05)
+                            await asyncio.sleep(0.05)
 
                     render_elapsed = time.monotonic() - render_t0
                     api_log(

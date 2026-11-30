@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v22"
+MANGA_CV_RENDER_VERSION = "v23"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -108,7 +108,7 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
                     item["mask_small"].close()
                 except Exception:
                     pass
-            item["mask_small"] = None
+                item["mask_small"] = None
             continue
         pruned.append(item)
     return pruned
@@ -155,13 +155,13 @@ def _release_cv_page_masks(page_cv: list[dict]) -> None:
                 m.close()
             except Exception:
                 pass
-        c_obj["mask_small"] = None
+            c_obj["mask_small"] = None
         c_obj["mask_np"] = None
     page_cv.clear()
 
 
 # ==============================================================================
-# STAGE 1A: VECTORIZED OPENCV + NUMPY CV BUBBLE & UI-LABEL DETECTOR (v21)
+# STAGE 1A: VECTORIZED OPENCV + NUMPY CV BUBBLE & UI-LABEL DETECTOR (v23)
 # ==============================================================================
 def _fill_mask_holes_cv2(comp_crop: "np.ndarray") -> "np.ndarray":
     """Fills all enclosed interior holes (kanji strokes) inside a uint8 binary mask in C."""
@@ -336,8 +336,8 @@ def _extract_and_filter_white_components_cv2(
             main_cnt = max(cnts, key=cv2.contourArea)
             hull_area = cv2.contourArea(cv2.convexHull(main_cnt))
             solidity = cv2.contourArea(main_cnt) / max(1.0, hull_area)
-            if solidity < 0.79:
-                continue
+        if solidity < 0.79:
+            continue
 
         if is_pastel_pass:
             ov_px = int(np.count_nonzero(filled_crop & already_covered[cy1:cy2, cx1:cx2]))
@@ -387,7 +387,8 @@ def _extract_and_filter_white_components_cv2(
             )
         )
         ink_density = black_ink_px / float(inner_area)
-        is_small_clean_oval = (filled_area < 550 and solidity >= 0.92 and rect_fill >= 0.72)
+        # v23: solidity >= 0.85 preserves small speech ovals with pointing tails (e.g. sol=0.88, rf=0.74)
+        is_small_clean_oval = (filled_area < 550 and solidity >= 0.85 and rect_fill >= 0.72)
         min_blk_px = 6 if is_small_clean_oval else 12
         min_ink_dens = 0.025 if is_small_clean_oval else 0.012
         if black_ink_px < min_blk_px or ink_density < min_ink_dens or ink_density > 0.45:
@@ -613,6 +614,304 @@ def _recover_gutter_merged_white_bubbles_cv2(
             "glyph_count": gly,
             "is_dark": False,
             "is_pastel": False,
+        })
+
+    return found
+
+
+def _recover_border_gapped_narration_boxes_cv2(
+    small_gray: "np.ndarray",
+    small_chroma: "np.ndarray",
+    vis_gray: "np.ndarray",
+    vis_chroma: "np.ndarray",
+    sw: int,
+    sh: int,
+    already_covered: "np.ndarray",
+    min_w: int,
+    min_h: int,
+    max_area_px: int,
+) -> list[dict]:
+    """
+    Pass A4b (v23 — Border-Gapped Rectangular Narration Box Recovery):
+    Recovers rectangular narration/caption boxes (e.g. `太った。` overhanging a panel border)
+    whose black outline has small 2-8px artistic breaks where panel frames or hair cross it,
+    causing Pass A1/A2 to leak into the outer page margin.
+    - Extracts strictly straight H/V dark lines (>=16px at ~1024px vis res), downscales to
+      the 360px grid, and closes small 5-7px border gaps via `MORPH_CLOSE(_CV2_K7)`.
+    - Strictly validated by high rectangularity (`rect_fill >= 0.84`), convexity (`solidity >= 0.92`),
+      clean white interior (`mean_chroma < 16.0`), straight dark border enclosure (`>= 65%`),
+      and full-res dark text ink (`>= 2` distinct CCs including large display kanji).
+    """
+    found: list[dict] = []
+    vh_v, vw_v = vis_gray.shape[:2]
+
+    vh_dark = np.where((vis_gray < 145) & (vis_chroma < 35), np.uint8(255), np.uint8(0))
+    hv_h = cv2.morphologyEx(vh_dark, cv2.MORPH_OPEN, np.ones((1, max(16, int(vw_v * 0.022))), np.uint8))
+    hv_v = cv2.morphologyEx(vh_dark, cv2.MORPH_OPEN, np.ones((max(16, int(vh_v * 0.020)), 1), np.uint8))
+    hv_lines_vis = cv2.dilate(hv_h | hv_v, _CV2_K3, iterations=1)
+    del vh_dark, hv_h, hv_v
+
+    hv_small = cv2.resize(hv_lines_vis, (sw, sh), interpolation=cv2.INTER_AREA)
+    del hv_lines_vis
+    hv_bin = np.where(hv_small >= 28, np.uint8(255), np.uint8(0))
+    hv_sealed = cv2.morphologyEx(hv_bin, cv2.MORPH_CLOSE, _CV2_K7)
+    white_a4b = np.where((small_gray >= 232) & (hv_sealed == 0), np.uint8(255), np.uint8(0))
+
+    nl4, lbls4, st4, _ = cv2.connectedComponentsWithStats(white_a4b, connectivity=4)
+    if nl4 <= 1:
+        return found
+
+    max_w = int(sw * 0.45)
+    max_h = int(sh * 0.45)
+
+    for lbl in range(1, nl4):
+        cx1 = int(st4[lbl, cv2.CC_STAT_LEFT])
+        cy1 = int(st4[lbl, cv2.CC_STAT_TOP])
+        cw = int(st4[lbl, cv2.CC_STAT_WIDTH])
+        ch = int(st4[lbl, cv2.CC_STAT_HEIGHT])
+        ca = int(st4[lbl, cv2.CC_STAT_AREA])
+        cx2, cy2 = cx1 + cw, cy1 + ch
+
+        if ca < 240 or ca > max_area_px or cw < min_w or ch < min_h or cw > max_w or ch > max_h:
+            continue
+        if cx1 <= 1 or cy1 <= 1 or cx2 >= sw - 1 or cy2 >= sh - 1:
+            continue
+
+        ccrop = np.where(lbls4[cy1:cy2, cx1:cx2] == lbl, np.uint8(255), np.uint8(0))
+        if int(np.count_nonzero(ccrop & already_covered[cy1:cy2, cx1:cx2])) > ca * 0.20:
+            continue
+
+        fc = _fill_mask_holes_cv2(ccrop)
+        fa = max(1, int(np.count_nonzero(fc)))
+        rf = fa / float(max(1, cw * ch))
+        if rf < 0.84:
+            continue
+
+        cnts, _ = cv2.findContours(fc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            continue
+        mc = max(cnts, key=cv2.contourArea)
+        sol = cv2.contourArea(mc) / max(1.0, cv2.contourArea(cv2.convexHull(mc)))
+        if sol < 0.92:
+            continue
+
+        c_sub = small_chroma[cy1:cy2, cx1:cx2]
+        c_vals = c_sub[fc > 0]
+        if c_vals.size == 0 or float(c_vals.mean()) >= 16.0:
+            continue
+
+        # Must be surrounded on >= 65% of its perimeter by actual straight dark H/V borders
+        px1, py1 = max(0, cx1 - 4), max(0, cy1 - 4)
+        px2, py2 = min(sw, cx2 + 4), min(sh, cy2 + 4)
+        fm = np.zeros((py2 - py1, px2 - px1), dtype=np.uint8)
+        fm[cy1 - py1 : cy2 - py1, cx1 - px1 : cx2 - px1] = fc
+        oring = cv2.dilate(fm, _CV2_K7, iterations=1) - fm
+        b_rat = float(
+            np.count_nonzero((oring > 0) & (hv_bin[py1:py2, px1:px2] > 0))
+        ) / float(max(1, int(np.count_nonzero(oring))))
+        if b_rat < 0.65:
+            continue
+
+        inn = cv2.erode(fc, _CV2_K5, iterations=1)
+        if not np.any(inn):
+            continue
+        g_sub = small_gray[cy1:cy2, cx1:cx2]
+        blk = int(np.count_nonzero((inn > 0) & (g_sub < 135) & (c_sub < 32)))
+        dens = blk / float(max(1, int(np.count_nonzero(inn))))
+        if blk < 12 or not (0.025 <= dens <= 0.42):
+            continue
+
+        # Full-res (~1024px) dark-ink check (supports bold display kanji like 太った。 while rejecting art blobs)
+        vy1_v = max(0, int(round((cy1 / float(sh)) * vh_v)))
+        vx1_v = max(0, int(round((cx1 / float(sw)) * vw_v)))
+        vy2_v = min(vh_v, int(round((cy2 / float(sh)) * vh_v)))
+        vx2_v = min(vw_v, int(round((cx2 / float(sw)) * vw_v)))
+        if (vx2_v - vx1_v) < 16 or (vy2_v - vy1_v) < 16:
+            continue
+        vm_full = cv2.resize(fc, (vx2_v - vx1_v, vy2_v - vy1_v), interpolation=cv2.INTER_NEAREST)
+        v_in = cv2.erode(vm_full, _CV2_K7, iterations=1)
+        if not np.any(v_in):
+            continue
+        vg_sub = vis_gray[vy1_v:vy2_v, vx1_v:vx2_v]
+        vc_sub = vis_chroma[vy1_v:vy2_v, vx1_v:vx2_v]
+        v_ink = np.where((v_in > 0) & (vg_sub < 140) & (vc_sub < 35), np.uint8(255), np.uint8(0))
+        vn_cc, _, vst, _ = cv2.connectedComponentsWithStats(v_ink, connectivity=8)
+        bw_v, bh_v = vx2_v - vx1_v, vy2_v - vy1_v
+        valid_ccs = sum(
+            1
+            for k_cc in range(1, vn_cc)
+            if int(vst[k_cc, cv2.CC_STAT_AREA]) >= 12
+            and int(vst[k_cc, cv2.CC_STAT_WIDTH]) <= int(bw_v * 0.85)
+            and int(vst[k_cc, cv2.CC_STAT_HEIGHT]) <= int(bh_v * 0.55)
+        )
+        if valid_ccs < 2:
+            continue
+
+        already_covered[cy1:cy2, cx1:cx2] |= fc
+        bbox_norm = [
+            int(round((cy1 / float(sh)) * 1000.0)),
+            int(round((cx1 / float(sw)) * 1000.0)),
+            int(round((cy2 / float(sh)) * 1000.0)),
+            int(round((cx2 / float(sw)) * 1000.0)),
+        ]
+        found.append({
+            "bbox_norm": bbox_norm,
+            "mask_np": fc,
+            "rect_fill": rf,
+            "solidity": sol,
+            "glyph_count": int(valid_ccs),
+            "is_dark": False,
+            "is_pastel": False,
+        })
+
+    return found
+
+
+def _detect_uncovered_flash_and_open_text_cv2(
+    vis_gray: "np.ndarray",
+    vis_chroma: "np.ndarray",
+    already_covered: "np.ndarray",
+) -> list[dict]:
+    """
+    Pass A5 (v23 — Uncovered Radial-Line Flash Bubbles & Borderless White-Center Dialogue):
+    Runs strictly on UNCOVERED areas of pages that already have classic enclosed bubbles,
+    catching open radial-line flash bubbles (`フラッシュ吹き出し`) whose radiating lines prevent
+    Pass A1/A2 from closing a convex contour.
+    - Extracts crisp dark achromatic glyphs (`vis_gray <= 115`, `vis_chroma <= 26`) sitting on
+      clean pure-white backgrounds (`white_ring >= 0.56`, `color_ring <= 0.12`), rejecting thin
+      radial spokes (`aspect > 4.0 & min_dim <= 3`) and large SFX brushstrokes.
+    - Groups glyphs with a single tight ellipse kernel (never crossing solid black panel frames)
+      and requires `>= 6` glyphs, `white_box >= 0.65`, `color_box <= 0.08`, and `gly_fill >= 0.050`.
+    - Marks detections `is_outlined_text=True, is_flash_or_open_text=True` so Stage 3 erases
+      ONLY the interior text glyphs while keeping surrounding radiating flash lines 100% intact!
+    """
+    vh, vw = vis_gray.shape[:2]
+    cov_vis = (
+        cv2.dilate(
+            cv2.resize(already_covered, (vw, vh), interpolation=cv2.INTER_NEAREST),
+            _CV2_K7,
+            iterations=1,
+        )
+        if np.any(already_covered)
+        else np.zeros((vh, vw), dtype=np.uint8)
+    )
+
+    white_px = (vis_gray >= 232) & (vis_chroma <= 22)
+    col_art_px = (vis_chroma >= 28)
+    dark_ink = (vis_gray <= 115) & (vis_chroma <= 26)
+    white_near = cv2.dilate(white_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
+    cand_ink = np.where(dark_ink & white_near & (cov_vis == 0), np.uint8(255), np.uint8(0))
+    if not np.any(cand_ink):
+        return []
+
+    n_cc, lbls, st, _ = cv2.connectedComponentsWithStats(cand_ink, connectivity=8)
+    if n_cc <= 1:
+        return []
+
+    g_scale = vh / 1024.0
+    max_gw = int(round(32 * g_scale))
+    max_gh = int(round(34 * g_scale))
+    max_ga = int(round(460 * g_scale * g_scale))
+
+    glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
+    for k in range(1, n_cc):
+        x1 = int(st[k, cv2.CC_STAT_LEFT])
+        y1 = int(st[k, cv2.CC_STAT_TOP])
+        gw = int(st[k, cv2.CC_STAT_WIDTH])
+        gh = int(st[k, cv2.CC_STAT_HEIGHT])
+        ga = int(st[k, cv2.CC_STAT_AREA])
+        is_char = (3 <= gw <= max_gw and 3 <= gh <= max_gh and 8 <= ga <= max_ga)
+        is_punct = (2 <= gw <= 8 and 2 <= gh <= 8 and 4 <= ga <= 36)
+        if not (is_char or is_punct):
+            continue
+        if (max(gw, gh) / float(max(1, min(gw, gh)))) > 4.0 and min(gw, gh) <= 3:
+            continue
+        px1, py1 = max(0, x1 - 4), max(0, y1 - 4)
+        px2, py2 = min(vw, x1 + gw + 4), min(vh, y1 + gh + 4)
+        sc = (lbls[py1:py2, px1:px2] == k).astype(np.uint8)
+        ring = cv2.dilate(sc, _CV2_K7, iterations=1) - sc
+        rcnt = float(max(1, int(np.count_nonzero(ring))))
+        wr = int(np.count_nonzero((ring > 0) & white_px[py1:py2, px1:px2])) / rcnt
+        cr = int(np.count_nonzero((ring > 0) & col_art_px[py1:py2, px1:px2])) / rcnt
+        if wr >= 0.56 and cr <= 0.12:
+            glyph_mask[py1:py2, px1:px2][sc > 0] = 255
+
+    if not np.any(glyph_mask):
+        return []
+
+    # Barrier mask of solid black panel borders so clusters never bridge across neighboring panels
+    panel_dark = np.where((vis_gray <= 85) & (vis_chroma <= 25), np.uint8(255), np.uint8(0))
+    p_h = cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8))
+    p_v = cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8))
+    p_borders = cv2.dilate(p_h | p_v, _CV2_K3, iterations=1)
+    del panel_dark, p_h, p_v
+
+    k_grp = cv2.getStructuringElement(
+        cv2.MORPH_ELLIPSE,
+        (max(15, int(vw * 0.022)) | 1, max(15, int(vh * 0.017)) | 1),
+    )
+    grp = cv2.dilate(glyph_mask, k_grp, iterations=1)
+    grp[p_borders > 0] = 0
+    grp[cov_vis > 0] = 0
+
+    gn, glbls, gst, _ = cv2.connectedComponentsWithStats(grp, connectivity=8)
+    found: list[dict] = []
+    for k in range(1, gn):
+        gx1 = int(gst[k, cv2.CC_STAT_LEFT])
+        gy1 = int(gst[k, cv2.CC_STAT_TOP])
+        gw = int(gst[k, cv2.CC_STAT_WIDTH])
+        gh = int(gst[k, cv2.CC_STAT_HEIGHT])
+        gx2, gy2 = gx1 + gw, gy1 + gh
+
+        sub_g = glyph_mask[gy1:gy2, gx1:gx2] & ((glbls[gy1:gy2, gx1:gx2] == k).astype(np.uint8) * 255)
+        n_gly, _ = cv2.connectedComponents(sub_g, connectivity=8)
+        n_gly -= 1
+        if n_gly < 6:
+            continue
+
+        ys, xs = np.nonzero(sub_g)
+        if ys.size == 0:
+            continue
+        tx1 = max(0, gx1 + int(xs.min()) - 8)
+        ty1 = max(0, gy1 + int(ys.min()) - 8)
+        tx2 = min(vw, gx1 + int(xs.max()) + 9)
+        ty2 = min(vh, gy1 + int(ys.max()) + 9)
+        tw, th = tx2 - tx1, ty2 - ty1
+        if tw < 20 or th < 26 or (tw * th) > int(vw * vh * 0.22):
+            continue
+        if float(np.count_nonzero(cov_vis[ty1:ty2, tx1:tx2])) / float(max(1, tw * th)) >= 0.20:
+            continue
+
+        sg = vis_gray[ty1:ty2, tx1:tx2]
+        sc_ = vis_chroma[ty1:ty2, tx1:tx2]
+        w_cnt = int(np.count_nonzero((sg >= 225) & (sc_ <= 24)))
+        non_ink_cnt = max(1, int(np.count_nonzero(sg >= 150)))
+        w_box = float(w_cnt) / float(max(1, sg.size))
+        w_bg = float(w_cnt) / float(non_ink_cnt)
+        c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
+        gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
+        if w_box < 0.55 or w_bg < 0.80 or c_box > 0.08 or gly_fill < 0.050:
+            continue
+
+        ms_w = max(8, min(96, tw // 2))
+        ms_h = max(8, min(96, th // 2))
+        mask_np = np.full((ms_h, ms_w), 255, dtype=np.uint8)
+        bbox_norm = [
+            int(round((ty1 / float(vh)) * 1000.0)),
+            int(round((tx1 / float(vw)) * 1000.0)),
+            int(round((ty2 / float(vh)) * 1000.0)),
+            int(round((tx2 / float(vw)) * 1000.0)),
+        ]
+        found.append({
+            "bbox_norm": bbox_norm,
+            "mask_np": mask_np,
+            "rect_fill": 0.92,
+            "solidity": 0.96,
+            "glyph_count": int(n_gly),
+            "is_dark": False,
+            "is_pastel": False,
+            "is_outlined_text": True,
+            "is_flash_or_open_text": True,
         })
 
     return found
@@ -1155,16 +1454,17 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
     vision_quality: int = 84,
 ) -> tuple[str, list[dict]]:
     """
-    Fully vectorized OpenCV + NumPy Stage 1 detector & Set-of-Mark JPEG builder (v21):
-    - Pass A1 (`gray >= 232`): clean base white bubble pass (corner-bubble safe!).
+    Fully vectorized OpenCV + NumPy Stage 1 detector & Set-of-Mark JPEG builder (v23):
+    - Pass A1 (`gray >= 232`): clean base white bubble pass (corner-bubble & small tailed-oval safe!).
     - Pass A2 (`INTER_AREA` dark-outline preservation): thin-bordered ovals on white panels.
     - Pass A3 (`gray >= 175 & (sat >= 16 | chroma >= 14) & sat < 95 & dark_box < 24`): enclosed
       OR borderless pastel/colored light speech bubbles & character-sheet pills.
     - Pass A4: Gutter-detached white ovals inside dark panels.
+    - Pass A4b (v23): Border-gapped rectangular narration boxes (e.g. `太った。` with 2-8px border breaks).
     - Pass B (`gray <= 95`): enclosed dark speech bubbles with strict anti-dark-panel guards.
-    - Pass C-Banner & Pass C-PastelLabel (strictly on color pages with 0 classic white/dark bubbles):
+    - Pass A5 (v23): Uncovered radial-line flash bubbles & borderless white-center dialogue on manga pages.
+    - Pass C-Banner, Pass C-PastelLabel & Pass C (strictly on pages with 0 classic white/dark bubbles):
       colored section banners (`◆ 基本情報`, `◆ 能力`, `通常`/`嬉`/...) and pastel table row labels (`年齢`, `身長`).
-    - Pass C: White-paper / white-halo text clusters with tight row separation on character sheets.
     """
     arr = np.frombuffer(raw_bytes, dtype=np.uint8)
     img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
@@ -1320,6 +1620,22 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
             sw,
             sh,
             already_covered,
+            max_area_px,
+        )
+    )
+
+    # Pass A4b (v23): Recover border-gapped rectangular narration boxes (e.g. `太った。` overhanging panel borders)
+    detected.extend(
+        _recover_border_gapped_narration_boxes_cv2(
+            small_gray,
+            small_chroma,
+            vis_gray,
+            vis_chroma,
+            sw,
+            sh,
+            already_covered,
+            min_w_px,
+            min_h_px,
             max_area_px,
         )
     )
@@ -1534,12 +1850,22 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                             if sub_ok is not None:
                                 detected.append(sub_ok)
 
-    # Pass C-Banner, Pass C-PastelLabel & Pass C White-Paper / White-Halo Text Clusters.
-    # Runs ONLY when 0 classic white/dark enclosed bubbles were found (character sheets / infographics / CG),
-    # guaranteeing ZERO regressions on standard B&W or color manga pages!
+    # Pass A5 (v23) vs Pass C:
+    # - When classic white/dark bubbles exist (standard manga pages), run Pass A5 strictly on
+    #   uncovered areas to catch radial-line flash bubbles & open white-center dialogue.
+    # - When 0 classic bubbles exist (character sheets / infographics / CG), run Pass C-Banner,
+    #   Pass C-PastelLabel & Pass C unchanged.
     has_classic_bubble = any((not d.get("is_pastel")) for d in detected)
     has_sheet_ui = False
-    if (not detected) or (page_is_color and not has_classic_bubble):
+    if has_classic_bubble:
+        detected.extend(
+            _detect_uncovered_flash_and_open_text_cv2(
+                vis_gray,
+                vis_chroma,
+                already_covered,
+            )
+        )
+    elif (not detected) or (page_is_color and not has_classic_bubble):
         cov_vis = (
             cv2.dilate(
                 cv2.resize(already_covered, (vw, vh), interpolation=cv2.INTER_NEAREST),
