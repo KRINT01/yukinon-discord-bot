@@ -706,7 +706,7 @@ def _fit_text_binary_search(
 
 
 # ==============================================================================
-# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v23)
+# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v24)
 # ==============================================================================
 def _fast_dilate_mask_cv2(mask_u8: "np.ndarray", kernel_half: int = 3) -> "np.ndarray":
     wh, ww = mask_u8.shape
@@ -1524,13 +1524,15 @@ def _clean_direct_on_art_box_cv2(
 ) -> tuple[int, int, int, int, tuple[int, int, int], tuple[int, int, int], tuple[int, int, int, int]] | None:
     """
     Case 4 fallback for `box_2d` dialogue that has NO classic white/pastel/black enclosed bubble
-    (e.g. thin white-outlined side-whispers like `まずっ` / `ゲヘナの…？` on dark panels, full-color
-    CG/fantasy stories with white/black outlined text, semi-transparent VN bars, or colored bubbles):
+    (e.g. thin white-outlined side-whispers like `まずっ` / `ゲヘナの…？` on gray/dark panels,
+    full-color CG/fantasy stories with white/black outlined text, semi-transparent VN bars,
+    or colored bubbles):
     1) Verifies genuine high-contrast text strokes (`p95 - p05 >= 60` + compact glyph CCs) so
        blank artwork/faces are never overwritten.
-    2) On pages with CV bubbles, validates white-halo outlined glyphs using a tight 5x5 immediate
-       ring (`w_ratio >= 0.24`, `halo_glyphs >= 3`) — catching thin 1-2px white-outlined whispers
-       while rejecting anime faces and hands!
+    2) On pages with CV bubbles, validates white-halo outlined glyphs using an adaptive white-halo
+       threshold (`min(215, max(175, p50 + 38))`) and resolution-scaled ring (`7x7` >1400px, `5x5`
+       otherwise; `w_ratio >= 0.18`, `halo_glyphs >= 2`) — catching thin 1-2px white-outlined
+       whispers at full 2000px Twitter resolution while rejecting anime faces and hands!
     3) Erases the original text + outline/drop-shadow ring via fast TELEA inpainting.
     4) If the underlying art is visually busy (`bg_std > 42`), blends a subtle feathered scrim
        so the translated text remains effortlessly legible without harsh rectangular blocks.
@@ -1545,38 +1547,48 @@ def _clean_direct_on_art_box_cv2(
     sub_ch = sub_bgr.max(axis=2) - sub_bgr.min(axis=2)
     total_px = max(1, sub_g.size)
 
-    if has_cv_bubbles:
-        # Tight 5x5 ring checks the immediate 1-2px white outline around dark achromatic whisper text
-        w_halo_px = (sub_g >= 215) & (sub_ch <= 34)
-        d_any_px = (sub_g <= 145) & (sub_ch <= 40)
-        if not np.any(w_halo_px) or not np.any(d_any_px):
-            return None
-        w_near_d = cv2.dilate(w_halo_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
-        d_cand = np.where(d_any_px & w_near_d, np.uint8(255), np.uint8(0))
-        n_hc, h_lbls, h_st, _ = cv2.connectedComponentsWithStats(d_cand, connectivity=8)
-        halo_glyphs = 0
-        for hk in range(1, n_hc):
-            hgw, hgh, hga = int(h_st[hk, cv2.CC_STAT_WIDTH]), int(h_st[hk, cv2.CC_STAT_HEIGHT]), int(h_st[hk, cv2.CC_STAT_AREA])
-            if 2 <= hgw <= 44 and 2 <= hgh <= 46 and hga >= 5:
-                hx1, hy1 = int(h_st[hk, cv2.CC_STAT_LEFT]), int(h_st[hk, cv2.CC_STAT_TOP])
-                p_x1, p_y1 = max(0, hx1 - 3), max(0, hy1 - 3)
-                p_x2, p_y2 = min(bw, hx1 + hgw + 3), min(bh, hy1 + hgh + 3)
-                sc_m = (h_lbls[p_y1:p_y2, p_x1:p_x2] == hk).astype(np.uint8)
-                hring = cv2.dilate(sc_m, _CV2_K5, iterations=1) - sc_m
-                hrcnt = max(1, int(np.count_nonzero(hring)))
-                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.24:
-                    halo_glyphs += 1
-        if halo_glyphs < 3:
-            return None
-
     p05, p50, p95 = [float(v) for v in np.percentile(sub_g, (5, 50, 95))]
     if (p95 - p05) < 60.0:
         return None
 
+    verified_white_halo = False
+    w_halo_thr = min(215.0, max(175.0, p50 + 38.0))
+    if has_cv_bubbles:
+        # Adaptive white-halo guard with resolution-scaled ring (7x7 at ~2000px, 5x5 at ~1000px)
+        is_hi_res = max(width, height) > 1400
+        halo_k = _CV2_K7 if is_hi_res else _CV2_K5
+        halo_pad = 4 if is_hi_res else 3
+        max_hgly = max(46, int(max(width, height) * 0.045))
+
+        w_halo_px = (sub_g >= w_halo_thr) & (sub_ch <= 38)
+        d_any_px = (sub_g <= min(145.0, max(115.0, p50 - 12.0))) & (sub_ch <= 42)
+        if not np.any(w_halo_px) or not np.any(d_any_px):
+            return None
+        w_near_d = cv2.dilate(w_halo_px.astype(np.uint8), halo_k, iterations=1) > 0
+        d_cand = np.where(d_any_px & w_near_d, np.uint8(255), np.uint8(0))
+        n_hc, h_lbls, h_st, _ = cv2.connectedComponentsWithStats(d_cand, connectivity=8)
+        halo_glyphs = 0
+        for hk in range(1, n_hc):
+            hgw = int(h_st[hk, cv2.CC_STAT_WIDTH])
+            hgh = int(h_st[hk, cv2.CC_STAT_HEIGHT])
+            hga = int(h_st[hk, cv2.CC_STAT_AREA])
+            if 2 <= hgw <= max_hgly and 2 <= hgh <= max_hgly and hga >= 4:
+                hx1, hy1 = int(h_st[hk, cv2.CC_STAT_LEFT]), int(h_st[hk, cv2.CC_STAT_TOP])
+                p_x1, p_y1 = max(0, hx1 - halo_pad), max(0, hy1 - halo_pad)
+                p_x2, p_y2 = min(bw, hx1 + hgw + halo_pad), min(bh, hy1 + hgh + halo_pad)
+                sc_m = (h_lbls[p_y1:p_y2, p_x1:p_x2] == hk).astype(np.uint8)
+                hring = cv2.dilate(sc_m, halo_k, iterations=1) - sc_m
+                hrcnt = max(1, int(np.count_nonzero(hring)))
+                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.18:
+                    halo_glyphs += 1
+        if halo_glyphs < 2:
+            return None
+        verified_white_halo = True
+
     def _count_compact_glyphs(mask_bin: "np.ndarray") -> int:
         n_cc, _, cc_st, _ = cv2.connectedComponentsWithStats(mask_bin, connectivity=8)
-        max_gw = max(50, int(bw * 0.48))
-        max_gh = max(55, int(bh * 0.48))
+        max_gw = max(50, int(bw * 0.55))
+        max_gh = max(55, int(bh * 0.55))
         return sum(
             1
             for k in range(1, n_cc)
@@ -1586,11 +1598,14 @@ def _clean_direct_on_art_box_cv2(
         )
 
     bright_achrom = (sub_g >= max(208.0, p50 + 50.0)) & (sub_ch <= 60)
-    dark_achrom = (sub_g <= min(110.0, p50 - 45.0)) & (sub_ch <= 68)
+    dark_thr_c4 = min(115.0, p50 - 20.0) if verified_white_halo else min(110.0, p50 - 45.0)
+    dark_achrom = (sub_g <= dark_thr_c4) & (sub_ch <= 68)
     bright_ratio = float(np.count_nonzero(bright_achrom)) / float(total_px)
     dark_ratio = float(np.count_nonzero(dark_achrom)) / float(total_px)
 
-    if p50 >= 140.0:
+    if verified_white_halo:
+        primary_white = False
+    elif p50 >= 140.0:
         primary_white = False if dark_ratio >= 0.012 else (bright_ratio > dark_ratio * 1.5)
     else:
         primary_white = True if bright_ratio >= 0.008 else (bright_ratio >= dark_ratio)
@@ -1643,10 +1658,12 @@ def _clean_direct_on_art_box_cv2(
         if colored_text_mode:
             text_core = np.where(in_box & (w_g <= min(115.0, p50 - 45.0)), np.uint8(255), np.uint8(0))
         else:
-            text_core = np.where(in_box & (w_g <= min(115.0, p50 - 40.0)) & (w_ch <= 70), np.uint8(255), np.uint8(0))
+            dk_e_thr = min(115.0, p50 - 20.0) if verified_white_halo else min(115.0, p50 - 40.0)
+            text_core = np.where(in_box & (w_g <= dk_e_thr) & (w_ch <= 70), np.uint8(255), np.uint8(0))
         ink_dil = _fast_dilate_mask_cv2(text_core, kernel_half=5)
         ring = cv2.dilate(ink_dil, _CV2_K5, iterations=1)
-        white_outline = (ring > 0) & in_box & (w_g >= max(220.0, p50 + 25.0)) & (w_ch <= 34)
+        w_out_thr = min(220.0, max(175.0, p50 + 35.0)) if verified_white_halo else max(220.0, p50 + 25.0)
+        white_outline = (ring > 0) & in_box & (w_g >= w_out_thr) & (w_ch <= 38)
         erase_u8 = cv2.dilate(np.where((ink_dil > 0) | white_outline, np.uint8(255), np.uint8(0)), _CV2_K3, iterations=1)
         fg_rgb = (15, 15, 15)
         stroke_rgb = (250, 250, 250)
@@ -1779,27 +1796,38 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
     # Case 3: Classic white / light achromatic open bubble
     white_ratio = float(np.count_nonzero(sub_g >= 220)) / float(total_px)
     ink_ratio = float(np.count_nonzero(sub_g < 155)) / float(total_px)
-    if white_ratio < 0.38 or ink_ratio < 0.010:
+    is_compact_small_oval = (
+        bw <= max(85, int(width * 0.095))
+        and bh <= max(95, int(height * 0.095))
+        and ink_ratio >= 0.015
+    )
+    # v24: slightly padded tiny white ovals on gray panels (e.g. `くっ`, w_rat=0.27) stay in Case 3!
+    min_white_ratio = 0.25 if is_compact_small_oval else 0.38
+    if white_ratio < min_white_ratio or ink_ratio < 0.010:
         return _fallback_case4()
+
     if has_cv_bubbles and bw >= 24 and bh >= 22:
         mx_i, my_i = max(2, int(bw * 0.10)), max(2, int(bh * 0.10))
         inner_g = sub_g[my_i : bh - my_i, mx_i : bw - mx_i]
         inner_ink = np.where(inner_g < 145, np.uint8(255), np.uint8(0))
         in_cc, _, in_st, _ = cv2.connectedComponentsWithStats(inner_ink, connectivity=8)
+        # v24: Scale glyph cap to full image resolution so bold display kanji (e.g. `太った。` at 2000px) pass!
+        max_gly_dim = max(48, int(max(width, height) * 0.068))
         inner_gly = sum(
             1
             for k_i in range(1, in_cc)
-            if (3 <= int(in_st[k_i, cv2.CC_STAT_WIDTH]) <= 44 and 3 <= int(in_st[k_i, cv2.CC_STAT_HEIGHT]) <= 46 and int(in_st[k_i, cv2.CC_STAT_AREA]) >= 8)
+            if (3 <= int(in_st[k_i, cv2.CC_STAT_WIDTH]) <= max_gly_dim and 3 <= int(in_st[k_i, cv2.CC_STAT_HEIGHT]) <= max_gly_dim and int(in_st[k_i, cv2.CC_STAT_AREA]) >= 8)
             or (2 <= int(in_st[k_i, cv2.CC_STAT_WIDTH]) <= 5 and 2 <= int(in_st[k_i, cv2.CC_STAT_HEIGHT]) <= 5 and 4 <= int(in_st[k_i, cv2.CC_STAT_AREA]) <= 16)
         )
-        # v23: Small 1-2 character exclamation ovals (e.g. `くっ`, `あっ`, `ん？`) only have 1-2 glyphs inside;
-        # keep strict `inner_gly >= 3` on larger open boxes to block blank panel/art hallucinations!
-        is_compact_small_oval = (
-            bw <= max(85, int(width * 0.095))
-            and bh <= max(95, int(height * 0.095))
-            and ink_ratio >= 0.015
+        # Small 1-2 character exclamation ovals / clean white panting breaths (`くっ`, `あっ`, `はぁー…っ`)
+        # only have 1-2 glyphs inside; keep strict `inner_gly >= 3` on larger boxes to block blank art!
+        is_slender_breath_box = (
+            white_ratio >= 0.65
+            and bw <= max(75, int(width * 0.085))
+            and bh <= max(165, int(height * 0.165))
+            and ink_ratio >= 0.012
         )
-        min_inner_gly = 1 if is_compact_small_oval else 3
+        min_inner_gly = 1 if (is_compact_small_oval or is_slender_breath_box) else 3
         if inner_gly < min_inner_gly:
             return None
 

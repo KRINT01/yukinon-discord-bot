@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v23"
+MANGA_CV_RENDER_VERSION = "v24"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -638,7 +638,7 @@ def _recover_border_gapped_narration_boxes_cv2(
     causing Pass A1/A2 to leak into the outer page margin.
     - Extracts strictly straight H/V dark lines (>=16px at ~1024px vis res), downscales to
       the 360px grid, and closes small 5-7px border gaps via `MORPH_CLOSE(_CV2_K7)`.
-    - Strictly validated by high rectangularity (`rect_fill >= 0.84`), convexity (`solidity >= 0.92`),
+    - Strictly validated by high rectangularity (`rect_fill >= 0.84`), convexity (`solidity >= 0.86`),
       clean white interior (`mean_chroma < 16.0`), straight dark border enclosure (`>= 65%`),
       and full-res dark text ink (`>= 2` distinct CCs including large display kanji).
     """
@@ -692,7 +692,7 @@ def _recover_border_gapped_narration_boxes_cv2(
             continue
         mc = max(cnts, key=cv2.contourArea)
         sol = cv2.contourArea(mc) / max(1.0, cv2.contourArea(cv2.convexHull(mc)))
-        if sol < 0.92:
+        if sol < 0.86:
             continue
 
         c_sub = small_chroma[cy1:cy2, cx1:cx2]
@@ -781,7 +781,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
       clean pure-white backgrounds (`white_ring >= 0.56`, `color_ring <= 0.12`), rejecting thin
       radial spokes (`aspect > 4.0 & min_dim <= 3`) and large SFX brushstrokes.
     - Groups glyphs with a single tight ellipse kernel (never crossing solid black panel frames)
-      and requires `>= 6` glyphs, `white_box >= 0.65`, `color_box <= 0.08`, and `gly_fill >= 0.050`.
+      and requires `>= 6` glyphs, `w_box >= 0.55`, `w_bg >= 0.80`, `color_box <= 0.08`, and `gly_fill >= 0.050`.
     - Marks detections `is_outlined_text=True, is_flash_or_open_text=True` so Stage 3 erases
       ONLY the interior text glyphs while keeping surrounding radiating flash lines 100% intact!
     """

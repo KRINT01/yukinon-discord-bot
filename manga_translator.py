@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.14"
+MANGA_TRANSLATOR_VERSION = "v17.15"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -558,13 +558,43 @@ def _dedupe_hallucinated_page_bubbles(
             if len(src_key) >= 4:
                 groups.setdefault(src_key, []).append(idx_b)
 
+        def _are_cv_bubbles_adjacent(bid_a, bid_b) -> bool:
+            ca = cv_by_id.get(int(bid_a)) if bid_a is not None else None
+            cb = cv_by_id.get(int(bid_b)) if bid_b is not None else None
+            if not ca or not cb:
+                return False
+            ay1, ax1, ay2, ax2 = ca["bbox_norm"]
+            by1, bx1, by2, bx2 = cb["bbox_norm"]
+            gap_x = max(0, max(ax1, bx1) - min(ax2, bx2))
+            gap_y = max(0, max(ay1, by1) - min(ay2, by2))
+            if gap_x <= 40 and gap_y <= 40:
+                return True
+            acx, acy = (ax1 + ax2) / 2.0, (ay1 + ay2) / 2.0
+            bcx, bcy = (bx1 + bx2) / 2.0, (by1 + by2) / 2.0
+            return ((acx - bcx) ** 2 + (acy - bcy) ** 2) ** 0.5 < 180.0
+
+        def _is_weak_cv_badge(bid) -> bool:
+            c = cv_by_id.get(int(bid)) if bid is not None else None
+            if not c:
+                return True
+            gly = int(c.get("glyph_count") or 0)
+            rf = float(c.get("rect_fill") or 0.0)
+            sol = float(c.get("solidity") or 0.0)
+            return (gly < 6) or (rf < 0.72) or (sol < 0.88)
+
         for src_key, idxs in groups.items():
             if len(idxs) <= 1:
                 continue
-            # Keep the single highest-scoring CV bubble (tie-break: keep first)
+            # Keep the highest-scoring CV bubble, and ONLY drop a duplicate when the weaker badge
+            # is either low-confidence (likely face/art badge hallucination) OR spatially adjacent!
+            # Preserves genuine repeated lines across separate panels (e.g. `ちょっと…だけ…` & `ちょっとだけ…`).
             best_i = max(idxs, key=lambda ii: (_cv_text_score(bubbles[ii]), -ii))
+            best_bid = bubbles[best_i].get("bubble_id")
             for ii in idxs:
-                if ii != best_i:
+                if ii == best_i:
+                    continue
+                cand_bid = bubbles[ii].get("bubble_id")
+                if _is_weak_cv_badge(cand_bid) or _are_cv_bubbles_adjacent(best_bid, cand_bid):
                     drop_idx.add(ii)
 
         if drop_idx:
@@ -1900,16 +1930,16 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - You MUST inspect and output an entry for EVERY SINGLE badge ID `1..K` on that page — NEVER skip a badge ID, NEVER merge two separate badges into one entry, and NEVER put text from a DIFFERENT bubble into another bubble's badge ID!
   - Double-check which exact RED/WHITE NUMBERED badge touches the bubble, banner, table label, or caption whose Japanese text you are reading before assigning `"bubble_id"`.
   - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
-{en_preserve_rule}  - CRITICAL ANTI-DUPLICATE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, or pure SFX with NO dialogue/label text visually inside badge `k`, you MUST set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER copy or duplicate text from a neighboring bubble onto an empty face/body badge!
+{en_preserve_rule}  - CRITICAL ANTI-DUPLICATE & ANTI-SFX BADGE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, OR pure decorative/motion sound-effect SFX (e.g. `ホワン`, `もぐ`, `ドス`, `バタ`, `ガサ`, `ムチッ`, `ザッ`, `シュゥゥ`, `グゥゥ`) with NO spoken dialogue or narration inside badge `k`, you MUST set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER label SFX as `Narration` and NEVER copy or duplicate text from a neighboring bubble onto an empty face/body badge!
 2. MANDATORY SECOND SWEEP FOR UNMARKED / UNBADGED DIALOGUE (`bubble_id: null`):
   - DO NOT stop after completing the numbered badge list `[1..K]`! CV detection only marks some bubbles — you MUST perform a second sweep across EVERY panel on EVERY page specifically looking for UNBADGED Japanese dialogue:
     * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
     * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
     * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
-    * **Borderless spoken mumbles or white-outlined side-whispers** (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `たはは…`, `いらっしゃいませー`).
+    * **Borderless spoken mumbles, white-outlined side-whispers, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`).
   - For EACH unbadged Japanese dialogue/narration/whisper block found, add a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, transcribe `"source_text"`, and provide `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY that Japanese text in its OWN panel — NEVER over faces, hands, or artwork!).
   - NEVER merge unbadged text from another panel into an earlier panel's badge, and NEVER repeat text that already belongs to a numbered badge into an extra `bubble_id: null` entry!
-  - NEVER output floating handwritten SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ぜぇ, はぁ, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
+  - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
   - Identify the actual character speaking each bubble visually (follow the tail; never copy one character's name onto every bubble).
   - Keep character names, titles/ranks, and faction names consistent across all pages using accurate Japanese phonetics.
@@ -2191,16 +2221,16 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
   - Output an entry for EVERY SINGLE badge ID listed above — NEVER skip a badge ID, NEVER merge two separate badges, and NEVER put text from a different bubble into another bubble's badge ID!
   - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
-{en_preserve_rule}  - CRITICAL ANTI-DUPLICATE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, or pure SFX with NO dialogue/label text inside it, set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER copy text from a nearby bubble onto an empty face/body badge!
+{en_preserve_rule}  - CRITICAL ANTI-DUPLICATE & ANTI-SFX BADGE RULE: If badge `k` outlines a character face, body, clothing, hand, background art, OR pure decorative/motion sound-effect SFX (e.g. `ホワン`, `もぐ`, `ドス`, `バタ`, `ガサ`, `ムチッ`, `ザッ`, `シュゥゥ`, `グゥゥ`) with NO spoken dialogue or narration inside it, set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER label SFX as `Narration` and NEVER copy text from a nearby bubble onto an empty face/body badge!
 2. MANDATORY SECOND SWEEP FOR UNMARKED / UNBADGED DIALOGUE (`bubble_id: null`):
   - DO NOT stop after completing the numbered badge list! Perform a second sweep across EVERY panel specifically looking for UNBADGED Japanese dialogue:
     * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
     * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
     * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
-    * **Borderless spoken mumbles or white-outlined side-whispers** (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `たはは…`, `いらっしゃいませー`).
+    * **Borderless spoken mumbles, white-outlined side-whispers, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`).
   - For EACH unbadged Japanese dialogue/narration/whisper/profile block found, output a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, `"source_text"`, and `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY the Japanese text in its own panel — NEVER over faces, hands, or artwork!).
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
-  - NEVER output floating handwritten SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ぜぇ, はぁ, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
+  - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
   - Identify the actual speaker visually; keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics (e.g. `あおい` -> `อาโออิ`, `せな` -> `เซนะ`) or Romaji — NEVER translate Japanese proper names literally; match Thai/English tone to visual gender (never use male Thai `ครับ`/`ผม` for female characters/guards).
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
