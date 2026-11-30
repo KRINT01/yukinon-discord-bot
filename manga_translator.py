@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.17"
+MANGA_TRANSLATOR_VERSION = "v17.18"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -1006,7 +1006,7 @@ async def _polish_single_chunk_gemma_async(
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `生気循環` = `วัฏจักรชีวะ`, `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
-            "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละคร (ตัวละครหญิง/แต่งหญิงใช้ `ค่ะ`/`คะ`/`นะคะ`/`นะ` ตัวเอกชายพูดกับเพื่อนสนิทใช้ภาษาเป็นกันเอง)\n"
+            "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละครอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม` เด็ดขาด; `Store Owner (male)` ใช้ `ครับ`/กันเอง) และห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ที่มีอยู่ใน `draft` ให้กลายเป็นเพศชาย (`ครับ`/`ผม`) เพราะต้นฉบับ `draft` เห็นเพศตัวละครจากภาพโดยตรง\n"
             "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้คงตาม Series context / เสียงอ่านทางการหรือเสียงคานะญี่ปุ่นที่ถูกต้อง (เช่น `あおい` = `อาโออิ`, `せな` = `เซนะ`, `なつき` = `นัตสึกิ`) หรือ Romaji ให้สม่ำเสมอ ห้ามแปลชื่อเฉพาะตรงตัว\n"
             "- หากต้นฉบับ `src` มีอักษรญี่ปุ่น OCR เพี้ยนเล็กน้อย หรือ `draft` ขาดหายกลางประโยค ให้ดูบริบทช่องก่อนหน้าแล้วแปลให้ครบสมบูรณ์\n"
             "- เกลา `sum` (บริบทของฉาก) ของแต่ละหน้าในชุดนี้ให้สั้น กระชับ เป็นภาษาไทยสะอาดตาด้วย"
@@ -1273,11 +1273,26 @@ async def _polish_manga_translations_gemma_async(
     updated_bubbles = 0
     still_broken: list[dict] = []
 
+    _TH_FEMALE_PARTICLE_RE = re.compile(r'(?:ค่ะ|นะคะ|นะค่ะ|คะ(?=[\s!?.~"\x27]|$))')
+    _TH_MALE_PARTICLE_RE = re.compile(r"(?:นะครับ|ครับ|คร้าบ)")
+
     for g_idx, b in enumerate(flat_bubbles):
         src_txt = b.get("source_text") or ""
+        draft_vis = b.get("_raw_translated_text") or b.get("translated_text") or ""
+        spk_l = (b.get("speaker_or_note") or "").lower()
         cand_raw = bubble_map.get(g_idx)
         if cand_raw and _is_valid_target_script(cand_raw, src_txt, target_lang_name):
-            b["translated_text"] = _sanitize_text_for_manga_font(cand_raw)
+            polished_txt = _sanitize_text_for_manga_font(cand_raw)
+            # v17.18: Deterministic Thai gender-particle guardrail!
+            # Prevents text-only Stage 2 proofreader from flipping a visually female speaker's
+            # ending (`ค่ะ`/`คะ`/`นะคะ`) into male `ครับ` (e.g. Page 6 `#3 Clerk: คะ... ค่ะ -> คะ... ครับ`)!
+            if target_lang_name.lower() == "thai" and _TH_MALE_PARTICLE_RE.search(polished_txt):
+                is_explicit_male = any(tok in spk_l for tok in ("(male)", "ชาย", "master", "owner", "father", "dad", "brother", "boy", "man", "uncle", "sensei"))
+                is_explicit_female = any(tok in spk_l for tok in ("(female)", "หญิง", "girl", "woman", "sister", "mother", "mom", "maid"))
+                draft_was_female = bool(_TH_FEMALE_PARTICLE_RE.search(draft_vis)) and not bool(_TH_MALE_PARTICLE_RE.search(draft_vis))
+                if is_explicit_female or (draft_was_female and not is_explicit_male):
+                    polished_txt = polished_txt.replace("นะครับ", "นะคะ").replace("คร้าบ", "ค่า").replace("ครับ", "ค่ะ")
+            b["translated_text"] = polished_txt
             updated_bubbles += 1
         else:
             b["translated_text"] = _sanitize_text_for_manga_font(b.get("translated_text") or "")
@@ -1417,7 +1432,11 @@ def _normalize_and_validate_bubbles(
 
         raw_bid = item.get("bubble_id")
         bubble_id = None
-        if raw_bid is not None and not is_sfx:
+        # v17.18: If Gemini explicitly set should_translate != False AND anchored a valid CV bubble_id
+        # with real translated text (e.g. Page 2 `#6 まずっ -> แย่แล้ว` mistakenly tagged `SFX`),
+        # preserve `bubble_id` so it renders cleanly instead of becoming an unrendered ghost line!
+        has_hiragana_or_kanji = bool(_HIRAGANA_OR_KANJI_REGEX.search(src_txt))
+        if raw_bid is not None and ((not is_sfx) or (flag_val is not False and bool(tr_txt))):
             try:
                 bid_int = int(raw_bid)
                 if bid_int >= 1:
@@ -1432,7 +1451,7 @@ def _normalize_and_validate_bubbles(
             or item.get("bounding_box")
             or item.get("box")
         )
-        norm_box = None if is_sfx else _extract_norm_box_2d(raw_box)
+        norm_box = None if (is_sfx and not (flag_val is not False and has_hiragana_or_kanji and bool(tr_txt))) else _extract_norm_box_2d(raw_box)
 
         entry = {
             "id": item.get("id", idx),
@@ -1945,8 +1964,10 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
   - Identify the actual character speaking each bubble visually (follow the tail; never copy one character's name onto every bubble).
+  - For generic/unnamed roles (e.g. Clerk, Store Owner, Student, Guard, Customer), ALWAYS tag their visually observed gender in `speaker_or_note` — e.g. `Clerk (female)`, `Store Owner (male)`, `Student (female)` — so downstream text proofreading NEVER flips their gender particle!
+  - Spoken exclamations, mumbles, and whispers (`まずっ`, `くっ`, `あっ`, `ハァ…`, `ありゃ`) are DIALOGUE — attribute them to the speaking character (NEVER label spoken words as `SFX`).
   - Keep character names, titles/ranks, and faction names consistent across all pages using accurate Japanese phonetics.
-  - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
+  - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female clerks, subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
   - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
 4. Return ONLY valid JSON matching this exact structure for all {num_pages} page(s) (write `summary` in {target_lang_name}):
@@ -2235,7 +2256,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
-  - Identify the actual speaker visually; keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics (e.g. `あおい` -> `อาโออิ`, `せな` -> `เซนะ`) or Romaji — NEVER translate Japanese proper names literally; match Thai/English tone to visual gender (never use male Thai `ครับ`/`ผม` for female characters/guards).
+  - Identify the actual speaker visually; for generic/unnamed roles, ALWAYS tag visually observed gender in `speaker_or_note` (e.g. `Clerk (female)`, `Store Owner (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics; match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{

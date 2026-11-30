@@ -708,7 +708,7 @@ def _fit_text_binary_search(
 
 
 # ==============================================================================
-# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v28)
+# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v30)
 # ==============================================================================
 def _fast_dilate_mask_cv2(mask_u8: "np.ndarray", kernel_half: int = 3) -> "np.ndarray":
     wh, ww = mask_u8.shape
@@ -1843,6 +1843,65 @@ def _clean_direct_on_art_box_cv2(
                         new_x2_l = max(new_x2_l, min(r_wall, gcx + gcw + 5))
                         chg_h = True
             if not chg_h:
+                break
+        raw_x1 = hx1 + new_x1_l
+        raw_x2 = hx1 + new_x2_l
+        bw = raw_x2 - raw_x1
+    elif (not has_cv_bubbles) and (not use_white_text):
+        # v30: Horizontal stroke-continuation snap for 0-CV cover/CG hollow display titles
+        # (e.g. Page 1 `重く、沈む` when Gemini's box_2d clips the left or right edge of big display kanji!).
+        # Absorbs dark achromatic strokes that cross raw_x1/raw_x2 or sit immediately adjacent within
+        # the title column, while rejecting wide horizontal window bars and distant artwork!
+        max_lr_cg = min(max(44, int(bw * 0.55)), int(width * 0.12))
+        hx1 = max(0, raw_x1 - max_lr_cg)
+        hx2 = min(width, raw_x2 + max_lr_cg)
+        hy1 = max(0, raw_y1 - 4)
+        hy2 = min(height, raw_y2 + 4)
+        st_bgr = img_bgr[hy1:hy2, hx1:hx2]
+        st_g = base_gray[hy1:hy2, hx1:hx2]
+        st_ch = st_bgr.max(axis=2) - st_bgr.min(axis=2)
+        sw_cg, sh_cg = hx2 - hx1, hy2 - hy1
+        rx1_l, rx2_l = raw_x1 - hx1, raw_x2 - hx1
+        dk_cg_thr = min(100.0, max(75.0, p50 - 30.0))
+        dk_cg = np.where((st_g <= dk_cg_thr) & (st_ch <= 42), np.uint8(255), np.uint8(0))
+        # Dilate slightly (3x3) so hairline-broken strokes inside a single display kanji stay grouped
+        dk_cg_d = cv2.dilate(dk_cg, _CV2_K3, iterations=1)
+        n_cgc, _, st_cgc, _ = cv2.connectedComponentsWithStats(dk_cg_d, connectivity=8)
+        new_x1_l, new_x2_l = rx1_l, rx2_l
+        max_cg_gap = max(14, min(int(width * 0.030), 36))
+        max_cg_w = max(90, int(width * 0.22))
+        max_cg_h = max(120, int(height * 0.22))
+        for _ in range(2):
+            chg_cg = False
+            for ck in range(1, n_cgc):
+                ccx = int(st_cgc[ck, cv2.CC_STAT_LEFT])
+                ccy = int(st_cgc[ck, cv2.CC_STAT_TOP])
+                ccw = int(st_cgc[ck, cv2.CC_STAT_WIDTH])
+                cch = int(st_cgc[ck, cv2.CC_STAT_HEIGHT])
+                cca = int(st_cgc[ck, cv2.CC_STAT_AREA])
+                # Skip tiny noise, wide straight window bars, or huge background character silhouettes
+                if cca < 35 or (ccw > int(sw_cg * 0.85) and cch < 28) or ccw > max_cg_w or cch > max_cg_h:
+                    continue
+                # Never absorb a component that touches the outer search edge (likely background art/window frame!)
+                if ccx <= 1 or (ccx + ccw) >= (sw_cg - 1):
+                    continue
+                # Right continuation: crosses new_x2_l OR sits within max_cg_gap right of a dark stroke inside box
+                crosses_r = (ccx < new_x2_l) and ((ccx + ccw) > new_x2_l)
+                near_r = (ccx >= new_x2_l) and ((ccx - new_x2_l) <= max_cg_gap) and (
+                    np.count_nonzero(dk_cg[max(0, ccy - 18) : min(sh_cg, ccy + cch + 18), max(0, new_x2_l - max_cg_gap * 2) : new_x2_l]) >= 30
+                )
+                if crosses_r or near_r:
+                    new_x2_l = max(new_x2_l, min(sw_cg, ccx + ccw + 6))
+                    chg_cg = True
+                # Left continuation: crosses new_x1_l OR sits within max_cg_gap left of a dark stroke inside box
+                crosses_l = (ccx < new_x1_l) and ((ccx + ccw) > new_x1_l)
+                near_l = ((ccx + ccw) <= new_x1_l) and ((new_x1_l - (ccx + ccw)) <= max_cg_gap) and (
+                    np.count_nonzero(dk_cg[max(0, ccy - 18) : min(sh_cg, ccy + cch + 18), new_x1_l : min(sw_cg, new_x1_l + max_cg_gap * 2)]) >= 30
+                )
+                if crosses_l or near_l:
+                    new_x1_l = min(new_x1_l, max(0, ccx - 6))
+                    chg_cg = True
+            if not chg_cg:
                 break
         raw_x1 = hx1 + new_x1_l
         raw_x2 = hx1 + new_x2_l
