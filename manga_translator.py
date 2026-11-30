@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.15"
+MANGA_TRANSLATOR_VERSION = "v17.16"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -580,7 +580,10 @@ def _dedupe_hallucinated_page_bubbles(
             gly = int(c.get("glyph_count") or 0)
             rf = float(c.get("rect_fill") or 0.0)
             sol = float(c.get("solidity") or 0.0)
-            return (gly < 6) or (rf < 0.72) or (sol < 0.88)
+            # A bubble with >= 8 crisp glyphs in a separate panel is real dialogue, never a face hallucination!
+            if gly >= 8:
+                return False
+            return (gly < 6) or (rf < 0.65) or (sol < 0.84)
 
         for src_key, idxs in groups.items():
             if len(idxs) <= 1:
@@ -1787,7 +1790,7 @@ async def _invoke_manga_batch_single_model(
                 )
                 continue
 
-        if status == 503 and attempt == 0 and elapsed < 6.0 and (max_wall_budget - (time.monotonic() - wall_start)) > 25.0:
+        if status == 503 and attempt == 0 and elapsed < 12.0 and (max_wall_budget - (time.monotonic() - wall_start)) > 25.0:
             api_log(
                 f"{label_prefix} [req={req_id}] RESPONSE -> model={model_id} fast HTTP 503 ({elapsed:.2f}s); retrying once in 1.5s"
             )

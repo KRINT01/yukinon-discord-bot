@@ -31,6 +31,7 @@ from manga_cv_detect import (
     _close_rim_bays_cv2,
     _collect_margin_labels_cv2,
     _extract_and_filter_white_components_cv2,
+    _recover_tiny_exclamation_ovals_cv2,
     _recover_gutter_merged_white_bubbles_cv2,
     _recover_border_gapped_narration_boxes_cv2,
     _detect_uncovered_flash_and_open_text_cv2,
@@ -1033,7 +1034,7 @@ def _refine_cv_bubble_mask_locally_cv2(
         )
         return x1, y1, x2, y2, m_full, orig_fill
 
-    if bool(cv_obj.get("is_dark")) or bool(cv_obj.get("is_pastel")) or bw < 16 or bh < 14 or orig_mask_np is None:
+    if bool(cv_obj.get("is_dark")) or bool(cv_obj.get("is_pastel")) or bool(cv_obj.get("is_border_gapped")) or bw < 16 or bh < 14 or orig_mask_np is None:
         return _fallback_orig()
 
     pad_x = min(int(width * 0.12), max(24, int(bw * 0.35)))
@@ -1422,7 +1423,10 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         if not np.any(safe_core):
             safe_core = mask_full
     else:
-        safe_core = cv2.erode(mask_full, _CV2_K3, iterations=1)
+        erode_k = _CV2_K5 if bool(cv_obj.get("is_border_gapped")) else _CV2_K3
+        safe_core = cv2.erode(mask_full, erode_k, iterations=1)
+        if not np.any(safe_core):
+            safe_core = cv2.erode(mask_full, _CV2_K3, iterations=1)
         if not np.any(safe_core):
             safe_core = mask_full
 
@@ -1581,7 +1585,7 @@ def _clean_direct_on_art_box_cv2(
                 hrcnt = max(1, int(np.count_nonzero(hring)))
                 if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.18:
                     halo_glyphs += 1
-        if halo_glyphs < 2:
+        if halo_glyphs < 3:
             return None
         verified_white_halo = True
 
@@ -1851,7 +1855,20 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
     bg_bgr = _sample_light_bg_bgr_cv2(img_bgr, base_gray, raw_x1, raw_y1, raw_x2, raw_y2)
     s_bgr[erase_bool] = bg_bgr
     stroke_rgb = (bg_bgr[2], bg_bgr[1], bg_bgr[0])
-    return raw_x1, raw_y1, raw_x2, raw_y2, (15, 15, 15), stroke_rgb, (raw_x1, raw_y1, raw_x2, raw_y2)
+    # v25: If LLM box_2d spilled past the rim of a small/medium white oval (white_ratio < 0.72),
+    # snap text placement to the largest inscribed rect of the actual cleaned white oval!
+    tx1, ty1, tx2, ty2 = raw_x1, raw_y1, raw_x2, raw_y2
+    if white_ratio < 0.72:
+        w_clean = np.where((w_seed > 0) | erase_bool, np.uint8(255), np.uint8(0))
+        w_filled = _fill_mask_holes_cv2(w_clean)
+        w_in = cv2.erode(w_filled, _CV2_K3, iterations=1)
+        inscribed_c3 = _largest_inscribed_rect_in_mask_cv2(w_in if np.any(w_in) else w_filled)
+        if inscribed_c3 is not None:
+            ix1, iy1, ix2, iy2 = inscribed_c3
+            if (ix2 - ix1) >= max(16, int(bw * 0.42)) and (iy2 - iy1) >= max(16, int(bh * 0.42)):
+                tx1, ty1 = wx1 + ix1 + 1, wy1 + iy1 + 1
+                tx2, ty2 = wx1 + ix2 - 1, wy1 + iy2 - 1
+    return tx1, ty1, tx2, ty2, (15, 15, 15), stroke_rgb, (tx1, ty1, tx2, ty2)
 
 
 def _render_translated_manga_image_cv2_sync(
