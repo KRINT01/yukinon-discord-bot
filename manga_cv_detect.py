@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v27"
+MANGA_CV_RENDER_VERSION = "v28"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1059,6 +1059,158 @@ def _detect_uncovered_flash_and_open_text_cv2(
     return found
 
 
+def _detect_uncovered_white_halo_whispers_cv2(
+    vis_gray: "np.ndarray",
+    vis_chroma: "np.ndarray",
+    already_covered: "np.ndarray",
+    existing_detected: list[dict],
+) -> list[dict]:
+    """
+    Pass A5b (v28 — Uncovered White-Halo Outlined Whisper & Caption Recovery):
+    Runs strictly on UNCOVERED non-white panel regions of manga pages that already have classic
+    enclosed bubbles, locking borderless white-outlined side-whispers and narrations
+    (e.g. `まずっ`, `ゲヘナの…？`, `ハァ…`, `あとで先生に報告だ。`, `セリカちゃんの言った通りになったなぁ。`)
+    directly to pixel-exact SoM CV badges so vision models never drift `box_2d` onto nearby
+    shoulders/hair or drop narrow single-column whispers.
+    Uses local-contrast `medianBlur(21)` white-halo detection (`vg >= 182 & vc <= 32 & vg >= loc_bg + 22`)
+    paired with crisp dark achromatic text cores (`vg <= 125 & vc <= 34 & vg <= loc_bg - 6`,
+    `w_in >= 0.37`, `g_min <= 75`), panel-border barriers, and `>= 3` glyphs (`>= 2` substantial CCs).
+    """
+    vh, vw = vis_gray.shape[:2]
+    cov_vis = (
+        cv2.dilate(
+            cv2.resize(already_covered, (vw, vh), interpolation=cv2.INTER_NEAREST),
+            _CV2_K7,
+            iterations=1,
+        )
+        if np.any(already_covered)
+        else np.zeros((vh, vw), dtype=np.uint8)
+    )
+    for d in existing_detected:
+        y1n, x1n, y2n, x2n = d["bbox_norm"]
+        cov_vis[
+            max(0, int(y1n * vh / 1000.0) - 4) : min(vh, int(y2n * vh / 1000.0) + 4),
+            max(0, int(x1n * vw / 1000.0) - 4) : min(vw, int(x2n * vw / 1000.0) + 4),
+        ] = 255
+
+    # Panel border barrier so whisper clusters never cross black panel frames
+    p_dk = np.where((vis_gray <= 85) & (vis_chroma <= 25), np.uint8(255), np.uint8(0))
+    p_h = cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8))
+    p_v = cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8))
+    p_bar = cv2.dilate(p_h | p_v, _CV2_K3, iterations=1)
+    del p_dk, p_h, p_v
+
+    loc_bg = cv2.medianBlur(vis_gray, 21)
+    halo_px = (
+        (vis_gray >= 182)
+        & (vis_chroma <= 32)
+        & (vis_gray.astype(np.int16) >= loc_bg.astype(np.int16) + 22)
+    )
+    dk_px = (
+        (vis_gray <= 125)
+        & (vis_chroma <= 34)
+        & (vis_gray.astype(np.int16) <= loc_bg.astype(np.int16) - 6)
+    )
+    if not np.any(halo_px) or not np.any(dk_px):
+        return []
+
+    cand = np.where(
+        dk_px & (cv2.dilate(halo_px.astype(np.uint8), _CV2_K5, iterations=1) > 0) & (cov_vis == 0) & (p_bar == 0),
+        np.uint8(255),
+        np.uint8(0),
+    )
+    if not np.any(cand):
+        return []
+
+    n_cc, lbls, st, _ = cv2.connectedComponentsWithStats(cand, connectivity=8)
+    if n_cc <= 1:
+        return []
+
+    gly_m = np.zeros((vh, vw), dtype=np.uint8)
+    for k in range(1, n_cc):
+        x1 = int(st[k, cv2.CC_STAT_LEFT])
+        y1 = int(st[k, cv2.CC_STAT_TOP])
+        gw = int(st[k, cv2.CC_STAT_WIDTH])
+        gh = int(st[k, cv2.CC_STAT_HEIGHT])
+        ga = int(st[k, cv2.CC_STAT_AREA])
+        if not (2 <= gw <= 28 and 2 <= gh <= 28 and 3 <= ga <= 260):
+            continue
+        if (max(gw, gh) / float(max(1, min(gw, gh)))) > 4.2 and min(gw, gh) <= 2:
+            continue
+        px1, py1 = max(0, x1 - 4), max(0, y1 - 4)
+        px2, py2 = min(vw, x1 + gw + 4), min(vh, y1 + gh + 4)
+        sc = (lbls[py1:py2, px1:px2] == k).astype(np.uint8)
+        r_in = cv2.dilate(sc, _CV2_K5, iterations=1) - sc
+        rc = float(max(1, int(np.count_nonzero(r_in))))
+        w_in = int(np.count_nonzero((r_in > 0) & halo_px[py1:py2, px1:px2])) / rc
+        g_min = int(vis_gray[py1:py2, px1:px2][sc > 0].min())
+        if (w_in >= 0.37 and g_min <= 75) or (w_in >= 0.46 and ga <= 8 and g_min <= 105):
+            gly_m[py1:py2, px1:px2][sc > 0] = 255
+
+    if not np.any(gly_m):
+        return []
+
+    k_grp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 25))
+    grp = cv2.dilate(gly_m, k_grp, iterations=1)
+    grp[p_bar > 0] = 0
+    grp[cov_vis > 0] = 0
+
+    gn, gl, gst, _ = cv2.connectedComponentsWithStats(grp, connectivity=8)
+    found: list[dict] = []
+    for k in range(1, gn):
+        gx1 = int(gst[k, cv2.CC_STAT_LEFT])
+        gy1 = int(gst[k, cv2.CC_STAT_TOP])
+        gw = int(gst[k, cv2.CC_STAT_WIDTH])
+        gh = int(gst[k, cv2.CC_STAT_HEIGHT])
+        sub_g = gly_m[gy1 : gy1 + gh, gx1 : gx1 + gw] & ((gl[gy1 : gy1 + gh, gx1 : gx1 + gw] == k).astype(np.uint8) * 255)
+        n_sg, _, st_sg, _ = cv2.connectedComponentsWithStats(sub_g, connectivity=8)
+        ng = n_sg - 1
+        if ng < 3:
+            continue
+        big_g = sum(1 for j in range(1, n_sg) if int(st_sg[j, cv2.CC_STAT_AREA]) >= 10)
+        if big_g < 2:
+            continue
+
+        ys, xs = np.nonzero(sub_g)
+        if ys.size == 0:
+            continue
+        tx1 = max(0, gx1 + int(xs.min()) - 7)
+        ty1 = max(0, gy1 + int(ys.min()) - 7)
+        tx2 = min(vw, gx1 + int(xs.max()) + 8)
+        ty2 = min(vh, gy1 + int(ys.max()) + 8)
+        tw, th = tx2 - tx1, ty2 - ty1
+        if tw < 14 or th < 14 or (tw * th) > int(vw * vh * 0.08):
+            continue
+        if float(np.count_nonzero(cov_vis[ty1:ty2, tx1:tx2])) / float(max(1, tw * th)) >= 0.20:
+            continue
+        gfill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
+        if gfill < 0.035:
+            continue
+
+        ms_w = max(8, min(96, tw // 2))
+        ms_h = max(8, min(96, th // 2))
+        mask_np = np.full((ms_h, ms_w), 255, dtype=np.uint8)
+        bbox_norm = [
+            int(round((ty1 / float(vh)) * 1000.0)),
+            int(round((tx1 / float(vw)) * 1000.0)),
+            int(round((ty2 / float(vh)) * 1000.0)),
+            int(round((tx2 / float(vw)) * 1000.0)),
+        ]
+        found.append({
+            "bbox_norm": bbox_norm,
+            "mask_np": mask_np,
+            "rect_fill": 0.92,
+            "solidity": 0.96,
+            "glyph_count": int(ng),
+            "is_dark": False,
+            "is_pastel": False,
+            "is_outlined_text": True,
+            "is_halo_whisper": True,
+        })
+
+    return found
+
+
 def _extract_bw_soft_shaded_bubbles_cv2(
     small_gray: "np.ndarray",
     vis_gray: "np.ndarray",
@@ -2018,6 +2170,14 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                 vis_gray,
                 vis_chroma,
                 already_covered,
+            )
+        )
+        detected.extend(
+            _detect_uncovered_white_halo_whispers_cv2(
+                vis_gray,
+                vis_chroma,
+                already_covered,
+                detected,
             )
         )
     elif (not detected) or (page_is_color and not has_classic_bubble):

@@ -35,6 +35,7 @@ from manga_cv_detect import (
     _recover_gutter_merged_white_bubbles_cv2,
     _recover_border_gapped_narration_boxes_cv2,
     _detect_uncovered_flash_and_open_text_cv2,
+    _detect_uncovered_white_halo_whispers_cv2,
     _extract_bw_soft_shaded_bubbles_cv2,
     _detect_colored_ui_banners_cv2,
     _detect_pastel_table_labels_cv2,
@@ -707,7 +708,7 @@ def _fit_text_binary_search(
 
 
 # ==============================================================================
-# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v27)
+# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v28)
 # ==============================================================================
 def _fast_dilate_mask_cv2(mask_u8: "np.ndarray", kernel_half: int = 3) -> "np.ndarray":
     wh, ww = mask_u8.shape
@@ -1199,7 +1200,11 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
     y1 = max(0, int((ymin / 1000.0) * height))
     x2 = min(width, int((xmax / 1000.0) * width))
     y2 = min(height, int((ymax / 1000.0) * height))
-    if (x2 - x1) < 16 or (y2 - y1) < 12:
+    is_halo_whisper = bool(cv_obj.get("is_halo_whisper"))
+    if is_halo_whisper:
+        if (x2 - x1) < 8 or (y2 - y1) < 8:
+            return []
+    elif (x2 - x1) < 16 or (y2 - y1) < 12:
         return []
 
     is_dark = bool(cv_obj.get("is_dark"))
@@ -1361,28 +1366,64 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             sub_bgr = img_bgr[ey1:ey2, ex1:ex2]
             sub_g = base_gray[ey1:ey2, ex1:ex2]
             sub_ch = sub_bgr.max(axis=2) - sub_bgr.min(axis=2)
+            in_sub = np.zeros((ebh, ebw), dtype=bool)
+            in_sub[y1 - ey1 : y2 - ey1, x1 - ex1 : x2 - ex1] = True
 
-            is_very_dark_bg = float(np.percentile(sub_g, 25)) < 55.0
-            w_thr_e = 165 if is_very_dark_bg else 218
-            wp = (sub_g >= w_thr_e) & (sub_ch <= 36)
-            da = (sub_g <= 158)
-            w_near_d = wp & (cv2.dilate(da.astype(np.uint8), _CV2_K7, iterations=1) > 0)
-            d_near_w = da & (cv2.dilate(wp.astype(np.uint8), _CV2_K7, iterations=1) > 0)
-            erase_u8 = cv2.dilate(np.where(w_near_d | d_near_w, np.uint8(255), np.uint8(0)), _CV2_K5, iterations=1)
-            erase_u8 = cv2.morphologyEx(erase_u8, cv2.MORPH_CLOSE, _CV2_K5)
-            erase_bool = erase_u8 > 0
+            p50_e = float(np.median(sub_g_raw))
+            is_very_dark_bg = float(np.percentile(sub_g_raw, 25)) < 55.0
+            is_hi_e = max(width, height) > 1400
+            k_e = _CV2_K7 if is_hi_e else _CV2_K5
+
+            if is_halo_whisper:
+                # v28: Adaptive chroma-safe white-halo stroke-only erasure for Pass A5b whispers
+                # (keeps colored polka dots, hair, and panel borders 100% untouched!)
+                w_thr_e = 165.0 if is_very_dark_bg else min(215.0, max(175.0, p50_e + 28.0))
+                d_thr_e = min(120.0, max(85.0, p50_e - 12.0))
+                wp = in_sub & (sub_g >= w_thr_e) & (sub_ch <= 38)
+                da = in_sub & (sub_g <= d_thr_e) & (sub_ch <= 46)
+                dk_cand = np.where(da & (cv2.dilate(wp.astype(np.uint8), k_e, iterations=1) > 0), np.uint8(255), np.uint8(0))
+                n_wc, wl, wst, _ = cv2.connectedComponentsWithStats(dk_cand, connectivity=8)
+                max_wg = max(46, int(max(width, height) * 0.048))
+                max_wc = max(32, int(width * 0.040))
+                dk_seed = np.zeros_like(dk_cand)
+                for wk in range(1, n_wc):
+                    wgw, wgh, wga = int(wst[wk, cv2.CC_STAT_WIDTH]), int(wst[wk, cv2.CC_STAT_HEIGHT]), int(wst[wk, cv2.CC_STAT_AREA])
+                    is_g = (2 <= wgw <= max_wg and 2 <= wgh <= max_wg)
+                    is_cur = (3 <= wgw <= max_wc and wgh <= int(bh_c * 0.96) and wgh >= int(wgw * 1.8))
+                    if (is_g or is_cur) and wga >= 4:
+                        dk_seed[wl == wk] = 255
+                dk_cl = cv2.morphologyEx(dk_seed, cv2.MORPH_CLOSE, k_e)
+                dk_fl = _fill_mask_holes_cv2(dk_cl)
+                h_int = (dk_fl > 0) & (dk_cl == 0) & (sub_g >= 180) & (sub_ch <= 40)
+                w_rim = wp & (cv2.dilate(dk_seed, k_e, iterations=1) > 0)
+                erase_u8 = cv2.dilate(
+                    np.where((dk_seed > 0) | h_int | w_rim, np.uint8(255), np.uint8(0)),
+                    _CV2_K5,
+                    iterations=1,
+                )
+                erase_bool = (erase_u8 > 0) & in_sub
+            else:
+                w_thr_e = 165 if is_very_dark_bg else 218
+                wp = (sub_g >= w_thr_e) & (sub_ch <= 36)
+                da = (sub_g <= 158)
+                w_near_d = wp & (cv2.dilate(da.astype(np.uint8), _CV2_K7, iterations=1) > 0)
+                d_near_w = da & (cv2.dilate(wp.astype(np.uint8), _CV2_K7, iterations=1) > 0)
+                erase_u8 = cv2.dilate(np.where(w_near_d | d_near_w, np.uint8(255), np.uint8(0)), _CV2_K5, iterations=1)
+                erase_u8 = cv2.morphologyEx(erase_u8, cv2.MORPH_CLOSE, _CV2_K5)
+                erase_bool = erase_u8 > 0
 
             if np.any(erase_bool):
-                inp_scale = min(0.5, 220.0 / float(max(ebw, ebh)))
+                inp_m = np.where(erase_bool, np.uint8(255), np.uint8(0))
+                inp_scale = min(0.5, 420.0 / float(max(ebw, ebh)))
                 if ebw >= 40 and ebh >= 40 and inp_scale < 1.0:
                     iw, ih = max(16, int(round(ebw * inp_scale))), max(16, int(round(ebh * inp_scale)))
                     sm_bgr = cv2.resize(sub_bgr, (iw, ih), interpolation=cv2.INTER_AREA)
-                    sm_m = np.where(cv2.resize(erase_u8, (iw, ih), interpolation=cv2.INTER_LINEAR) >= 32, np.uint8(255), np.uint8(0))
+                    sm_m = np.where(cv2.resize(inp_m, (iw, ih), interpolation=cv2.INTER_LINEAR) >= 32, np.uint8(255), np.uint8(0))
                     sm_inp = cv2.inpaint(sm_bgr, sm_m, 4, cv2.INPAINT_TELEA)
                     full_inp = cv2.resize(sm_inp, (ebw, ebh), interpolation=cv2.INTER_LINEAR)
                     sub_bgr[erase_bool] = full_inp[erase_bool]
                 else:
-                    full_inp = cv2.inpaint(sub_bgr, erase_u8, 4, cv2.INPAINT_TELEA)
+                    full_inp = cv2.inpaint(sub_bgr, inp_m, 4, cv2.INPAINT_TELEA)
                     sub_bgr[erase_bool] = full_inp[erase_bool]
 
             bg_after = img_bgr[y1:y2, x1:x2]
@@ -1394,19 +1435,39 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                 fg_rgb = (15, 15, 15)
                 stroke_rgb = (250, 250, 250)
 
-        # Widen horizontally on vertical JP columns ONLY when no artwork was trimmed;
+        # Widen horizontally on vertical JP columns (clamped strictly inside black panel borders!);
         # for radial flash bubbles, keep widening compact so text stays cleanly inside the white center!
         box_was_trimmed = (safe_tx1, safe_ty1, safe_tx2, safe_ty2) != (x1, y1, x2, y2)
+        tx1, ty1, tx2, ty2 = safe_tx1, safe_ty1, safe_tx2, safe_ty2
         if (not box_was_trimmed) and bh_c > int(bw_c * 1.15):
             if is_flash_open:
                 extra_x = min(10, max(4, int(bw_c * 0.12)))
+                tx1 = max(4, tx1 - extra_x)
+                tx2 = min(width - 4, tx2 + extra_x)
             else:
-                extra_x = min(28, max(16, int(bw_c * 0.28)))
-            tx1 = max(4, safe_tx1 - extra_x)
-            tx2 = min(width - 4, safe_tx2 + extra_x)
-        else:
-            tx1, tx2 = safe_tx1, safe_tx2
-        hb = (tx1, safe_ty1, tx2, safe_ty2)
+                extra_x = max(14, min(32, max(int(bw_c * 0.35), (max(56, int(width * 0.068)) - bw_c) // 2)))
+                l_lim = max(4, tx1 - extra_x)
+                r_lim = min(width - 4, tx2 + extra_x)
+                row_strip = base_gray[ty1:ty2, l_lim:r_lim]
+                if row_strip.size > 0:
+                    col_dk = (row_strip < 75).mean(axis=0)
+                    lx_rel = tx1 - l_lim
+                    for xx in range(lx_rel - 1, -1, -1):
+                        if col_dk[xx] >= 0.68:
+                            l_lim = l_lim + xx + 3
+                            break
+                    rx_rel = tx2 - (tx1 - lx_rel)
+                    if rx_rel < col_dk.size:
+                        for xx in range(rx_rel, col_dk.size):
+                            if col_dk[xx] >= 0.68:
+                                r_lim = (tx1 - lx_rel) + xx - 3
+                                break
+                if r_lim > l_lim + bw_c:
+                    tx1, tx2 = l_lim, r_lim
+        elif is_halo_whisper and bh_c < max(26, int(height * 0.028)) and bw_c >= int(bh_c * 1.2):
+            extra_y = max(4, (max(28, int(height * 0.030)) - bh_c) // 2)
+            ty1, ty2 = max(4, ty1 - extra_y), min(height - 4, ty2 + extra_y)
+        hb = (tx1, ty1, tx2, ty2)
         return [[hb[0], hb[1], hb[2], hb[3], fg_rgb, stroke_rgb, trans_text, hb]]
 
     rx1, ry1, rx2, ry2, mask_full, rect_fill = _refine_cv_bubble_mask_locally_cv2(
@@ -1590,7 +1651,7 @@ def _clean_direct_on_art_box_cv2(
                 sc_m = (h_lbls[p_y1:p_y2, p_x1:p_x2] == hk).astype(np.uint8)
                 hring = cv2.dilate(sc_m, halo_k, iterations=1) - sc_m
                 hrcnt = max(1, int(np.count_nonzero(hring)))
-                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.18:
+                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.36:
                     halo_glyphs += 1
         if halo_glyphs < 3:
             return None
