@@ -707,7 +707,7 @@ def _fit_text_binary_search(
 
 
 # ==============================================================================
-# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v24)
+# STAGE 3A: VECTORIZED OPENCV + NUMPY RENDER MASKING & FULL-RES TYPESETTER (v26)
 # ==============================================================================
 def _fast_dilate_mask_cv2(mask_u8: "np.ndarray", kernel_half: int = 3) -> "np.ndarray":
     wh, ww = mask_u8.shape
@@ -1034,7 +1034,7 @@ def _refine_cv_bubble_mask_locally_cv2(
         )
         return x1, y1, x2, y2, m_full, orig_fill
 
-    if bool(cv_obj.get("is_dark")) or bool(cv_obj.get("is_pastel")) or bool(cv_obj.get("is_border_gapped")) or bw < 16 or bh < 14 or orig_mask_np is None:
+    if bool(cv_obj.get("is_dark")) or bool(cv_obj.get("is_pastel")) or bw < 16 or bh < 14 or orig_mask_np is None:
         return _fallback_orig()
 
     pad_x = min(int(width * 0.12), max(24, int(bw * 0.35)))
@@ -1423,10 +1423,7 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         if not np.any(safe_core):
             safe_core = mask_full
     else:
-        erode_k = _CV2_K5 if bool(cv_obj.get("is_border_gapped")) else _CV2_K3
-        safe_core = cv2.erode(mask_full, erode_k, iterations=1)
-        if not np.any(safe_core):
-            safe_core = cv2.erode(mask_full, _CV2_K3, iterations=1)
+        safe_core = cv2.erode(mask_full, _CV2_K3, iterations=1)
         if not np.any(safe_core):
             safe_core = mask_full
 
@@ -1635,7 +1632,74 @@ def _clean_direct_on_art_box_cv2(
         else:
             return None
 
-    pad = 6
+    # v26: Vertical edge-glyph continuation snap for clipped vertical outlined columns
+    # (catches clipped edge kanji like `む` on Page 1 or `中`/`ま` on Page 2 without crossing panel frames or off-axis SFX!)
+    is_hi_res_c4 = max(width, height) > 1400
+    if bh >= int(bw * 1.10) and (verified_white_halo or (not has_cv_bubbles)):
+        max_up = min(max(24, int(bh * 0.25)), int(height * 0.08))
+        max_dn = min(max(24, int(bh * 0.28)), int(height * 0.13))
+        sx1 = max(0, raw_x1 - max(3, int(bw * 0.05)))
+        sx2 = min(width, raw_x2 + max(3, int(bw * 0.05)))
+        sy1 = max(0, raw_y1 - max_up)
+        sy2 = min(height, raw_y2 + max_dn)
+        col_bgr = img_bgr[sy1:sy2, sx1:sx2]
+        col_g = base_gray[sy1:sy2, sx1:sx2]
+        col_ch = col_bgr.max(axis=2) - col_bgr.min(axis=2)
+        row_dk_frac = (col_g < 75).mean(axis=1)
+        hk_v = _CV2_K7 if is_hi_res_c4 else _CV2_K5
+        w_thr_v = min(215.0, max(175.0, p50 + 32.0))
+        d_thr_v = min(135.0, max(95.0, p50 - 15.0))
+        wp_v = (col_g >= w_thr_v) & (col_ch <= 38)
+        dp_v = (col_g <= d_thr_v) & (col_ch <= 42)
+        paired_v = (dp_v & (cv2.dilate(wp_v.astype(np.uint8), hk_v, iterations=1) > 0)) | (
+            wp_v & (cv2.dilate(dp_v.astype(np.uint8), hk_v, iterations=1) > 0)
+        )
+        n_pc, _, p_st, _ = cv2.connectedComponentsWithStats(paired_v.astype(np.uint8) * 255, connectivity=8)
+
+        ry1_loc, ry2_loc = raw_y1 - sy1, raw_y2 - sy1
+        top_wall = 0
+        for yy in range(ry1_loc - 1, -1, -1):
+            if row_dk_frac[yy] >= 0.72:
+                top_wall = yy + 3
+                break
+        bot_wall = sy2 - sy1
+        for yy in range(ry2_loc, sy2 - sy1):
+            if row_dk_frac[yy] >= 0.72:
+                bot_wall = yy - 3
+                break
+
+        col_w = sx2 - sx1
+        col_cx = col_w / 2.0
+        max_gap = max(14, min(int(bw * 0.36), int(height * 0.045)))
+        new_y1_loc, new_y2_loc = ry1_loc, ry2_loc
+        for _ in range(2):
+            changed_v = False
+            for pk in range(1, n_pc):
+                pcx = int(p_st[pk, cv2.CC_STAT_LEFT])
+                pcy = int(p_st[pk, cv2.CC_STAT_TOP])
+                pcw = int(p_st[pk, cv2.CC_STAT_WIDTH])
+                pch = int(p_st[pk, cv2.CC_STAT_HEIGHT])
+                pca = int(p_st[pk, cv2.CC_STAT_AREA])
+                if pca < 20 or pcw > int(col_w * 0.96) or pch > int(height * 0.11):
+                    continue
+                if pcy < top_wall or (pcy + pch) > bot_wall:
+                    continue
+                if abs((pcx + pcw / 2.0) - col_cx) > (col_w * 0.32):
+                    continue
+                if pcy < new_y1_loc and (0 <= (new_y1_loc - (pcy + pch)) <= max_gap or (pcy + pch) > new_y1_loc):
+                    new_y1_loc = min(new_y1_loc, max(top_wall, pcy - 4))
+                    changed_v = True
+                if (pcy + pch) > new_y2_loc and (0 <= (pcy - new_y2_loc) <= max_gap or pcy < new_y2_loc):
+                    new_y2_loc = max(new_y2_loc, min(bot_wall, pcy + pch + 4))
+                    changed_v = True
+            if not changed_v:
+                break
+
+        raw_y1 = sy1 + new_y1_loc
+        raw_y2 = sy1 + new_y2_loc
+        bh = raw_y2 - raw_y1
+
+    pad = 8
     wx1, wy1 = max(0, raw_x1 - pad), max(0, raw_y1 - pad)
     wx2, wy2 = min(width, raw_x2 + pad), min(height, raw_y2 + pad)
     ww, wh = wx2 - wx1, wy2 - wy1
@@ -1646,7 +1710,58 @@ def _clean_direct_on_art_box_cv2(
     in_box = np.zeros((wh, ww), dtype=bool)
     in_box[raw_y1 - wy1 : raw_y2 - wy1, raw_x1 - wx1 : raw_x2 - wx1] = True
 
-    if use_white_text:
+    # v26: Detect hollow / outlined dark-stroke display & whisper text (`重く、沈む`, `パトロール中`, `ハァ…`)
+    # so we erase ONLY the letter outlines + thin white rims/fills (zero blurry rectangular smear!)
+    k_h = _CV2_K7 if is_hi_res_c4 else _CV2_K5
+    dk_h_thr = min(115.0, max(85.0, p50 - 20.0))
+    wh_h_thr = min(220.0, max(175.0, p50 + 30.0))
+    dk_h = in_box & (w_g <= dk_h_thr) & (w_ch <= 48)
+    wh_h = in_box & (w_g >= wh_h_thr) & (w_ch <= 38)
+    if verified_white_halo:
+        dk_h_seed = np.where(dk_h & (cv2.dilate(wh_h.astype(np.uint8), k_h, iterations=1) > 0), np.uint8(255), np.uint8(0))
+    elif (not has_cv_bubbles) and (not use_white_text):
+        # On 0-CV cover/CG illustrations (e.g. `重く、沈む` over blue sky + wall), take ALL dark text strokes
+        # (excluding full-width straight window bars) even when the interior shows colored blue sky!
+        dk_raw_u8 = np.where(dk_h, np.uint8(255), np.uint8(0))
+        n_dkc, dk_lbls, dk_st, _ = cv2.connectedComponentsWithStats(dk_raw_u8, connectivity=8)
+        dk_h_seed = np.zeros_like(dk_raw_u8)
+        for dkk in range(1, n_dkc):
+            dgw = int(dk_st[dkk, cv2.CC_STAT_WIDTH])
+            dgh = int(dk_st[dkk, cv2.CC_STAT_HEIGHT])
+            dga = int(dk_st[dkk, cv2.CC_STAT_AREA])
+            if dgw > int(ww * 0.90) and dgh < 25:
+                continue
+            if dga >= 6:
+                dk_h_seed[dk_lbls == dkk] = 255
+    else:
+        dk_h_seed = np.where(dk_h & (cv2.dilate(wh_h.astype(np.uint8), k_h, iterations=1) > 0), np.uint8(255), np.uint8(0))
+
+    dk_h_closed = cv2.morphologyEx(dk_h_seed, cv2.MORPH_CLOSE, k_h)
+    dk_h_filled = _fill_mask_holes_cv2(dk_h_closed)
+    hollow_int = (dk_h_filled > 0) & (dk_h_closed == 0) & (w_g >= 180) & (w_ch <= 40)
+    is_hollow_outlined = (int(np.count_nonzero(dk_h_seed)) >= 40) and (
+        verified_white_halo or ((not has_cv_bubbles) and (not use_white_text)) or int(np.count_nonzero(hollow_int)) >= 30
+    )
+
+    if is_hollow_outlined:
+        wh_rim = wh_h & (cv2.dilate(dk_h_seed, k_h, iterations=1) > 0)
+        # On transparent-interior cover titles (`not has_cv_bubbles`), keep transparent sky/wall intact inside
+        # huge letters so TELEA inpaints crisp thin strokes instead of blurring huge enclosed sky pockets!
+        use_hollow_fill = hollow_int if verified_white_halo else np.zeros_like(hollow_int)
+        erase_u8 = cv2.dilate(
+            np.where((dk_h_seed > 0) | use_hollow_fill | wh_rim, np.uint8(255), np.uint8(0)),
+            _CV2_K5,
+            iterations=1,
+        )
+        if p50 < 145.0:
+            fg_rgb = (252, 252, 252)
+            stroke_rgb = (16, 16, 16)
+            use_white_text = True
+        else:
+            fg_rgb = (15, 15, 15)
+            stroke_rgb = (250, 250, 250)
+            use_white_text = False
+    elif use_white_text:
         if colored_text_mode:
             text_core = np.where(in_box & (w_g >= max(195.0, p50 + 52.0)), np.uint8(255), np.uint8(0))
         else:
@@ -1675,7 +1790,7 @@ def _clean_direct_on_art_box_cv2(
     erase_bool = (erase_u8 > 0) & in_box
     if np.any(erase_bool):
         inp_mask = np.where(erase_bool, np.uint8(255), np.uint8(0))
-        inp_scale = min(0.5, 220.0 / float(max(ww, wh)))
+        inp_scale = min(0.5, 420.0 / float(max(ww, wh)))
         if ww >= 40 and wh >= 40 and inp_scale < 1.0:
             iw, ih = max(16, int(round(ww * inp_scale))), max(16, int(round(wh * inp_scale)))
             sm_bgr = cv2.resize(w_bgr, (iw, ih), interpolation=cv2.INTER_AREA)
@@ -1689,7 +1804,7 @@ def _clean_direct_on_art_box_cv2(
 
     bg_after = w_bgr[raw_y1 - wy1 : raw_y2 - wy1, raw_x1 - wx1 : raw_x2 - wx1]
     bg_std_after = float(np.std(bg_after, axis=(0, 1)).mean())
-    if bg_std_after > 42.0:
+    if bg_std_after > 42.0 and (not is_hollow_outlined):
         scrim_col = (
             np.array([18, 18, 22], dtype=np.float32)
             if use_white_text
@@ -1779,7 +1894,11 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
         if light_ratio < 0.42 or ink_ratio < 0.010:
             return _fallback_case4()
         bg_std = float(np.std(sub_bgr_chk[light_bool], axis=0).mean())
-        if bg_std > 32.0:
+        # v26: On cover/CG pages (0 CV bubbles), require truly uniform pastel background & normal
+        # ink density so hollow display text over sky+wall (e.g. `重く、沈む`, bg_std=23.5, ink=0.28)
+        # routes to Case 4 stroke-only inpainting instead of smearing the whole box!
+        max_bg_std = 32.0 if has_cv_bubbles else 16.0
+        if bg_std > max_bg_std or ((not has_cv_bubbles) and ink_ratio > 0.16):
             return _fallback_case4()
 
         pad_x, pad_y = 6, 8

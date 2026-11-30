@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v25"
+MANGA_CV_RENDER_VERSION = "v26"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -487,46 +487,52 @@ def _recover_tiny_exclamation_ovals_cv2(
     already_covered: "np.ndarray",
 ) -> list[dict]:
     """
-    Pass A1b (v25 — Tiny Enclosed Exclamation Oval Recovery):
-    Recovers compact 1-2 character speech ovals (e.g. `ん？`, `くっ`, `あっ`, `はっ`) that fall
-    below Pass A1's standard `min_area_px` (~220px) and `glyph_count >= 3` cutoffs, locking them
-    to pixel-exact SoM CV badges so even fallback vision models never drift or drop them.
-    Strictly guarded by high convexity (`sol >= 0.90`, `rf >= 0.74`), pure white interior
-    (`in_w >= 0.68`, `mean_chroma < 12.0`), full-res dark/gray surrounding rim (`r9<135 >= 0.36`,
-    `r9<175 >= 0.60`), and `>= 2` crisp compact full-res black glyphs with zero large art strokes.
+    Pass A1b (v26 — Full-Vis-Res Tiny Enclosed Exclamation Oval Recovery):
+    Runs directly on `vis_gray` (~1120px) so tiny 1-3 character speech ovals (`ん？`, `くっ`,
+    `ありゃ`, `あっ`, `はっ`) are never split in half by bold interior kanji on the 360px grid,
+    locking them to pixel-exact SoM CV badges.
+    Strictly guarded by size (`20..76 x 22..84`, `fa 500..3000`), convexity (`sol >= 0.90`,
+    `rf >= 0.72`), pure white interior (`in_w >= 0.62`), dark/gray outer rim (`r9<135 >= 0.36`,
+    `r9<175 >= 0.60`), and `>= 2` crisp compact black glyphs with zero large art blobs.
     """
     found: list[dict] = []
-    min_area_std = max(220, int(sw * sh * 0.0022))
-    nl, lbls, st, _ = cv2.connectedComponentsWithStats(white_bin_base, connectivity=4)
+    vh, vw = vis_gray.shape[:2]
+    cov_vis = (
+        cv2.resize(already_covered, (vw, vh), interpolation=cv2.INTER_NEAREST)
+        if np.any(already_covered)
+        else np.zeros((vh, vw), dtype=np.uint8)
+    )
+
+    w_bin = np.where((vis_gray >= 225) & (vis_chroma <= 18), np.uint8(255), np.uint8(0))
+    nl, lbls, st, _ = cv2.connectedComponentsWithStats(w_bin, connectivity=4)
     if nl <= 1:
         return found
 
-    vh, vw = vis_gray.shape[:2]
     for lbl in range(1, nl):
-        cx1 = int(st[lbl, cv2.CC_STAT_LEFT])
-        cy1 = int(st[lbl, cv2.CC_STAT_TOP])
-        cw = int(st[lbl, cv2.CC_STAT_WIDTH])
-        ch = int(st[lbl, cv2.CC_STAT_HEIGHT])
-        ca = int(st[lbl, cv2.CC_STAT_AREA])
-        if cw < 7 or ch < 9 or cw > 24 or ch > 28 or ca >= min_area_std:
+        bx = int(st[lbl, cv2.CC_STAT_LEFT])
+        by = int(st[lbl, cv2.CC_STAT_TOP])
+        bw = int(st[lbl, cv2.CC_STAT_WIDTH])
+        bh = int(st[lbl, cv2.CC_STAT_HEIGHT])
+        ba = int(st[lbl, cv2.CC_STAT_AREA])
+        if not (20 <= bw <= 76 and 22 <= bh <= 84 and 300 <= ba <= 2600):
             continue
-        cx2, cy2 = cx1 + cw, cy1 + ch
-        if cx1 <= 1 or cy1 <= 1 or cx2 >= sw - 1 or cy2 >= sh - 1:
+        if bx <= 4 or by <= 4 or (bx + bw) >= vw - 4 or (by + bh) >= vh - 4:
+            continue
+        if (max(bw, bh) / float(max(1, min(bw, bh)))) > 2.2:
             continue
 
-        cc = np.where(lbls[cy1:cy2, cx1:cx2] == lbl, np.uint8(255), np.uint8(0))
-        if int(np.count_nonzero(cc & already_covered[cy1:cy2, cx1:cx2])) > ca * 0.20:
+        cc = np.where(lbls[by : by + bh, bx : bx + bw] == lbl, np.uint8(255), np.uint8(0))
+        if int(np.count_nonzero(cc & cov_vis[by : by + bh, bx : bx + bw])) > ba * 0.20:
             continue
 
         fc = _fill_mask_holes_cv2(cc)
         fa = int(np.count_nonzero(fc))
         ha = int(np.count_nonzero((fc > 0) & (cc == 0)))
-        if not (50 <= fa < min_area_std) or ha < 6:
+        if not (500 <= fa <= 3000) or ha < 30:
             continue
 
-        rf = fa / float(max(1, cw * ch))
-        asp = max(cw, ch) / float(max(1, min(cw, ch)))
-        if rf < 0.74 or asp > 2.2:
+        rf = fa / float(max(1, bw * bh))
+        if rf < 0.72:
             continue
 
         cnts, _ = cv2.findContours(fc, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -537,24 +543,11 @@ def _recover_tiny_exclamation_ovals_cv2(
         if sol < 0.90:
             continue
 
-        c_vals = small_chroma[cy1:cy2, cx1:cx2][fc > 0]
-        if c_vals.size == 0 or float(c_vals.mean()) >= 12.0:
-            continue
-        if (float(np.count_nonzero(c_vals >= 24)) / float(c_vals.size)) >= 0.08:
-            continue
-
-        vy1 = max(0, int(round((cy1 / float(sh)) * vh)))
-        vx1 = max(0, int(round((cx1 / float(sw)) * vw)))
-        vy2 = min(vh, int(round((cy2 / float(sh)) * vh)))
-        vx2 = min(vw, int(round((cx2 / float(sw)) * vw)))
-        if (vx2 - vx1) < 18 or (vy2 - vy1) < 22:
-            continue
-
-        vm = cv2.resize(fc, (vx2 - vx1, vy2 - vy1), interpolation=cv2.INTER_NEAREST)
-        py1, px1 = max(0, vy1 - 7), max(0, vx1 - 7)
-        py2, px2 = min(vh, vy2 + 7), min(vw, vx2 + 7)
+        # Surrounding 9x9 ring must show dark oval outline / gray panel
+        py1, px1 = max(0, by - 7), max(0, bx - 7)
+        py2, px2 = min(vh, by + bh + 7), min(vw, bx + bw + 7)
         vfm = np.zeros((py2 - py1, px2 - px1), dtype=np.uint8)
-        vfm[vy1 - py1 : vy2 - py1, vx1 - px1 : vx2 - px1] = vm
+        vfm[by - py1 : by + bh - py1, bx - px1 : bx + bw - px1] = fc
         vring9 = cv2.dilate(vfm, _CV2_K9, iterations=1) - vfm
         rcnt = float(max(1, int(np.count_nonzero(vring9))))
         r9_135 = float(np.count_nonzero((vring9 > 0) & (vis_gray[py1:py2, px1:px2] < 135))) / rcnt
@@ -562,16 +555,16 @@ def _recover_tiny_exclamation_ovals_cv2(
         if r9_135 < 0.36 or r9_175 < 0.60:
             continue
 
-        vin = cv2.erode(vm, _CV2_K5, iterations=1)
+        vin = cv2.erode(fc, _CV2_K5, iterations=1)
         if not np.any(vin):
             continue
-        vg_s = vis_gray[vy1:vy2, vx1:vx2]
-        vc_s = vis_chroma[vy1:vy2, vx1:vx2]
-        in_w = float(np.count_nonzero((vin > 0) & (vg_s >= 228) & (vc_s <= 18))) / float(max(1, int(np.count_nonzero(vin))))
-        if in_w < 0.68:
+        vg_s = vis_gray[by : by + bh, bx : bx + bw]
+        vc_s = vis_chroma[by : by + bh, bx : bx + bw]
+        in_w = float(np.count_nonzero((vin > 0) & (vg_s >= 225) & (vc_s <= 18))) / float(max(1, int(np.count_nonzero(vin))))
+        if in_w < 0.62:
             continue
 
-        v_ink = np.where((vin > 0) & (vg_s < 120) & (vc_s < 28), np.uint8(255), np.uint8(0))
+        v_ink = np.where((vin > 0) & (vg_s < 125) & (vc_s < 28), np.uint8(255), np.uint8(0))
         vn, _, vst, _ = cv2.connectedComponentsWithStats(v_ink, connectivity=8)
         gly = sum(
             1
@@ -582,18 +575,29 @@ def _recover_tiny_exclamation_ovals_cv2(
         big_art = sum(
             1
             for k in range(1, vn)
-            if int(vst[k, cv2.CC_STAT_WIDTH]) > int((vx2 - vx1) * 0.78)
-            or int(vst[k, cv2.CC_STAT_HEIGHT]) > int((vy2 - vy1) * 0.65)
+            if int(vst[k, cv2.CC_STAT_WIDTH]) > int(bw * 0.78)
+            or int(vst[k, cv2.CC_STAT_HEIGHT]) > int(bh * 0.65)
         )
         if gly < 2 or big_art > 0:
             continue
 
-        already_covered[cy1:cy2, cx1:cx2] |= fc
+        # Mark covered on the 360px grid so later passes don't duplicate it
+        sx1 = max(0, int(round((bx / float(vw)) * sw)))
+        sy1 = max(0, int(round((by / float(vh)) * sh)))
+        sx2 = min(sw, max(sx1 + 1, int(round(((bx + bw) / float(vw)) * sw))))
+        sy2 = min(sh, max(sy1 + 1, int(round(((by + bh) / float(vh)) * sh))))
+        fc_small = np.where(
+            cv2.resize(fc, (sx2 - sx1, sy2 - sy1), interpolation=cv2.INTER_NEAREST) >= 128,
+            np.uint8(255),
+            np.uint8(0),
+        )
+        already_covered[sy1:sy2, sx1:sx2] |= fc_small
+
         bbox_norm = [
-            int(round((cy1 / float(sh)) * 1000.0)),
-            int(round((cx1 / float(sw)) * 1000.0)),
-            int(round((cy2 / float(sh)) * 1000.0)),
-            int(round((cx2 / float(sw)) * 1000.0)),
+            int(round((by / float(vh)) * 1000.0)),
+            int(round((bx / float(vw)) * 1000.0)),
+            int(round(((by + bh) / float(vh)) * 1000.0)),
+            int(round(((bx + bw) / float(vw)) * 1000.0)),
         ]
         found.append({
             "bbox_norm": bbox_norm,

@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.16"
+MANGA_TRANSLATOR_VERSION = "v17.17"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -1939,7 +1939,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
     * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
     * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
     * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
-    * **Borderless spoken mumbles, white-outlined side-whispers, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`).
+    * **Borderless spoken mumbles, white-outlined side-whispers, narration captions, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `あとで先生に報告だ。`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `ハァ…`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`; make sure `box_2d` covers EVERY single character from the very first top character to the very last bottom character!).
   - For EACH unbadged Japanese dialogue/narration/whisper block found, add a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, transcribe `"source_text"`, and provide `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY that Japanese text in its OWN panel — NEVER over faces, hands, or artwork!).
   - NEVER merge unbadged text from another panel into an earlier panel's badge, and NEVER repeat text that already belongs to a numbered badge into an extra `bubble_id: null` entry!
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
@@ -2230,7 +2230,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
     * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
     * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
     * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
-    * **Borderless spoken mumbles, white-outlined side-whispers, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`).
+    * **Borderless spoken mumbles, white-outlined side-whispers, narration captions, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `あとで先生に報告だ。`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `ハァ…`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`; make sure `box_2d` covers EVERY single character from the very first top character to the very last bottom character!).
   - For EACH unbadged Japanese dialogue/narration/whisper/profile block found, output a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, `"source_text"`, and `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY the Japanese text in its own panel — NEVER over faces, hands, or artwork!).
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
