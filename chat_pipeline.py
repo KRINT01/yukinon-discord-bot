@@ -34,6 +34,7 @@ from persona import (
     try_instant_datetime_reply,
 )
 from search_engine import (
+    _strip_context_and_system_blocks,
     detect_weather_intent,
     detect_web_search_intent,
     update_and_get_channel_topic,
@@ -323,14 +324,22 @@ async def query_ai_chat(
     tone_cue = str(plan.get("yukino_tone_cue") or "normal")
     tone_conf = float(plan.get("tone_confidence") or 0.0)
 
+    # Strip internal bot prompt directives & URLs before regex intent checks so bare X/Pixiv links
+    # (whose auto-directive contains words like `ตัวละคร`) never falsely trigger web search or native tools!
+    clean_user_intent_text = URL_REGEX.sub(" ", _strip_context_and_system_blocks(raw_user_query)).strip()
+    is_bare_scraped_media = bool(has_fresh_attachment and not clean_user_intent_text)
+
     is_user_correction = bool(
-        USER_CORRECTION_PATTERN.search(raw_user_query)
+        (clean_user_intent_text and USER_CORRECTION_PATTERN.search(clean_user_intent_text))
         or (plan.get("is_user_correction") and float(plan.get("correction_prob") or 0.0) >= 0.72)
     )
     is_factual_domain = bool(
-        GAME_QUERY_REGEX.search(raw_user_query)
-        or ANIME_MANGA_QUERY_REGEX.search(raw_user_query)
-        or RECENCY_INTENT_REGEX.search(raw_user_query)
+        clean_user_intent_text
+        and (
+            GAME_QUERY_REGEX.search(clean_user_intent_text)
+            or ANIME_MANGA_QUERY_REGEX.search(clean_user_intent_text)
+            or RECENCY_INTENT_REGEX.search(clean_user_intent_text)
+        )
     )
     is_japanese_or_social_media = bool(
         re.search(r"=== (?:Embedded (?:X|Pixiv|Bluesky)|Image (?:#\d+ )?Inspection|Unified Multi-Image|Vision Analysis & OCR)", prompt)
@@ -345,9 +354,10 @@ async def query_ai_chat(
         references_prior = bool(plan.get("references_prior_conversation"))
     else:
         references_prior = bool(
-            re.search(
+            clean_user_intent_text
+            and re.search(
                 r"(เทียบกับ|อันก่อน|โพสต์ก่อน|รูปก่อน|เมื่อกี้|ก่อนหน้านี้|\b(?:compare|previous|earlier)\b)",
-                raw_user_query,
+                clean_user_intent_text,
                 re.IGNORECASE,
             )
         )
@@ -501,15 +511,28 @@ async def query_ai_chat(
     has_unscraped_url = bool(URL_REGEX.search(raw_user_query)) and not has_fresh_attachment
     has_tool_cue = bool(
         is_compound
-        or NATIVE_TOOL_CUE_REGEX.search(raw_user_query)
-        or WEATHER_INTENT_PATTERN.search(raw_user_query)
-        or IMAGE_GEN_INTENT_PATTERN.search(raw_user_query)
+        or (
+            clean_user_intent_text
+            and (
+                NATIVE_TOOL_CUE_REGEX.search(clean_user_intent_text)
+                or WEATHER_INTENT_PATTERN.search(clean_user_intent_text)
+                or IMAGE_GEN_INTENT_PATTERN.search(clean_user_intent_text)
+            )
+        )
         or has_unscraped_url
     )
 
     # Dynamic tool subsetting via Decision-1 (`needs_tool_use` + `complexity_score`):
     # Avoids shipping tool schemas on trivial pure chat & already-OCR'd bare embeds to cut latency & prevent blind searches.
     if (
+        is_bare_scraped_media
+        and not is_coding
+        and not is_compound
+        and not is_user_correction
+        and (dec_needs_tools is False or dec_tool_conf < 0.72)
+    ):
+        use_native_tools = False
+    elif (
         dec_needs_tools is False
         and dec_tool_conf >= 0.72
         and not is_compound
@@ -555,7 +578,11 @@ async def query_ai_chat(
             )
 
     # Use search's OWN confidence (`dec_search_conf`) rather than `route_confidence`!
-    if dec_needs_search is not None and dec_search_conf >= 0.65:
+    # Bare scraped social links/images have no user question — never auto-search unless Decision-1
+    # explicitly requested search with high confidence (>= 0.75).
+    if is_bare_scraped_media and not is_user_correction:
+        should_run_web_search = bool(dec_needs_search is True and dec_search_conf >= 0.75)
+    elif dec_needs_search is not None and dec_search_conf >= 0.65:
         should_run_web_search = bool(dec_needs_search or is_user_correction)
     else:
         should_run_web_search = bool(
@@ -571,12 +598,13 @@ async def query_ai_chat(
         and should_run_web_search
     ):
         contextual_q = build_contextual_search_query(raw_user_query, channel_id=channel_id)
-        search_block = await run_safe_web_search_async(
-            contextual_q, search_domain=effective_search_domain
-        )
-        if search_block:
-            working_prompt = f"{working_prompt}\n\n{search_block}"
-            did_search = True
+        if contextual_q and re.search(r"[A-Za-z0-9\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF]{2,}", contextual_q):
+            search_block = await run_safe_web_search_async(
+                contextual_q, search_domain=effective_search_domain
+            )
+            if search_block:
+                working_prompt = f"{working_prompt}\n\n{search_block}"
+                did_search = True
 
     if is_user_correction:
         arbitrator_verdict_note = ""

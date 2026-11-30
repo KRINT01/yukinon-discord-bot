@@ -129,6 +129,43 @@ def _store_cached_search(cache_key: str, value: str):
     _SEARCH_CACHE[cache_key] = (now, value)
 
 
+_INTERNAL_PAREN_DIRECTIVE_PREFIXES = (
+    "(ผู้ใช้ส่งลิงก์นี้มาให้",
+    "(ผู้ใช้ส่งสติกเกอร์",
+    "(ทักทายกลับสั้นๆ",
+)
+_INTERNAL_BARE_MEDIA_AUTOPROMPT_REGEX = re.compile(
+    r"^(?:เล่าเหตุการณ์และบทสนทนาที่เห็นในภาพที่แนบมาเป็นย่อหน้าสนทนาต่อเนื่อง[\s\S]*|"
+    r"ช่วยตรวจสอบ วิเคราะห์จุดบกพร่องหรือหา Root Cause และสรุปแนวทางแก้ไขสำหรับสิ่งที่แนบมาให้หน่อย|"
+    r"สวัสดี\s*\(ทักทายกลับสั้นๆ[\s\S]*)$"
+)
+
+
+def _strip_balanced_internal_paren_directives(text: str) -> str:
+    """Removes internal parenthetical prompt directives cleanly even when they contain nested parentheses like `(เช่น `ヤッペン (@yatt83)`)`."""
+    if not text:
+        return ""
+    out = text
+    for prefix in _INTERNAL_PAREN_DIRECTIVE_PREFIXES:
+        while True:
+            start_idx = out.find(prefix)
+            if start_idx == -1:
+                break
+            depth = 0
+            end_idx = len(out)
+            for pos in range(start_idx, len(out)):
+                ch = out[pos]
+                if ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        end_idx = pos + 1
+                        break
+            out = f"{out[:start_idx]} {out[end_idx:]}"
+    return out
+
+
 def _strip_context_and_system_blocks(text: str) -> str:
     """Strips appended context headers, speaker tags, voice prefixes, @handles, and internal prompt directives before intent/entity scanning."""
     if not text:
@@ -141,6 +178,7 @@ def _strip_context_and_system_blocks(text: str) -> str:
     )[0]
     head = re.sub(r"^\[ผู้พูด:[^\]]+\]\s*", "", head.strip())
     head = re.sub(r"^[^\n:]{1,40}\s+พูดในห้องเสียงว่า:\s*", "", head)
+    head = _strip_balanced_internal_paren_directives(head)
     head = re.sub(r"@[A-Za-z0-9_.-]+", " ", head)
     head = re.sub(
         r"\[(?:Web extraction error|Error reading|Attachment Size Notice|PDF Notice|กฎสำคัญ|SEARCH_HINT):[^\]]+\]",
@@ -148,8 +186,10 @@ def _strip_context_and_system_blocks(text: str) -> str:
         head,
         flags=re.IGNORECASE,
     )
-    head = re.sub(r"\(ผู้ใช้ส่งลิงก์นี้มาให้[\s\S]*?\)", " ", head)
-    return head.strip()
+    head = head.strip()
+    if _INTERNAL_BARE_MEDIA_AUTOPROMPT_REGEX.match(head):
+        return ""
+    return head
 
 
 _STRONG_CODE_ONLY_REGEX = re.compile(
@@ -206,7 +246,8 @@ def detect_coding_intent(
 
 
 def detect_web_search_intent(text: str, channel_id: int = None) -> bool:
-    clean_q = _strip_context_and_system_blocks(text)
+    # Strip URLs too so query-string `?s=20` or URL path tokens never falsely trigger web search!
+    clean_q = URL_REGEX.sub(" ", _strip_context_and_system_blocks(text)).strip()
     if not clean_q:
         return False
     if (
