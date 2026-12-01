@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.20"
+MANGA_TRANSLATOR_VERSION = "v17.21"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -928,6 +928,254 @@ async def _call_gemma_ai_studio_polish_json(
     return "", 0.0
 
 
+
+# ==============================================================================
+# v17.21: CROSS-PAGE CHARACTER-NAME CONSISTENCY (HONORIFIC ANCHOR + ROMAJI SYNC)
+# ==============================================================================
+_JP_HONORIFIC_MAP = (
+    ("ちゃん", "จัง"),
+    ("くん", "คุง"),
+    ("君", "คุง"),
+    ("さん", "ซัง"),
+    ("様", "ซามะ"),
+    ("さま", "ซามะ"),
+    ("先輩", "รุ่นพี่"),
+    ("せんぱい", "รุ่นพี่"),
+)
+_JP_HONORIFIC_NAME_RE = re.compile(
+    r"([\u4E00-\u9FFF\u30A0-\u30FF\u3041-\u3096]{1,6})(ちゃん|くん|君|さん|様|さま|先輩|せんぱい)"
+)
+_JP_GENERIC_HONORIFIC_STEMS = frozenset({
+    "お嬢", "嬢", "お姉", "姉", "お兄", "兄", "お父", "父", "お母", "母",
+    "おじ", "おば", "おじい", "おばあ", "お客", "客", "ご主人", "主人",
+    "お前", "あなた", "きみ", "みんな", "みな", "だれ", "誰", "ブタ", "ぶた",
+    "豚", "猫", "犬", "ネコ", "イヌ", "カイジュウ", "怪獣", "神", "悪魔",
+    "お姫", "姫", "王子", "王", "坊", "お坊", "赤ちゃん", "赤", "先輩", "先生",
+    "お巡り", "店員", "店長", "社長", "課長", "部長", "奥", "旦那",
+})
+_THAI_LEADING_PARTICLES_RE = re.compile(
+    r"^(?:นี่|เฮ้|อ๊ะ|เอ๊ะ|เอ่อ|ว่าแต่|แล้ว|กับ|ของ|ให้|หรือ|แต่|ก็|นะ|คือ|เป็น|อยู่|ส่วน|เจ้า|คุณ|พี่|น้อง)+"
+)
+_GENERIC_SPEAKER_ROLE_WORDS = frozenset({
+    "girl", "boy", "man", "woman", "male", "female", "narration", "narrator",
+    "villain", "hero", "clerk", "owner", "store", "shop", "student", "guard",
+    "customer", "pig", "magic", "talking", "cat", "dog", "monster", "alien",
+    "bubble", "detail", "banner", "section", "label", "caption", "title",
+    "unknown", "speaker", "voice", "sfx", "sound", "effect", "crowd", "group",
+    "mother", "father", "mom", "dad", "sister", "brother", "teacher", "doctor",
+    "nurse", "friend", "boss", "maid", "butler", "knight", "princess", "prince",
+    "king", "queen", "child", "kid", "person", "character", "expression", "note",
+    "all", "both", "everyone", "offscreen", "whisper", "thought", "sign", "text",
+})
+_THAI_HONORIFIC_ALT = "จัง|คุง|ซัง|ซามะ"
+_BOUNDARY_BEFORE_CLASS = r"[\s\x22\x27(\[…,.!?~\-]"
+_BOUNDARY_AFTER_CLASS = r"[\s\x22\x27)\]…,.!?~\-]"
+
+
+def _extract_speaker_romaji_names(flat_bubbles: list[dict]) -> set[str]:
+    """Extracts proper Romaji character names from `speaker_or_note` (e.g. `<RomajiName> (female)`)."""
+    names: set[str] = set()
+    for b in flat_bubbles:
+        spk = str(b.get("speaker_or_note") or "").strip()
+        if not spk:
+            continue
+        spk_clean = re.sub(r"\([^)]*\)", " ", spk)
+        for tok in re.findall(r"\b[A-Z][a-z]{2,18}\b", spk_clean):
+            if tok.lower() not in _GENERIC_SPEAKER_ROLE_WORDS:
+                names.add(tok)
+    return names
+
+
+def _extract_thai_name_before_honorific(tr_text: str, th_hon: str) -> str:
+    """Extracts a clean Thai character name immediately preceding `th_hon`."""
+    if not tr_text or th_hon not in tr_text:
+        return ""
+    m = re.search(
+        rf"(?:^|{_BOUNDARY_BEFORE_CLASS})([\u0E00-\u0E7F]{{2,14}})\s*{re.escape(th_hon)}(?={_BOUNDARY_AFTER_CLASS}|$)",
+        tr_text,
+    )
+    if not m:
+        return ""
+    cand = m.group(1).strip()
+    stripped = _THAI_LEADING_PARTICLES_RE.sub("", cand)
+    if len(stripped) >= 2:
+        cand = stripped
+    if not (2 <= len(cand) <= 14) or not THAI_CHAR_REGEX.search(cand):
+        return ""
+    return cand
+
+
+def _extract_romaji_name_before_honorific(tr_text: str, th_hon: str, src_text: str) -> str:
+    """Extracts a Romaji character name preceding a Thai honorific when not present in `src_text`."""
+    if not tr_text or th_hon not in tr_text:
+        return ""
+    m = re.search(
+        rf"(?<![A-Za-z])([A-Za-z][A-Za-z\-]{{1,18}})\s*{re.escape(th_hon)}(?={_BOUNDARY_AFTER_CLASS}|$)",
+        tr_text,
+    )
+    if not m:
+        return ""
+    rom = m.group(1).strip()
+    if rom.lower() in (src_text or "").lower():
+        return ""
+    return rom
+
+
+def _build_dialogue_name_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str, str]:
+    """
+    Scans bubbles across ALL pages to map Japanese name stems to their canonical Thai phonetic
+    spelling using honorific anchors. Always picks Thai script over Romaji; tie-breaks by
+    frequency then earliest occurrence.
+    """
+    counts: dict[str, dict[str, int]] = {}
+    first_seen: dict[tuple[str, str], int] = {}
+    hon_dict = dict(_JP_HONORIFIC_MAP)
+
+    for idx_b, b in enumerate(flat_bubbles):
+        src_t = (b.get("source_text") or "").strip()
+        tr_t = (b.get("_raw_translated_text") or b.get("translated_text") or "").strip()
+        if not src_t or not tr_t:
+            continue
+        for jp_stem, jp_hon in _JP_HONORIFIC_NAME_RE.findall(src_t):
+            if jp_stem in _JP_GENERIC_HONORIFIC_STEMS:
+                continue
+            th_hon = hon_dict.get(jp_hon, "")
+            if not th_hon:
+                continue
+            th_name = _extract_thai_name_before_honorific(tr_t, th_hon)
+            if not th_name:
+                continue
+            stem_map = counts.setdefault(jp_stem, {})
+            stem_map[th_name] = stem_map.get(th_name, 0) + 1
+            if (jp_stem, th_name) not in first_seen:
+                first_seen[(jp_stem, th_name)] = idx_b
+
+    canonical: dict[str, str] = {}
+    for jp_stem, name_counts in counts.items():
+        best_th = max(
+            name_counts.keys(),
+            key=lambda nm: (name_counts[nm], -first_seen.get((jp_stem, nm), 9999)),
+        )
+        canonical[jp_stem] = best_th
+    return canonical
+
+
+def _unify_thai_character_names_across_batch(
+    batch_results: list[tuple[list[dict], str]],
+    target_lang_name: str,
+    req_id: str = "",
+) -> list[tuple[list[dict], str]]:
+    """
+    Deterministic cross-page character-name consistency pass for Thai translations (0 API cost):
+    1) Unifies any Romaji character name + Thai honorific and minor Thai spelling variants across
+       pages using the batch's canonical Thai name map.
+    2) Unifies bare Romaji character names matching `speaker_or_note` into the canonical Thai
+       spelling whenever the Romaji token is absent from `source_text`.
+    """
+    if target_lang_name.lower() != "thai":
+        return batch_results
+
+    flat_bubbles = [b for bubbles, _ in batch_results for b in bubbles]
+    if len(flat_bubbles) < 2:
+        return batch_results
+
+    canonical_jp_to_th = _build_dialogue_name_glossary_for_thai(flat_bubbles)
+    if not canonical_jp_to_th:
+        return batch_results
+
+    speaker_romaji = _extract_speaker_romaji_names(flat_bubbles)
+    romaji_to_th: dict[str, str] = {}
+    hon_dict = dict(_JP_HONORIFIC_MAP)
+
+    # First pass: learn explicit Romaji -> Thai links from honorific matches & speaker tags
+    for b in flat_bubbles:
+        src_t = (b.get("source_text") or "").strip()
+        tr_t = (b.get("translated_text") or "").strip()
+        if not src_t or not tr_t:
+            continue
+        for jp_stem, jp_hon in _JP_HONORIFIC_NAME_RE.findall(src_t):
+            canon_th = canonical_jp_to_th.get(jp_stem)
+            th_hon = hon_dict.get(jp_hon, "")
+            if not canon_th or not th_hon:
+                continue
+            rom_found = _extract_romaji_name_before_honorific(tr_t, th_hon, src_t)
+            if rom_found:
+                romaji_to_th[rom_found] = canon_th
+        for rom_spk in speaker_romaji:
+            if rom_spk.lower() in src_t.lower():
+                continue
+            if re.search(rf"(?<![A-Za-z]){re.escape(rom_spk)}(?![A-Za-z])", tr_t):
+                matched_stems = [jp_s for jp_s in canonical_jp_to_th if jp_s in src_t]
+                if len(matched_stems) == 1:
+                    romaji_to_th[rom_spk] = canonical_jp_to_th[matched_stems[0]]
+
+    # Second pass: apply deterministic replacements cleanly
+    fixed_samples: list[str] = []
+    fixed_count = 0
+    for b in flat_bubbles:
+        src_t = (b.get("source_text") or "").strip()
+        tr_t = (b.get("translated_text") or "").strip()
+        if not src_t or not tr_t:
+            continue
+        new_tr = tr_t
+
+        # 2a. Fix honorific occurrences (Romaji + honorific OR inconsistent Thai variant)
+        for jp_stem, jp_hon in _JP_HONORIFIC_NAME_RE.findall(src_t):
+            canon_th = canonical_jp_to_th.get(jp_stem)
+            th_hon = hon_dict.get(jp_hon, "")
+            if not canon_th or not th_hon:
+                continue
+            rom_found = _extract_romaji_name_before_honorific(new_tr, th_hon, src_t)
+            if rom_found:
+                pat_rom = re.compile(
+                    rf"(?<![A-Za-z]){re.escape(rom_found)}\s*{re.escape(th_hon)}(?={_BOUNDARY_AFTER_CLASS}|$)"
+                )
+                repl_str = f"{canon_th}{th_hon}"
+                if pat_rom.search(new_tr):
+                    new_tr = pat_rom.sub(repl_str, new_tr, count=1)
+                    if len(fixed_samples) < 4:
+                        fixed_samples.append(f"{rom_found} {th_hon}->{repl_str}")
+                    continue
+            th_found = _extract_thai_name_before_honorific(new_tr, th_hon)
+            if th_found and th_found != canon_th and len(th_found) >= 2:
+                shared_chars = len(set(th_found) & set(canon_th))
+                if shared_chars >= max(2, int(min(len(th_found), len(canon_th)) * 0.55)):
+                    pat_th = re.compile(
+                        rf"(^|{_BOUNDARY_BEFORE_CLASS}){re.escape(th_found)}\s*{re.escape(th_hon)}(?={_BOUNDARY_AFTER_CLASS}|$)"
+                    )
+                    updated_th = pat_th.sub(lambda m: f"{m.group(1)}{canon_th}{th_hon}", new_tr, count=1)
+                    if updated_th != new_tr:
+                        new_tr = updated_th
+                        if len(fixed_samples) < 4:
+                            fixed_samples.append(f"{th_found}{th_hon}->{canon_th}{th_hon}")
+
+        # 2b. Fix bare Romaji character names (without honorific) when mapped and absent from `src_t`
+        for rom_name, canon_th in romaji_to_th.items():
+            if rom_name.lower() in src_t.lower():
+                continue
+            pat_bare = re.compile(rf"(?<![A-Za-z]){re.escape(rom_name)}(?![A-Za-z])")
+            if pat_bare.search(new_tr):
+                new_tr = re.sub(
+                    rf"(?<![A-Za-z]){re.escape(rom_name)}\s+({_THAI_HONORIFIC_ALT})(?={_BOUNDARY_AFTER_CLASS}|$)",
+                    lambda m: f"{canon_th}{m.group(1)}",
+                    new_tr,
+                )
+                new_tr = pat_bare.sub(canon_th, new_tr)
+                if len(fixed_samples) < 4:
+                    fixed_samples.append(f"{rom_name}->{canon_th}")
+
+        if new_tr != tr_t:
+            b["translated_text"] = new_tr
+            fixed_count += 1
+
+    if fixed_count:
+        api_log(
+            f"MangaNameSync [req={req_id}] -> unified character name(s) in {fixed_count} bubble(s) "
+            f"[{', '.join(fixed_samples)}]"
+        )
+    return batch_results
+
+
 def _split_polish_pages_into_chunks(
     compact_pages: list[dict],
     max_bubbles_per_chunk: int = 22,
@@ -1019,13 +1267,13 @@ async def _polish_single_chunk_gemma_async(
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
-            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงในคาตาคานะ (ดูจากบริบทว่ามีการเรียกชื่อ แทนด้วยสรรพนามบุคคล หรืออยู่ในรายการความสัมพันธ์) ให้ทับศัพท์เสียงอ่านภาษาไทยให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามแปลชื่อตัวละครเป็นคำศัพท์ภาษาอังกฤษหรือคำสามัญตรงตัวเด็ดขาด\n"
+            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นทุกแบบ (ทั้งคันจิ ฮิรางานะ และคาตาคานะ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อตัวละครเป็นตัวอักษรโรมัน/อังกฤษในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุชื่อผู้พูดเป็นภาษาอังกฤษก็ตาม เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
             "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่านอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า สำหรับคำผสมคันจิ+คาตาคานะ ให้แปลส่วนคันจิเป็นไทยและคงศัพท์คาตาคานะเฉพาะทางเป็นอังกฤษ ห้ามแปลศัพท์เฉพาะเหล่านี้ตรงตัวตามพจนานุกรมไทย\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
             "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละครอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม` เด็ดขาด; `Store Owner (male)` ใช้ `ครับ`/กันเอง) และห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ที่มีอยู่ใน `draft` ให้กลายเป็นเพศชาย (`ครับ`/`ผม`) เพราะต้นฉบับ `draft` เห็นเพศตัวละครจากภาพโดยตรง\n"
-            "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้คงตามชื่อที่ปรากฏจริงบนหน้ามังงะหรือ Series context ด้วยเสียงอ่านคานะที่ถูกต้องให้สม่ำเสมอทุกหน้า ห้ามแปลชื่อเฉพาะตรงตัวและห้ามแต่งชื่อตัวละครที่ไม่ได้อยู่ในหน้าเรื่องขึ้นมาเอง\n"
+            "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครภาษาญี่ปุ่นทุกคนให้เขียนเป็นอักษรไทยตามเสียงอ่านคานะที่ถูกต้องให้สม่ำเสมอทุกหน้า (ห้ามสลับไปใช้ Romaji/อังกฤษในบางหน้าและภาษาไทยในบางหน้า และห้ามแต่งชื่อตัวละครที่ไม่ได้อยู่ในหน้าเรื่องขึ้นมาเอง)\n"
             "- หากต้นฉบับ `src` มีอักษรญี่ปุ่น OCR เพี้ยนเล็กน้อย หรือ `draft` ขาดหายกลางประโยค ให้ดูบริบทช่องก่อนหน้าแล้วแปลให้ครบสมบูรณ์\n"
             "- เกลา `sum` (บริบทของฉาก) ของแต่ละหน้าในชุดนี้ให้สั้น กระชับ เป็นภาษาไทยสะอาดตาด้วย"
         )
@@ -1228,9 +1476,23 @@ async def _polish_manga_translations_gemma_async(
                 seen_terms.add(tk)
                 term_pairs.append(f"{s_t}={d_t}")
 
+    # v17.21: Also extract Japanese dialogue honorific names across ALL pages so parallel Stage 2
+    # chunks (even on different fallback models) keep every name in consistent Thai script!
+    if target_lang_name.lower() == "thai":
+        for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_bubbles).items():
+            nk = jp_s.lower()
+            if nk not in seen_names and len(name_pairs) < 12:
+                seen_names.add(nk)
+                name_pairs.append(f"{jp_s}={th_n}")
+
     extra_notes: list[str] = []
     if name_pairs:
-        extra_notes.append("Consistent character names: " + ", ".join(name_pairs))
+        name_note_prefix = (
+            "Consistent character names (ALWAYS write in Thai script, NEVER Romaji): "
+            if target_lang_name.lower() == "thai"
+            else "Consistent character names: "
+        )
+        extra_notes.append(name_note_prefix + ", ".join(name_pairs))
     if term_pairs:
         extra_notes.append("Consistent Katakana->English terms: " + ", ".join(term_pairs))
     overview_base = " | ".join(overview_lines)
@@ -1366,6 +1628,10 @@ async def _polish_manga_translations_gemma_async(
         else:
             final_sum = _sanitize_text_for_manga_font(summary or "")
         polished_batch.append((bubbles, final_sum))
+
+    polished_batch = _unify_thai_character_names_across_batch(
+        polished_batch, target_lang_name, req_id=req_id
+    )
 
     if used_models:
         api_log(
@@ -1985,7 +2251,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER invent, guess, or borrow a character name from unrelated series or prompt examples! Only use a proper character name if it is explicitly written on the page (e.g. a nameplate/introduction box or spoken dialogue) or provided in Series / Post Context; otherwise label the speaker by visual role + gender (e.g. `Girl (female)`, `Boy (male)`, `Villain (male)`, `Talking Pig (male)`). Also note that a standalone nameplate box (e.g. a small vertical box next to a character showing their name + furigana) introduces THAT character — translate the nameplate as its own entry rather than attributing another character's speech bubble to it!
   - For generic/unnamed roles (e.g. Clerk, Store Owner, Student, Guard, Customer), ALWAYS tag their visually observed gender in `speaker_or_note` — e.g. `Clerk (female)`, `Store Owner (male)`, `Student (female)` — so downstream text proofreading NEVER flips their gender particle!
   - Spoken exclamations, mumbles, and whispers (`まずっ`, `くっ`, `あっ`, `ハァ…`, `ありゃ`) are DIALOGUE — attribute them to the speaking character (NEVER label spoken words as `SFX`).
-  - Keep character names, titles/ranks, and faction names consistent across all pages using accurate Japanese phonetics.
+  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. When translating to Thai, ALWAYS write EVERY Japanese character's name (Kanji, Hiragana, and Katakana) in Thai phonetic script inside `translated_text` (NEVER leave a character name in Romaji/English letters inside Thai dialogue, even if `speaker_or_note` uses Romaji!).
   - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female clerks, subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
   - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
@@ -2275,7 +2541,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
-  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics; match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
+  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics (when translating to Thai, ALWAYS write Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji/English letters even if `speaker_or_note` uses Romaji); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{
