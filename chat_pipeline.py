@@ -955,7 +955,7 @@ async def query_ai_chat(
                     return ans
                 fb_messages, fb_tool_ctx = _fallback_args()
 
-            cf_hedge_ran_cf_fast = (fb_tool_ctx is None)
+            b_hedge_state: dict = {}
             ans = await _call_cf_gemma_hedged_with_groq(
                 fb_messages,
                 temperature=target_temp,
@@ -965,12 +965,13 @@ async def query_ai_chat(
                 tool_ctx=fb_tool_ctx,
                 hedge_with_cf_fast=True,
                 allow_groq_hedge_fallback=(not is_japanese_or_social_media),
+                hedge_state=b_hedge_state,
             )
             if ans:
                 return ans
             fb_messages, fb_tool_ctx = _fallback_args()
 
-            if not cf_hedge_ran_cf_fast:
+            if not b_hedge_state.get("ran_cf_fast"):
                 ans = await call_cloudflare_gpt_oss(
                     fb_messages,
                     cf_model=CF_CHAT_FAST_MODEL,
@@ -1018,7 +1019,7 @@ async def query_ai_chat(
                 return ans
 
         fb_messages, fb_tool_ctx = _fallback_args()
-        c_hedge_ran_cf_fast = (fb_tool_ctx is None)
+        c_hedge_state: dict = {}
         ans = await _call_cf_gemma_hedged_with_groq(
             fb_messages,
             temperature=chat_temp,
@@ -1029,6 +1030,7 @@ async def query_ai_chat(
             hedge_with_cf_fast=True,
             allow_groq_hedge_fallback=True,
             prefer_groq_hedge=False,
+            hedge_state=c_hedge_state,
         )
         if ans:
             return ans
@@ -1046,7 +1048,7 @@ async def query_ai_chat(
             if ans:
                 return ans
 
-        if not c_hedge_ran_cf_fast:
+        if not c_hedge_state.get("ran_cf_fast"):
             fb_messages, fb_tool_ctx = _fallback_args()
             ans = await call_cloudflare_gpt_oss(
                 fb_messages,

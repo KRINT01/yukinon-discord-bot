@@ -2777,9 +2777,16 @@ async def extract_all_context(
                 continue
             try:
                 page_text = await fetch_webpage_async(cu)
+                safe_page_text = re.sub(
+                    r"</?\s*untrusted_web_search_results",
+                    "[untrusted_web_search_results]",
+                    page_text,
+                    flags=re.IGNORECASE,
+                )
+                safe_cu_attr = cu.replace('"', "'").replace("<", " ").replace(">", " ")
                 blocks.append(
-                    f'<untrusted_web_search_results url="{cu}">\n'
-                    + page_text
+                    f'<untrusted_web_search_results url="{safe_cu_attr}">\n'
+                    + safe_page_text
                     + "\n</untrusted_web_search_results>"
                 )
             except Exception as e:

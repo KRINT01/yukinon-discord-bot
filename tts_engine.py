@@ -967,10 +967,12 @@ def _normalize_thai_dates_and_times_for_tts(text: str) -> str:
     return s
 
 
-def clean_text_for_speech(text: str) -> str:
+def clean_text_for_speech(text: str, speaker_user=None) -> str:
     # Strip hidden OT/Memory record footers before speaking
     cleaned = re.sub(r"-#\s*\[(?:OT_RECORD|MEM_RECORD):[^\]]*\]", " ", text or "")
-    cleaned = sanitize_yukino_output(cleaned)
+    cleaned = sanitize_yukino_output(
+        cleaned, speaker_user=speaker_user, preserve_owner_name=(speaker_user is None)
+    )
     cleaned = re.sub(r"```[\s\S]*?```", " รายละเอียดของโค้ดฉันส่งไว้ให้ในแชทแล้วค่ะ ", cleaned)
     cleaned = URL_REGEX.sub(" ลิงก์อ้างอิงอยู่ในแชทแล้วค่ะ ", cleaned)
     cleaned = _normalize_thai_dates_and_times_for_tts(cleaned)
@@ -1157,7 +1159,7 @@ async def _google_tts_with_yukino_filter(
             return b""
 
 
-async def synthesize_tts_audio_bytes(text: str, output_format: str = "pcm") -> bytes:
+async def synthesize_tts_audio_bytes(text: str, output_format: str = "pcm", speaker_user=None) -> bytes:
     """
     Consistent in-memory hybrid voice synthesis (zero temp files):
     - Default (`TTS_PRIMARY_ENGINE=paradee`):
@@ -1168,7 +1170,7 @@ async def synthesize_tts_audio_bytes(text: str, output_format: str = "pcm") -> b
     - `output_format="pcm"` returns 48kHz stereo 16-bit PCM ready for `discord.PCMAudio`.
     - `output_format="mp3"` returns 128kbps MP3 for Discord text-channel attachments.
     """
-    spoken_text = clean_text_for_speech(text)
+    spoken_text = clean_text_for_speech(text, speaker_user=speaker_user)
     if not spoken_text:
         return b""
     is_thai = bool(THAI_CHAR_REGEX.search(spoken_text))
@@ -1182,20 +1184,20 @@ async def synthesize_tts_audio_bytes(text: str, output_format: str = "pcm") -> b
     return await _google_tts_with_yukino_filter(spoken_text, lang_code, output_format=output_format)
 
 
-async def synthesize_tts_mp3_bytes(text: str) -> bytes:
+async def synthesize_tts_mp3_bytes(text: str, speaker_user=None) -> bytes:
     """Backward-compatible helper returning mastered MP3 bytes."""
-    return await synthesize_tts_audio_bytes(text, output_format="mp3")
+    return await synthesize_tts_audio_bytes(text, output_format="mp3", speaker_user=speaker_user)
 
 
-async def speak_in_voice_channel(guild: discord.Guild, text: str, fallback_channel=None):
-    spoken_text = clean_text_for_speech(text)
+async def speak_in_voice_channel(guild: discord.Guild, text: str, fallback_channel=None, speaker_user=None):
+    spoken_text = clean_text_for_speech(text, speaker_user=speaker_user)
     if not spoken_text:
         return
 
     vc_connected = bool(guild and guild.voice_client and guild.voice_client.is_connected())
     if not vc_connected:
         if fallback_channel:
-            mp3_bytes = await synthesize_tts_mp3_bytes(spoken_text)
+            mp3_bytes = await synthesize_tts_mp3_bytes(spoken_text, speaker_user=speaker_user)
             if mp3_bytes:
                 await fallback_channel.send(
                     file=discord.File(io.BytesIO(mp3_bytes), filename="yukinon_voice.mp3")
@@ -1205,7 +1207,7 @@ async def speak_in_voice_channel(guild: discord.Guild, text: str, fallback_chann
         return
 
     # Single-pass in-memory PCM synthesis -> zero temp files, zero 2nd FFmpeg decode spawn!
-    pcm_bytes = await synthesize_tts_audio_bytes(spoken_text, output_format="pcm")
+    pcm_bytes = await synthesize_tts_audio_bytes(spoken_text, output_format="pcm", speaker_user=speaker_user)
     if not pcm_bytes:
         print("TTS synthesis returned empty audio bytes.", flush=True)
         return

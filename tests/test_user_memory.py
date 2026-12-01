@@ -87,5 +87,33 @@ class LexiconPersistence(unittest.TestCase):
             lx.reset_overrides()
 
 
+class OtWeekdayMidnight(unittest.TestCase):
+    def test_weekday_until_24_logs_7_hours(self):
+        from datetime import datetime
+        from unittest.mock import patch
+        from zoneinfo import ZoneInfo
+
+        class _FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                base = cls(2026, 3, 10, 21, 0, tzinfo=ZoneInfo("Asia/Bangkok"))  # Tuesday
+                return base if tz is None else base.astimezone(tz)
+
+        msg = types.SimpleNamespace(
+            author=USER,
+            channel=types.SimpleNamespace(id=777),
+            guild=None,
+            content="จด OT ถึง 24.00 deploy",
+        )
+        with _support.NoPersistence(), patch.object(um, "datetime", _FixedDateTime):
+            reply = asyncio.run(um.process_ot_request(msg, "จด OT ถึง 24.00 deploy"))
+            logs = um.user_profiles["333"]["ot_logs"]
+            self.assertEqual(len(logs), 1)
+            self.assertEqual(logs[0]["hours"], 7.0)
+            self.assertEqual(logs[0]["noted_start"], "18.00")
+            self.assertEqual(logs[0]["noted_end"], "01.00")
+            self.assertIn("7 ชม.", reply)
+
+
 if __name__ == "__main__":
     unittest.main()

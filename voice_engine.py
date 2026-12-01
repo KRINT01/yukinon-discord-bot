@@ -1495,7 +1495,7 @@ async def handle_spoken_voice_command(
                 f"✅ **[🎙️ ทดสอบไมค์ — ได้ยินเสียงของ `{speaker_name}` ชัดเจนค่ะ]:** `{cleaned}`\n"
                 f"**[🔊 Yukinon Voice]:** {test_reply}"
             )
-        await speak_in_voice_channel(guild, test_reply, fallback_channel=text_channel)
+        await speak_in_voice_channel(guild, test_reply, fallback_channel=text_channel, speaker_user=speaker_user)
         return
 
     if voice_wake_word_enabled[gid] and not explicit_wake:
@@ -1537,7 +1537,7 @@ async def handle_spoken_voice_command(
             _record_voice_room_turn(gid, "Yukinon", ot_reply, is_bot=True)
             if text_channel:
                 await text_channel.send(f"**[🎙️ `{speaker_name}`]:** {cleaned}\n{ot_reply}")
-            await speak_in_voice_channel(guild, ot_reply, fallback_channel=text_channel)
+            await speak_in_voice_channel(guild, ot_reply, fallback_channel=text_channel, speaker_user=speaker_user)
             return
 
         if speaker_user and is_memory_command_text(command_body):
@@ -1545,7 +1545,7 @@ async def handle_spoken_voice_command(
             _record_voice_room_turn(gid, "Yukinon", mem_reply, is_bot=True)
             if text_channel:
                 await text_channel.send(f"**[🎙️ `{speaker_name}`]:** {cleaned}\n{mem_reply}")
-            await speak_in_voice_channel(guild, mem_reply, fallback_channel=text_channel)
+            await speak_in_voice_channel(guild, mem_reply, fallback_channel=text_channel, speaker_user=speaker_user)
             return
 
     # 3. Phase 3 Multi-Speaker Voice Orchestrator (Single Forward Pass via Decision-1):
@@ -1603,7 +1603,7 @@ async def handle_spoken_voice_command(
                     f"✅ **[🎙️ ทดสอบไมค์ — ได้ยินเสียงของ `{speaker_name}` ชัดเจนค่ะ]:** `{cleaned}`\n"
                     f"**[🔊 Yukinon Voice]:** {test_reply}"
                 )
-            await speak_in_voice_channel(guild, test_reply, fallback_channel=text_channel)
+            await speak_in_voice_channel(guild, test_reply, fallback_channel=text_channel, speaker_user=speaker_user)
             return
 
         # 4A. Natural-language Start Scribe ('เดี๋ยวคุยงานกันนะ ช่วยนั่งฟังจดให้หน่อย')
@@ -1641,7 +1641,7 @@ async def handle_spoken_voice_command(
             _record_voice_room_turn(gid, "Yukinon", ot_reply, is_bot=True)
             if text_channel:
                 await text_channel.send(f"**[🎙️ `{speaker_name}`]:** {cleaned}\n{ot_reply}")
-            await speak_in_voice_channel(guild, ot_reply, fallback_channel=text_channel)
+            await speak_in_voice_channel(guild, ot_reply, fallback_channel=text_channel, speaker_user=speaker_user)
             return
 
         # 4C. Dynamic Memory dispatch (deterministic command form; natural phrasing uses native tool)
@@ -1651,7 +1651,7 @@ async def handle_spoken_voice_command(
                 _record_voice_room_turn(gid, "Yukinon", mem_reply, is_bot=True)
                 if text_channel:
                     await text_channel.send(f"**[🎙️ `{speaker_name}`]:** {cleaned}\n{mem_reply}")
-                await speak_in_voice_channel(guild, mem_reply, fallback_channel=text_channel)
+                await speak_in_voice_channel(guild, mem_reply, fallback_channel=text_channel, speaker_user=speaker_user)
                 return
             dec_plan["needs_tool_use"] = True
             dec_plan["tool_confidence"] = max(float(dec_plan.get("tool_confidence") or 0.0), 0.90)
@@ -1691,7 +1691,7 @@ async def handle_spoken_voice_command(
     _record_voice_room_turn(gid, "Yukinon", answer, is_bot=True)
     if text_channel:
         await text_channel.send(f"**[🎙️ `{speaker_name}`]:** {cleaned}\n**[🔊 Yukinon Voice]:** {answer}")
-    await speak_in_voice_channel(guild, answer, fallback_channel=text_channel)
+    await speak_in_voice_channel(guild, answer, fallback_channel=text_channel, speaker_user=speaker_user)
 
 
 class SilenceGatedVoiceSink(voice_recv.AudioSink if HAS_VOICE_RECV else object):

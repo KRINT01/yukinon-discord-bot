@@ -18,6 +18,10 @@ class CalculateTool(unittest.TestCase):
         self.assertTrue(run_tool("calculate", {"expression": "1e10"}).startswith("[Tool Error"))
         self.assertTrue(run_tool("calculate", {"expression": "100 USD * 36"}).startswith("[Tool Error"))
 
+    def test_rejects_overlong_expression_and_sets_max_power(self):
+        self.assertEqual(tools.simpleeval.MAX_POWER, 1000)
+        self.assertTrue(run_tool("calculate", {"expression": "1+" * 110 + "1"}).startswith("[Tool Error"))
+
     @unittest.skipIf(_support.is_stubbed("simpleeval"), "simpleeval is not installed")
     def test_normalizes_common_notation(self):
         self.assertEqual(run_tool("calculate", {"expression": "2x3"}), "Calculation Result: 2*3 = 6")
@@ -50,6 +54,11 @@ class TtsText(unittest.TestCase):
         self.assertEqual(self.n("เวลา 09:30"), "เวลา เก้าโมงเช้าครึ่ง")
         self.assertEqual(self.n("นัด 13.15 น."), "นัด บ่ายโมง 15 นาที")
 
+    def test_clean_text_for_speech_preserves_non_owner_pronouns(self):
+        out = tts_engine.clean_text_for_speech("ถ้าคุณชอบกาแฟของคุณเองก็เลือกได้เลยค่ะ")
+        self.assertIn("ถ้าคุณชอบ", out)
+        self.assertNotIn("ถ้านายชอบ", out)
+
 
 class ChatPipelineHelpers(unittest.TestCase):
     def test_outage_reply_suppresses_buttons(self):
@@ -63,6 +72,24 @@ class ChatPipelineHelpers(unittest.TestCase):
         self.assertEqual(infer("日本語で答えて", {}), "ja")
         self.assertEqual(infer("ตอบเป็นภาษาญี่ปุ่นหน่อย", {}), "ja")
         self.assertEqual(infer("anything", {"target_language": "en"}), "en")
+
+    def test_cf_hedge_state_stays_false_when_gemma_returns_fast(self):
+        import llm_providers as lp
+        from unittest.mock import patch
+
+        async def _fast_fail(*args, **kwargs):
+            return ""
+
+        h_state = {}
+        with (
+            patch.object(lp, "CF_ACCOUNT_ID", "acc"),
+            patch.object(lp, "CF_API_TOKEN", "tok"),
+            patch.object(lp, "_CF_GEMMA_COOLDOWN_UNTIL", 0.0),
+            patch.object(lp, "call_cloudflare_gemma_chat", side_effect=_fast_fail),
+        ):
+            res = asyncio.run(lp._call_cf_gemma_hedged_with_groq([{"role": "user", "content": "hi"}], hedge_state=h_state))
+        self.assertEqual(res, "")
+        self.assertFalse(h_state.get("ran_cf_fast"))
 
 
 if __name__ == "__main__":

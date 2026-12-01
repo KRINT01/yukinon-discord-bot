@@ -6,7 +6,10 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import discord
+import simpleeval
 from simpleeval import SimpleEval
+
+simpleeval.MAX_POWER = 1000
 
 from config import (
     DEFAULT_WEATHER_CITY,
@@ -20,6 +23,7 @@ from search_engine import (
 
 MAX_TOOL_OUTPUT_CHARS = 7500
 MAX_TOOLS_PER_TURN = 6
+MAX_CALC_EXPR_CHARS = 200
 
 # Reject blind web searches that contain a raw URL, bare @handle, numeric tweet/post ID,
 # or an embedded 15-22 digit social status/snowflake ID (e.g. "AkinaMurasame status 2122997367670718604").
@@ -466,6 +470,8 @@ async def execute_tool_call(
 
         if t_name == "calculate":
             expr = str(args.get("expression") or "").strip()
+            if len(expr) > MAX_CALC_EXPR_CHARS:
+                return f"[Tool Error: Expression is too long (max {MAX_CALC_EXPR_CHARS} characters).]"
             # Normalize common math notation, then reject anything else instead of silently dropping
             # characters (which turned '1e10' into '110' and '2x3' into '23')
             expr_norm = expr.replace("×", "*").replace("÷", "/").replace("−", "-")

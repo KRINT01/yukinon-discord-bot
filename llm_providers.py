@@ -1328,6 +1328,7 @@ async def _call_cf_gemma_hedged_with_groq(
     hedge_with_cf_fast: bool = True,
     allow_groq_hedge_fallback: bool = True,
     prefer_groq_hedge: bool = False,
+    hedge_state: dict | None = None,
 ) -> str:
     """
     Runs Cloudflare Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`) with a parallel backup hedge if it
@@ -1381,6 +1382,8 @@ async def _call_cf_gemma_hedged_with_groq(
             _run_fast_groq_hedge(messages, temperature=temperature, purpose=f"{purpose}-Hedge")
         )
     else:
+        if isinstance(hedge_state, dict):
+            hedge_state["ran_cf_fast"] = True
         api_log(f"Hedge ({purpose}) -> CF >{hedge_delay_sec:.1f}s; racing {CF_CHAT_FAST_MODEL} in parallel")
         backup_task = asyncio.create_task(
             call_cloudflare_gpt_oss(

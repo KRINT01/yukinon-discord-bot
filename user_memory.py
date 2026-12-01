@@ -2807,7 +2807,7 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
             return _OT_INVALID_TIME_REPLY
         detail_str = until_time_m.group(3).strip()
         finish_dt = work_dt.replace(hour=fin_h % 24, minute=fin_m, second=0, microsecond=0)
-        if fin_h < 5:
+        if fin_h < 5 or fin_h == 24:
             finish_dt += timedelta(days=1)
         start_actual = work_dt.replace(hour=17, minute=0, second=0, microsecond=0)
         diff_mins = max(30, int(round((finish_dt - start_actual).total_seconds() / 60.0)))
