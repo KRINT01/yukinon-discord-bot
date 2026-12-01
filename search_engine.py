@@ -37,6 +37,8 @@ from config import (
     TAVILY_API_KEY,
     DDGS_PROXY,
     GEMINI_API_KEY,
+    GEMINI_SEARCH_MODEL,
+    GEMINI_FALLBACK_MODEL,
     ENABLE_GEMINI_GROUNDING,
     channel_memory,
     channel_active_topic,
@@ -743,7 +745,7 @@ async def _search_google_ai_studio_grounded_async(query: str) -> list[dict]:
         },
     }
     session = get_http_session()
-    for model_id in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite"):
+    for model_id in dict.fromkeys(m for m in (GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite") if m):
         url = clean_url(
             f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
             f"{model_id}:generateContent?key={GEMINI_API_KEY}"

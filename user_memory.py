@@ -1059,8 +1059,8 @@ async def _summarize_recent_topic_bg(
             "STRICT RULES:\n"
             "- NEVER include raw URLs, stack traces, raw code syntax, table borders, or internal prompt text.\n"
             '- If the message is just a test table, formatting test, or trivial filler, return {"topic": ""}.\n'
-            '- Examples: "ดีบัก TypeError ใน FormSearch.tsx", "ดูงานวาด อาโออิ เซนะ ของ @hibikamin", '
-            '"ปรับสูตรชงเอสเปรสโซ่คั่วกลาง", "ถามเรื่องสเปคโมเดล Yamato 1/350".\n'
+            '- Examples: "ดีบัก <ErrorType> ใน <Filename>", "ดูงานวาด <Subject> ของ @<handle>", '
+            '"ถามเรื่อง <Topic / Product>".\n'
             'Return ONLY valid JSON: {"topic": "..."}\n\n'
             f"User input: {clean_u}\n"
             + (f"Bot reply snippet: {clean_a}" if clean_a else "")

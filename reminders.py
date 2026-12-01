@@ -79,7 +79,8 @@ _WEEKDAY_RE = re.compile(
 )
 # Evening day words: default time when none is given, and morning-looking hours are shifted to PM
 _EVENING_DAY_WORD_DEFAULTS = {"เย็นนี้": (18, 0), "คืนนี้": (20, 0), "tonight": (20, 0)}
-_HHMM_RE = re.compile(r"(?<![\d.:/])([01]?\d|2[0-3])[:.]([0-5]\d)(?![\d])\s*(?:น\.?)?")
+_EXPLICIT_TH_POST_MIDNIGHT_RE = re.compile(r"(?:เที่ยงคืน|ตี\s*(?:[1-5]|หนึ่ง|สอง|สาม|สี่|ห้า))")
+_HHMM_RE = re.compile(r"(?<![\d.:/])([01]?\d|2[0-3])[:.]([0-5]\d)(?!\d)\s*(?:น\.?)?")
 _AMPM_RE = re.compile(r"(?<![\d:])(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b", re.IGNORECASE)
 
 # Leading command words / fillers removed from the reminder message
@@ -148,7 +149,9 @@ def parse_reminder_request(raw_text: str, now: datetime | None = None) -> dict:
     A day without a time defaults to 09:00; a time without a day means the next occurrence of that time.
     """
     now = (now or _now_bkk()).astimezone(BKK_TZ)
-    text = _normalize_spoken_times(str(raw_text or "").strip())
+    raw_str = str(raw_text or "").strip()
+    has_explicit_th_post_midnight = bool(_EXPLICIT_TH_POST_MIDNIGHT_RE.search(raw_str))
+    text = _normalize_spoken_times(raw_str)
     spans: list[tuple[int, int]] = []
     due: datetime | None = None
 
@@ -159,7 +162,9 @@ def parse_reminder_request(raw_text: str, now: datetime | None = None) -> dict:
         seconds = _REL_UNIT_SECONDS.get(unit, _REL_UNIT_SECONDS.get(unit.rstrip("."), 60)) * amount
         if m_rel.group(3):
             seconds += _REL_UNIT_SECONDS.get(unit, 60) * 0.5
-        due = (now + timedelta(seconds=seconds)).replace(second=0, microsecond=0)
+        # Keep seconds on relative offsets so 'อีก 1 นาที' at :45 fires in 60s instead of 15s
+        # and 'อีก 0.5 นาที' at :15 never truncates into the past.
+        due = (now + timedelta(seconds=seconds)).replace(microsecond=0)
         spans.append(m_rel.span())
     else:
         target_date = None
@@ -218,16 +223,23 @@ def parse_reminder_request(raw_text: str, now: datetime | None = None) -> dict:
                 )
                 spans.append(m_wd.span())
 
+        explicit_post_midnight_time = has_explicit_th_post_midnight
         if hh_mm is None:
             m_t = _HHMM_RE.search(text)
             if m_t:
-                hh_mm = (int(m_t.group(1)), int(m_t.group(2)))
+                hh_raw = m_t.group(1)
+                hh_mm = (int(hh_raw), int(m_t.group(2)))
+                if hh_raw.startswith("0") and 0 <= hh_mm[0] <= 4:
+                    explicit_post_midnight_time = True
                 spans.append(m_t.span())
             else:
                 m_ap = _AMPM_RE.search(text)
                 if m_ap:
-                    hh = int(m_ap.group(1)) % 12 + (12 if m_ap.group(3).lower() == "pm" else 0)
+                    ap_tok = m_ap.group(3).lower()
+                    hh = int(m_ap.group(1)) % 12 + (12 if ap_tok == "pm" else 0)
                     hh_mm = (hh, int(m_ap.group(2) or 0))
+                    if ap_tok == "am":
+                        explicit_post_midnight_time = True
                     spans.append(m_ap.span())
 
         if target_date is None and weekday_target is None and hh_mm is None:
@@ -237,8 +249,13 @@ def parse_reminder_request(raw_text: str, now: datetime | None = None) -> dict:
             hh, mm = evening_default or _DEFAULT_TIME_WHEN_ONLY_DAY
         else:
             hh, mm = hh_mm
-            if evening_default and 1 <= hh <= 11:
-                hh += 12
+            if evening_default:
+                # 'คืนนี้เที่ยงคืน' / 'คืนนี้ตี 1' / 'tonight at 1am' / 'คืนนี้ 00.30' means after midnight tonight (+1 day)
+                if hh == 0 or (explicit_post_midnight_time and 1 <= hh <= 5):
+                    if target_date is not None:
+                        target_date = target_date + timedelta(days=1)
+                elif 1 <= hh <= 11:
+                    hh += 12
         if weekday_target is not None:
             days_ahead = (weekday_target - now.weekday()) % 7
             candidate = (now + timedelta(days=days_ahead)).replace(hour=hh, minute=mm, second=0, microsecond=0)
@@ -505,28 +522,53 @@ class ReminderActionView(discord.ui.View):
         self.delete_message_on_timeout = False
 
     async def on_timeout(self):
-        if self.message is not None:
-            try:
-                await self.message.edit(view=None)
-            except Exception:
-                pass
+        msg = self.message
+        self.message = None
+        if msg is None:
+            return
+        try:
+            if self.delete_message_on_timeout:
+                await msg.delete()
+            else:
+                await msg.edit(view=None)
+        except Exception:
+            pass
+
+    async def on_error(
+        self, interaction: discord.Interaction, error: Exception, item: discord.ui.Item
+    ) -> None:
+        api_log(
+            f"UI View Error (ReminderActionView / {getattr(item, 'label', type(item).__name__)}) -> "
+            f"{type(error).__name__}: {str(error)[:160]}"
+        )
+        err_msg = f"ติดขัดนิดหน่อยค่ะ (`{type(error).__name__}`) ลองใหม่อีกทีนะคะ"
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(err_msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(err_msg, ephemeral=True)
+        except Exception:
+            pass
 
     @discord.ui.button(label="ยกเลิกการเตือนนี้", style=discord.ButtonStyle.secondary, emoji="🗑️")
     async def btn_cancel(self, interaction: discord.Interaction, button: discord.ui.Button):
         if interaction.user.id != self.owner_id:
             await interaction.response.send_message("ปุ่มนี้ให้เฉพาะคนที่ตั้งการเตือนกดเท่านั้นนะคะ", ephemeral=True)
             return
+        # Acknowledge BEFORE disk + Discord cloud backup so slow I/O never hits the 3-second interaction limit
+        await interaction.response.defer()
         removed = await cancel_reminders(str(self.owner_id), self.reminder_id)
         self.stop()
+        self.message = None
         note = (
             f"ยกเลิกการเตือน `{self.reminder_id}` ให้แล้วค่ะ"
             if removed
             else f"การเตือน `{self.reminder_id}` ไม่อยู่ในรายการแล้วค่ะ (อาจเตือนไปแล้วหรือถูกยกเลิกก่อนหน้านี้)"
         )
         try:
-            await interaction.response.edit_message(content=f"🗑️ {note}", view=None)
+            await interaction.edit_original_response(content=f"🗑️ {note}", view=None)
         except Exception:
-            await interaction.response.send_message(note, ephemeral=True)
+            await interaction.followup.send(note, ephemeral=True)
 
 
 # ------------------------------------------------------------------------------

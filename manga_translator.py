@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.19"
+MANGA_TRANSLATOR_VERSION = "v17.20"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -312,7 +312,7 @@ def _detect_target_translation_lang(user_prompt: str) -> tuple[str, str]:
 def _is_pure_english_or_latin_source(src_text: str) -> bool:
     """
     True when `src_text` contains English/Latin text (or numbers+Latin units like `170cm`,
-    `Character Profile`, `Kairi Yui`, `HP 100`) and NO East Asian (JP/ZH/KR) or Thai characters.
+    `Character Profile`, `170cm`, `HP 100`) and NO East Asian (JP/ZH/KR) or Thai characters.
     Used when translating to a non-English target (e.g. Thai) so original crisp English typography
     on character sheets/posters is preserved untouched on the image!
     """
@@ -662,7 +662,7 @@ async def _recover_omitted_pages_async(
             int(b["bubble_id"]) for b in bubbles if b.get("bubble_id") is not None
         }
         # Exclude character-sheet UI banners / pastel labels / white-paper clusters so intentionally-preserved
-        # English labels (e.g. `Character Profile`, `Kairi Yui`, `170cm`) never trigger unnecessary retries!
+        # English labels (e.g. `Character Profile`, `170cm`, `HP 100`) never trigger unnecessary retries!
         missing_rect_boxes = [
             int(c["bubble_id"])
             for c in page_cv
@@ -1017,15 +1017,15 @@ async def _polish_single_chunk_gemma_async(
         lang_guidance = (
             "- แปลและเกลาทุกช่องให้เป็นภาษาไทยธรรมชาติ ลื่นไหล สะกดถูกต้อง 100% (ไม่มีคำสะกดผิด ไม่มีสระ/วรรณยุกต์สลับตำแหน่ง)\n"
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
-            "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อภาษาอังกฤษอยู่แล้ว (เช่น `Kairi Yui`, `Iwato Pharmaceutical`, `OK`, `HP`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
+            "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
-            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงในคาตาคานะ (ดูจากบริบทเช่น `ノットの名付け親にして彼を弟のように`, `カイリ`, หรือชื่อคนในช่องสิ่งที่ชอบ) ให้ทับศัพท์เสียงอ่านภาษาไทยให้สม่ำเสมอทุกช่องและทุกหน้า (เช่น `ノット` = `น็อต`, `カイリ` = `ไคริ`, `結衣` = `ยุย` หรือ `ยุอิ` อย่างใดอย่างหนึ่งให้เหมือนกันทั้งหมด) ห้ามแปลชื่อตัวละครเป็นคำศัพท์อังกฤษธรรมดาอย่าง `Not` เด็ดขาด\n"
-            "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษ (เช่น `レリック` = `Relic`, `レリクス` = `Relics`, `スート:ハート` = `Suit: Heart`, `ハートビート` = `Heartbeat`, `ブースト` = `Boost`, `レイピア` = `Rapier`, `マナアクセラレーション` = `Mana Acceleration`, `マナリザレクション` = `Mana Resurrection`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่านอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า สำหรับคำผสมคันจิ+คาตาคานะ (เช่น `半人工レリック「スート:ハート」` หรือแม้ OCR เพี้ยนเป็น `半人エレリック「スーツ:ハート」`) ให้แปลส่วนคันจิเป็นไทยและคงศัพท์คาตาคานะเป็นอังกฤษ (`Relic กึ่งเทียม \"Suit: Heart\"`) ห้ามแปลตรงตัวตามพจนานุกรมไทย (`ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) และห้ามเขียนปนกับ `รีลิกส์`\n"
-            "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `生気循環` = `วัฏจักรชีวะ`, `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
+            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงในคาตาคานะ (ดูจากบริบทว่ามีการเรียกชื่อ แทนด้วยสรรพนามบุคคล หรืออยู่ในรายการความสัมพันธ์) ให้ทับศัพท์เสียงอ่านภาษาไทยให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามแปลชื่อตัวละครเป็นคำศัพท์ภาษาอังกฤษหรือคำสามัญตรงตัวเด็ดขาด\n"
+            "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่านอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า สำหรับคำผสมคันจิ+คาตาคานะ ให้แปลส่วนคันจิเป็นไทยและคงศัพท์คาตาคานะเฉพาะทางเป็นอังกฤษ ห้ามแปลศัพท์เฉพาะเหล่านี้ตรงตัวตามพจนานุกรมไทย\n"
+            "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
             "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละครอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม` เด็ดขาด; `Store Owner (male)` ใช้ `ครับ`/กันเอง) และห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ที่มีอยู่ใน `draft` ให้กลายเป็นเพศชาย (`ครับ`/`ผม`) เพราะต้นฉบับ `draft` เห็นเพศตัวละครจากภาพโดยตรง\n"
-            "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้คงตาม Series context / เสียงอ่านทางการหรือเสียงคานะญี่ปุ่นที่ถูกต้อง (เช่น `あおい` = `อาโออิ`, `せな` = `เซนะ`, `なつき` = `นัตสึกิ`) หรือ Romaji ให้สม่ำเสมอ ห้ามแปลชื่อเฉพาะตรงตัว\n"
+            "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้คงตามชื่อที่ปรากฏจริงบนหน้ามังงะหรือ Series context ด้วยเสียงอ่านคานะที่ถูกต้องให้สม่ำเสมอทุกหน้า ห้ามแปลชื่อเฉพาะตรงตัวและห้ามแต่งชื่อตัวละครที่ไม่ได้อยู่ในหน้าเรื่องขึ้นมาเอง\n"
             "- หากต้นฉบับ `src` มีอักษรญี่ปุ่น OCR เพี้ยนเล็กน้อย หรือ `draft` ขาดหายกลางประโยค ให้ดูบริบทช่องก่อนหน้าแล้วแปลให้ครบสมบูรณ์\n"
             "- เกลา `sum` (บริบทของฉาก) ของแต่ละหน้าในชุดนี้ให้สั้น กระชับ เป็นภาษาไทยสะอาดตาด้วย"
         )
@@ -1033,7 +1033,7 @@ async def _polish_single_chunk_gemma_async(
         lang_guidance = (
             f"- Proofread and polish every bubble into natural, idiomatic, accurately spelled {target_lang_name} manga dialogue.\n"
             f"- Use ONLY pure {target_lang_name} script and standard ASCII punctuation (`...`, `~`, `-`, `!`, `?`, `\"`, `'`) — convert Japanese brackets `「」『』` to standard quotes `\"...\"`, with no emojis or heart/music symbols.\n"
-            "- Keep character names (including Katakana names inferred from page context, e.g. `ノット` -> `Knot`/`Nott` instead of common word `Not`) and in-world technical/system/weapon/skill terms (`Relic`/`Relics`, `Suit: Heart`, `Heartbeat`, `Rapier`) consistent across EVERY banner, label, and page.\n"
+            "- Keep character names (including Katakana names inferred from page context — never translate a proper name into an unrelated dictionary word) and in-world technical/system/weapon/skill terms consistent across EVERY banner, label, and page.\n"
             "- Respect visual cues in `spk` strictly: if `spk` describes a detail zoom/crop (e.g. `Detail: chest/bust close-up`, `Detail: right eye`), translate short ambiguous words (`デカい`, `小さい`) to match what is actually shown (e.g. `Huge` / `Large`, NEVER `Tall` for a bust close-up!).\n"
             "- Keep section banners, table labels, and expression tags concise (1-3 words) so they fit cleanly inside compact label boxes.\n"
             "- Preserve Japanese honorifics directly attached with a hyphen (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).\n"
@@ -1402,7 +1402,7 @@ def _normalize_and_validate_bubbles(
         ).strip()
 
         # Keep standalone pure-English/Latin banners, names, and unit labels (e.g. `Character Profile`,
-        # `Kairi Yui`, `170cm`) untouched on the image instead of erasing & re-drawing original English typography!
+        # `HP 100`, `170cm`) untouched on the image instead of erasing & re-drawing original English typography!
         if preserve_english_only and _is_pure_english_or_latin_source(_tmp_src):
             continue
 
@@ -1853,24 +1853,24 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
     if target_lang_name.lower() == "english":
         return (
             "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
-            "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
+            "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
             "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
-            "If a single badge mixes Japanese + English (e.g. `浬 結衣 Kairi Yui`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
+            "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
             "  - CONTEXT-AWARE KATAKANA NAMES & TERMS (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-            "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it consistently as a proper name (e.g. `Knot`/`Nott`, `Kairi`) across EVERY bubble and page — NEVER turn a character's name into an unrelated common word like `Not`!\n"
-            "    * TECHNICAL / IN-WORLD TERMS: Keep Katakana technical/system/form/weapon/skill terms (`レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `レイピア` -> `Rapier`) consistent across EVERY banner, label, and paragraph on ALL pages.\n"
-            "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
+            "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships), render it consistently as a proper name across EVERY bubble and page — NEVER turn a character's name into an unrelated common dictionary word!\n"
+            "    * TECHNICAL / IN-WORLD TERMS: Keep English-origin Katakana technical/system/form/weapon/skill terms consistent across EVERY banner, label, and paragraph on ALL pages.\n"
+            "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye`) so proofreading preserves the exact visual meaning!\n"
         )
     return (
         "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
-        "(e.g. `Character Profile`, `Kairi Yui`, `170cm`) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
+        "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
-        "If a single badge mixes Japanese + English (e.g. `浬 結衣 Kairi Yui`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
+        "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
         "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-        "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships such as `ノット` or `カイリ`), render it in CONSISTENT Thai phonetic spelling (e.g. `ノット` -> `น็อต`, `カイリ` -> `ไคริ`) across EVERY bubble and page — NEVER turn a character's name into an English dictionary word like `Not`!\n"
-        "    * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `レリック` -> `Relic`, `レリクス` -> `Relics`, `スート:ハート` -> `Suit: Heart`, `ハートビート` -> `Heartbeat`, `ブースト` -> `Boost`, `レイピア` -> `Rapier`, `マナアクセラレーション` -> `Mana Acceleration`, `マナリザレクション` -> `Mana Resurrection`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds like `半人工レリック「スート:ハート」`, translate the Kanji prefix into Thai and keep the Katakana terms in English (`Relic กึ่งเทียม \"Suit: Heart\"`). NEVER translate these literally into Thai dictionary meanings (`ของที่ระลึก`, `พระธาตุ`, `วัตถุโบราณ`, `การเต้นของหัวใจ`, `สูท: หัวใจ`) and NEVER mix with `รีลิกส์`.\n"
-        "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`生気循環`, `基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `วัฏจักรชีวะ`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
-        "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye & mole`, `Detail: transformation ring`) so proofreading preserves the exact visual meaning!\n"
+        "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships), render it in CONSISTENT Thai phonetic spelling across EVERY bubble and page — NEVER turn a character's name into an unrelated English dictionary word!\n"
+        "    * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds, translate the Kanji part into Thai and keep the Katakana technical term in English rather than translating it literally into an awkward dictionary word.\n"
+        "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
+        "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye`) so proofreading preserves the exact visual meaning!\n"
     )
 
 
@@ -1976,12 +1976,13 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
     * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
     * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
     * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
-    * **Borderless spoken mumbles, white-outlined side-whispers, narration captions, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `あとで先生に報告だ。`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `ハァ…`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`; make sure `box_2d` covers EVERY single character from the very first top character to the very last bottom character!).
+    * **Borderless spoken mumbles, white-outlined side-whispers, narration captions, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `ハァ…`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`; make sure `box_2d` covers EVERY single character from the very first top character to the very last bottom character!).
   - For EACH unbadged Japanese dialogue/narration/whisper block found, add a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, transcribe `"source_text"`, and provide `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY that Japanese text in its OWN panel — NEVER over faces, hands, or artwork!).
   - NEVER merge unbadged text from another panel into an earlier panel's badge, and NEVER repeat text that already belongs to a numbered badge into an extra `bubble_id: null` entry!
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
   - Identify the actual character speaking each bubble visually (follow the tail; never copy one character's name onto every bubble).
+  - NEVER invent, guess, or borrow a character name from unrelated series or prompt examples! Only use a proper character name if it is explicitly written on the page (e.g. a nameplate/introduction box or spoken dialogue) or provided in Series / Post Context; otherwise label the speaker by visual role + gender (e.g. `Girl (female)`, `Boy (male)`, `Villain (male)`, `Talking Pig (male)`). Also note that a standalone nameplate box (e.g. a small vertical box next to a character showing their name + furigana) introduces THAT character — translate the nameplate as its own entry rather than attributing another character's speech bubble to it!
   - For generic/unnamed roles (e.g. Clerk, Store Owner, Student, Guard, Customer), ALWAYS tag their visually observed gender in `speaker_or_note` — e.g. `Clerk (female)`, `Store Owner (male)`, `Student (female)` — so downstream text proofreading NEVER flips their gender particle!
   - Spoken exclamations, mumbles, and whispers (`まずっ`, `くっ`, `あっ`, `ハァ…`, `ありゃ`) are DIALOGUE — attribute them to the speaking character (NEVER label spoken words as `SFX`).
   - Keep character names, titles/ranks, and faction names consistent across all pages using accurate Japanese phonetics.
@@ -2269,12 +2270,12 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
     * **Radial-line / spiky flash bubbles (`フラッシュ吹き出し`)** with open radiating lines and no closed oval rim;
     * **Border-gapped or overhanging rectangular narration/caption boxes** (e.g. `太った。`, time-skip or location captions);
     * **Tiny 1-2 character exclamation ovals** (e.g. `くっ`, `あっ`, `ん？`, `はっ`);
-    * **Borderless spoken mumbles, white-outlined side-whispers, narration captions, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `ゲヘナの…？`, `あとで先生に報告だ。`, `背中もお腹もプニプニだぁ…`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `ハァ…`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`; make sure `box_2d` covers EVERY single character from the very first top character to the very last bottom character!).
+    * **Borderless spoken mumbles, white-outlined side-whispers, narration captions, or vocalized panting/sighs** written in clean dialogue font (e.g. `まずっ`, `パトロール中`, `たはは…`, `いらっしゃいませー`, `ハァ…`, `はぁー…っ`, `ぜぇ〜…`, `ふーっ` — translate panting/sighs crisply like `แฮ่ก...`, `เฮ้อ...`; make sure `box_2d` covers EVERY single character from the very first top character to the very last bottom character!).
   - For EACH unbadged Japanese dialogue/narration/whisper/profile block found, output a SEPARATE entry with `"bubble_id": null`, `"should_translate": true`, `"source_text"`, and `"box_2d": [ymin, xmin, ymax, xmax]` (4 INTEGERS in `0..1000` tightly enclosing ONLY the Japanese text in its own panel — NEVER over faces, hands, or artwork!).
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
-  - Identify the actual speaker visually; for generic/unnamed roles, ALWAYS tag visually observed gender in `speaker_or_note` (e.g. `Clerk (female)`, `Store Owner (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics; match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
+  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent with the Series / Post Context using accurate Japanese phonetics; match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{
@@ -2591,7 +2592,11 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
         context_hints = []
         if embed_meta_sections:
             context_hints.append("\n".join(embed_meta_sections)[:800])
-        if channel and getattr(channel, "id", None):
+        # v17.20: Only reuse `channel_last_attachment` OCR identification when `cached_hit` matched
+        # THIS exact message/reply (e.g. clicking 'แปลลงภาพ (In-Bubble)' on a just-inspected post).
+        # For fresh `!manga` / `/manga` uploads or new links, NEVER pull stale character rosters
+        # from an unrelated earlier post in the same channel!
+        if cached_hit and channel and getattr(channel, "id", None):
             cached_ocr = get_cached_channel_attachments(channel.id, ttl_sec=1800, max_total_chars=5000)
             if cached_ocr:
                 # Match the LATEST identification block from single-image Gemini, single-image Gemma, OR multi-image OCR

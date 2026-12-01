@@ -180,7 +180,7 @@ async def _extract_and_save_durable_fact_bg(
         )
         topic_rule = (
             "- `topic`: at most ONE concise 1-to-4-word interest topic label (Thai/English/Japanese, <= 40 chars, "
-            "e.g. 'Space Battleship Yamato', 'ชงเอสเปรสโซ่', 'UniFi Network', 'Spring Boot', 'PSO2 NGS') ONLY if the user "
+            "e.g. '<Game or Series Title>', '<Hobby>', '<Hardware or Tech Domain>') ONLY if the user "
             "is genuinely discussing a hobby, game, anime/manga, franchise, hardware/product, or technical domain. "
             "Return `\"\"` for bot names/features (Yukino/Yukipedia), Discord commands, weather, greetings, or generic remarks.\n"
             if do_topic
@@ -437,7 +437,7 @@ async def query_ai_chat(
     if active_topic:
         volatile_ctx_lines.append(
             f"- หัวข้อหลักที่กำลังสนทนาต่อเนื่อง (Active Topic): **{active_topic}** "
-            f"(หากผู้ใช้เรียกชื่อย่อ เช่น 'NGS', 'เกมนี้', 'คลาส' ให้เข้าใจทันทีว่าหมายถึง **{active_topic}**)"
+            f"(หากผู้ใช้เรียกชื่อย่อหรือคำอ้างอิง เช่น 'เรื่องนี้', 'เกมนี้', 'อันนี้' ให้เข้าใจทันทีว่าหมายถึง **{active_topic}**)"
         )
     if tone_cue in _TONE_CUE_INSTRUCTIONS and tone_conf >= 0.70:
         volatile_ctx_lines.append(f"- {_TONE_CUE_INSTRUCTIONS[tone_cue]}")
@@ -449,7 +449,7 @@ async def query_ai_chat(
     elif is_japanese_or_social_media and not is_voice_sys:
         jp_table_suffix = " และห้ามสร้างตารางในคำตอบนี้" if (no_tables_flag or is_fresh_social_embed) else ""
         volatile_ctx_lines.append(
-            "- กฎชื่อศิลปินและชื่อตัวละคร: **คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษร (ห้ามแปลและห้ามทับศัพท์เป็นไทย เช่น `ヤッペン (@yatt83)`)** "
+            "- กฎชื่อศิลปินและชื่อตัวละคร: **คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษร (ห้ามแปลและห้ามทับศัพท์เป็นไทย เช่น `<Original Artist Name> (@<handle>)`)** "
             "ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้ใช้ตาม Canonical Names ด้วยเสียงอ่านทางการ/คานะที่ถูกต้องหรือ Romaji "
             f"ห้ามแปลชื่อตัวละครตรงตัว{jp_table_suffix}"
         )

@@ -1122,7 +1122,7 @@ async def validate_favorite_topic_with_decision_1(
             "type": "noul",
             "instructions": (
                 "Is the Candidate Favorite Topic already covered by, a duplicate of, or closely synonymous with "
-                "one of the Existing Saved Favorite Topics (e.g. 'PSO2' when 'PSO2 NGS' is already listed)? "
+                "one of the Existing Saved Favorite Topics (e.g. '<Short Alias>' when '<Full Title>' is already listed)? "
                 "Answer NO if Existing Saved Favorite Topics is '(None)' or the candidate is a distinct interest."
             ),
         },

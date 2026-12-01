@@ -4,7 +4,7 @@ or as zero-cost pre-checks.
 
 Why this exists:
 - Intent regexes were hand-written alternations, so adding a word meant editing regex syntax, and
-  several had subtle boundary bugs (`\\b` does not work after Thai combining marks, and `\\b` between
+  several had subtle boundary bugs (`\b` does not work after Thai combining marks, and `\b` between
   Thai and Latin text blocks matches such as 'เกมgenshin').
 - Here each intent is a list of plain terms. `term_to_regex()` escapes them and applies the correct
   boundary rule: Latin terms get ASCII-only boundaries, Thai/CJK terms get none (Thai has no spaces).
@@ -217,9 +217,10 @@ _LOCK = threading.Lock()
 _overrides: dict[str, dict[str, list[str]]] = {}
 
 
-def _effective_terms(intent: str) -> list[str]:
+def _effective_terms(intent: str, overrides_snapshot: dict | None = None) -> list[str]:
     entry = LEXICON[intent]
-    ov = _overrides.get(intent) or {}
+    ov_map = _overrides if overrides_snapshot is None else overrides_snapshot
+    ov = ov_map.get(intent) or {}
     removed = {t.lower() for t in ov.get("remove", [])}
     seen: set[str] = set()
     out: list[str] = []
@@ -316,6 +317,7 @@ def _clean_term(term: str) -> str:
 
 def apply_overrides(raw: dict | None) -> list[str]:
     """Validates and applies `{intent: {"add": [...], "remove": [...]}}`. Returns warnings for skipped items."""
+    global _overrides
     warnings: list[str] = []
     clean: dict[str, dict[str, list[str]]] = {}
     for intent, ov in (raw or {}).items():
@@ -332,8 +334,7 @@ def apply_overrides(raw: dict | None) -> list[str]:
         if adds or removes:
             clean[intent] = {"add": adds, "remove": removes}
     with _LOCK:
-        _overrides.clear()
-        _overrides.update(clean)
+        _overrides = clean
         _recompile_all()
     return warnings
 
@@ -349,11 +350,20 @@ def add_term(intent: str, term: str) -> tuple[bool, str]:
     t = _clean_term(term)
     if not t:
         return False, "invalid_term"
+    t_key = t.lower()
     ov = export_overrides()
     entry = ov.setdefault(intent, {"add": [], "remove": []})
-    entry["remove"] = [x for x in entry["remove"] if x.lower() != t.lower()]
-    if t.lower() in {x.lower() for x in _effective_terms(intent)}:
-        apply_overrides(ov)
+    was_removed = any(x.lower() == t_key for x in entry["remove"])
+    entry["remove"] = [x for x in entry["remove"] if x.lower() != t_key]
+    builtin_keys = {re.sub(r"\s+", " ", x.strip()).lower() for x in LEXICON[intent].terms}
+    if t_key in builtin_keys:
+        if was_removed:
+            apply_overrides(ov)
+            return True, "added"
+        return True, "already_present"
+    if t_key in {x.lower() for x in entry["add"]}:
+        if was_removed:
+            apply_overrides(ov)
         return True, "already_present"
     if len(entry["add"]) >= MAX_OVERRIDE_TERMS_PER_INTENT:
         return False, "limit"
@@ -368,15 +378,16 @@ def remove_term(intent: str, term: str) -> tuple[bool, str]:
     t = _clean_term(term)
     if not t:
         return False, "invalid_term"
+    t_key = t.lower()
     ov = export_overrides()
     entry = ov.setdefault(intent, {"add": [], "remove": []})
     before_adds = len(entry["add"])
-    entry["add"] = [x for x in entry["add"] if x.lower() != t.lower()]
-    is_builtin = t.lower() in {x.lower() for x in LEXICON[intent].terms}
+    entry["add"] = [x for x in entry["add"] if x.lower() != t_key]
+    is_builtin = t_key in {re.sub(r"\s+", " ", x.strip()).lower() for x in LEXICON[intent].terms}
     if is_builtin:
         if intent in _ADD_ONLY_INTENTS:
             return False, "add_only"
-        if t.lower() not in {x.lower() for x in entry["remove"]}:
+        if t_key not in {x.lower() for x in entry["remove"]}:
             entry["remove"].append(t)
     elif len(entry["add"]) == before_adds:
         return False, "not_found"
@@ -394,7 +405,11 @@ def reset_overrides(intent: str | None = None) -> None:
 
 
 def list_terms(intent: str) -> list[str]:
-    return _effective_terms(intent) if intent in LEXICON else []
+    if intent not in LEXICON:
+        return []
+    with _LOCK:
+        snap = _overrides
+    return _effective_terms(intent, overrides_snapshot=snap)
 
 
 def explain(text: str) -> dict[str, list[str]]:

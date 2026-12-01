@@ -231,6 +231,9 @@ def _looks_like_compound_request(text: str) -> bool:
         hit_domains += 1
     if re.search(r"(ข่าว|ราคา|ค้นหา|สรุป|เช็คข้อมูล|\bsearch\b|\bnews\b|\bprice\b)", text, re.IGNORECASE):
         hit_domains += 1
+    if is_reminder_command_text(text) or re.search(
+        r"(?:เตือน(?:ความจำ)?|ตั้งเตือน|\bremind(?:er)?s?\b)", text, re.IGNORECASE):
+        hit_domains += 1
     return hit_domains >= 2
 
 
@@ -255,8 +258,9 @@ def _resolve_mass_ping(message: discord.Message, user_text: str, answer: str) ->
     if guild is None or not answer or not _MASS_PING_REQUEST_REGEX.search(user_text or ""):
         return None, answer
     # ASCII lookahead so `@everyoneทุกคน` / `@hereมาดูหน่อย` without a space still matches cleanly
-    wants_everyone = bool(re.search(r"@(?:everyone|here)(?![A-Za-z0-9_])", answer))
-    role_ids = {int(r) for r in re.findall(r"<@&(\d+)>", answer)}
+    prose_only = re.sub(r"```[\s\S]*?```|`[^`\n]+`", " ", answer)
+    wants_everyone = bool(re.search(r"@(?:everyone|here)(?![A-Za-z0-9_])", prose_only))
+    role_ids = {int(r) for r in re.findall(r"<@&(\d+)>", prose_only)}
     if not wants_everyone and not role_ids:
         return None, answer
 
@@ -1031,11 +1035,12 @@ async def on_message(message: discord.Message):
         user_id=message.author.id,
     )
     is_mem_trigger = is_memory_command_text(message.content)
+    is_rem_trigger = is_reminder_command_text(message.content)
 
     ref_msg = await resolve_referenced_message(message) if message.reference else None
     is_reply = bool(ref_msg and bot.user and ref_msg.author.id == bot.user.id)
     has_audio = any(a.filename.lower().endswith(AUDIO_EXTENSIONS) for a in message.attachments)
-    if not (is_dm or is_ai_chan or is_mentioned or is_reply or has_audio or is_ot_trigger or is_mem_trigger):
+    if not (is_dm or is_ai_chan or is_mentioned or is_reply or has_audio or is_ot_trigger or is_mem_trigger or is_rem_trigger):
         return
 
     clean_prompt = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
@@ -1317,7 +1322,7 @@ async def on_message(message: discord.Message):
             user_request = (
                 f"{clean_prompt}\n"
                 "(ผู้ใช้ส่งลิงก์นี้มาให้ เล่าเหตุการณ์และบริบทของโพสต์โดยเชื่อมโยงแคปชัน ชื่อผู้วาด และบทสนทนาในภาพเป็นย่อหน้าสนทนาต่อเนื่อง "
-                "แปลบทพูดสำคัญให้เป็นธรรมชาติ คงชื่อผู้วาด/ศิลปินตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย (เช่น `ヤッペン (@yatt83)`) "
+                "แปลบทพูดสำคัญให้เป็นธรรมชาติ คงชื่อผู้วาด/ศิลปินตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย (เช่น `<Original Artist Name> (@<handle>)`) "
                 "ใช้ชื่อตัวละครตาม Canonical Names ไม่ต้องวางลิงก์โพสต์ซ้ำ แล้วแทรกความเห็นส่วนตัวสั้นๆ ลงไปอย่างเป็นธรรมชาติโดยไม่ตั้งหัวข้อและไม่จบด้วยคำถามชวนคุย)"
             )
         elif clean_prompt or spoken_clip_text:

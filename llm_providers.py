@@ -741,14 +741,14 @@ async def _discover_active_gemini_flash_model(force_remote: bool = False) -> lis
     5. `gemini-3.8-flash` (also prioritized directly via `preferred_models` for coding/complex tasks)
     """
     preferred_seed = [
+        GEMINI_SEARCH_MODEL,
+        GEMINI_FALLBACK_MODEL,
+        GEMINI_PREVIEW_MODEL,
         "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite",
         "gemini-3-flash-preview",
         "gemini-3.6-flash",
         GEMINI_CODE_FLASH_MODEL,
-        GEMINI_SEARCH_MODEL,
-        GEMINI_FALLBACK_MODEL,
-        GEMINI_PREVIEW_MODEL,
     ]
     seen = set()
     deduped = [x for x in preferred_seed if x and not (x in seen or seen.add(x))]
@@ -2004,74 +2004,83 @@ async def call_groq_chat(
             groq_payload["tool_choice"] = "auto"
 
         t0 = time.monotonic()
-        async with session.post(
-            chat_url, headers=headers, json=groq_payload, timeout=aiohttp.ClientTimeout(total=req_timeout)
-        ) as resp:
-            elapsed = time.monotonic() - t0
-            if resp.status == 200:
-                g_data = await resp.json()
-                msg_obj = g_data["choices"][0]["message"] or {}
-                tool_calls = msg_obj.get("tool_calls") or []
+        try:
+            async with session.post(
+                chat_url, headers=headers, json=groq_payload, timeout=aiohttp.ClientTimeout(total=req_timeout)
+            ) as resp:
+                elapsed = time.monotonic() - t0
+                if resp.status == 200:
+                    g_data = await resp.json()
+                    msg_obj = g_data["choices"][0]["message"] or {}
+                    tool_calls = msg_obj.get("tool_calls") or []
 
-                if tool_calls and allow_tools_now and tool_ctx is not None:
-                    work_msgs.append({
-                        "role": "assistant",
-                        "content": msg_obj.get("content") or "",
-                        "tool_calls": tool_calls,
-                    })
-                    parsed_calls = [
-                        (
-                            (tc.get("function") or {}).get("name", ""),
-                            (tc.get("function") or {}).get("arguments", "{}"),
-                        )
-                        for tc in tool_calls
-                    ]
-                    obs_list = await execute_tool_calls_parallel(parsed_calls, tool_ctx)
-                    _record_tool_observations_on_ctx(tool_ctx, parsed_calls, obs_list)
-                    for tc, obs_text in zip(tool_calls, obs_list):
+                    if tool_calls and allow_tools_now and tool_ctx is not None:
                         work_msgs.append({
-                            "role": "tool",
-                            "tool_call_id": tc.get("id") or f"call_{r_idx}",
-                            "name": (tc.get("function") or {}).get("name", ""),
-                            "content": obs_text,
+                            "role": "assistant",
+                            "content": msg_obj.get("content") or "",
+                            "tool_calls": tool_calls,
                         })
-                    continue
+                        parsed_calls = [
+                            (
+                                (tc.get("function") or {}).get("name", ""),
+                                (tc.get("function") or {}).get("arguments", "{}"),
+                            )
+                            for tc in tool_calls
+                        ]
+                        obs_list = await execute_tool_calls_parallel(parsed_calls, tool_ctx)
+                        _record_tool_observations_on_ctx(tool_ctx, parsed_calls, obs_list)
+                        for tc, obs_text in zip(tool_calls, obs_list):
+                            work_msgs.append({
+                                "role": "tool",
+                                "tool_call_id": tc.get("id") or f"call_{r_idx}",
+                                "name": (tc.get("function") or {}).get("name", ""),
+                                "content": obs_text,
+                            })
+                        continue
 
-                content = msg_obj.get("content") or ""
-                content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
-                if not content:
+                    content = msg_obj.get("content") or ""
+                    content = re.sub(r"<think>[\s\S]*?</think>", "", content).strip()
+                    if not content:
+                        api_log(
+                            f"Groq ({purpose}) -> {groq_model} empty output ({elapsed:.2f}s"
+                            + (f", tools={len(tool_ctx.tools_used)}" if (tool_ctx and tool_ctx.tools_used) else "")
+                            + ")"
+                        )
+                        return ""
+                    if not is_coding and groq_model != GROQ_CODE_MODEL:
+                        state.active_groq_search_model = groq_model
+                    state.record_provider_call("groq")
                     api_log(
-                        f"Groq ({purpose}) -> {groq_model} empty output ({elapsed:.2f}s"
+                        f"Groq ({purpose}) -> {groq_model} 200 OK ({elapsed:.2f}s"
                         + (f", tools={len(tool_ctx.tools_used)}" if (tool_ctx and tool_ctx.tools_used) else "")
                         + ")"
                     )
+                    return content
+                else:
+                    err_txt = await resp.text()
+                    if resp.status == 400 and allow_tools_now and ("tool" in err_txt.lower() or "function" in err_txt.lower()):
+                        tools_enabled = False
+                        api_log(f"Groq ({purpose}) -> {groq_model} HTTP 400 tool_use note; retrying without tools")
+                        continue
+                    if resp.status == 429:
+                        _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 60.0
+                    elif resp.status == 413:
+                        _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 30.0
+                    elif resp.status == 404:
+                        _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 3600.0
+                        await discover_available_groq_models(force_refresh=True)
+                    elif resp.status == 400:
+                        _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 30.0
+                    elif resp.status >= 500:
+                        _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 60.0
+                    api_log(f"Groq ({purpose}) -> {groq_model} HTTP {resp.status} ({elapsed:.2f}s): {err_txt[:120]}")
                     return ""
-                if not is_coding and groq_model != GROQ_CODE_MODEL:
-                    state.active_groq_search_model = groq_model
-                state.record_provider_call("groq")
-                api_log(
-                    f"Groq ({purpose}) -> {groq_model} 200 OK ({elapsed:.2f}s"
-                    + (f", tools={len(tool_ctx.tools_used)}" if (tool_ctx and tool_ctx.tools_used) else "")
-                    + ")"
-                )
-                return content
-            else:
-                err_txt = await resp.text()
-                if resp.status == 400 and allow_tools_now and ("tool" in err_txt.lower() or "function" in err_txt.lower()):
-                    tools_enabled = False
-                    api_log(f"Groq ({purpose}) -> {groq_model} HTTP 400 tool_use note; retrying without tools")
-                    continue
-                if resp.status == 429:
-                    _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 60.0
-                elif resp.status == 413:
-                    _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 30.0
-                elif resp.status == 404:
-                    _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 3600.0
-                    await discover_available_groq_models(force_refresh=True)
-                elif resp.status == 400:
-                    _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 30.0
-                api_log(f"Groq ({purpose}) -> {groq_model} HTTP {resp.status} ({elapsed:.2f}s): {err_txt[:120]}")
-                return ""
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            _GROQ_MODEL_COOLDOWN_UNTIL[groq_model] = time.time() + 60.0
+            api_log(f"Groq ({purpose}) -> {groq_model} failed ({type(e).__name__}, {time.monotonic() - t0:.2f}s); cooldown 60s")
+            return ""
     return ""
 
 # ==============================================================================
