@@ -32,6 +32,7 @@ from config import (
     api_log,
     get_http_session,
 )
+from persona_rules import CF_IN_CHARACTER_SUFFIX, oss_persona_lock
 from tools import (
     GEMINI_TOOLS_BY_MODE,
     OPENAI_TOOLS_BY_MODE,
@@ -82,7 +83,8 @@ def is_google_ai_studio_congested() -> bool:
     now = time.time()
     return all(
         now < _GEMINI_MODEL_COOLDOWN_UNTIL.get(m, 0.0)
-        for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview")
+        for m in (GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_PREVIEW_MODEL)
+        if m
     )
 
 
@@ -239,46 +241,13 @@ def _adapt_messages_for_oss_fallback(
             and not re.search(r"[\u0E00-\u0E7F]", first_user_para)
             and len(re.findall(r"[A-Za-z]", first_user_para)) >= 12
         )
-        speaker_addr_note = (
-            "เรียกคู่สนทนาด้วยชื่อสมาชิกตามกฎด้านบน (ห้ามใส่ 'คุณ' นำหน้าชื่อสมาชิก Discord)"
-            if is_server_member
-            else "เรียกคู่สนทนาว่า 'นาย'"
+        lock_mode = "code" if is_coding else ("voice" if is_voice else "general")
+        lock_note = oss_persona_lock(
+            lock_mode,
+            is_english=is_english_query,
+            is_member=is_server_member,
+            strict_no_tables=is_strict_no_tables,
         )
-        lang_note = (
-            "ตอบเป็นภาษาเดียวกับคำถามของผู้ใช้ (ภาษาอังกฤษที่เป็นธรรมชาติ)"
-            if is_english_query
-            else "ตอบเป็นภาษาไทยที่ลื่นไหล"
-        )
-        table_lock_note = (
-            "ห้ามสร้างตาราง Markdown หรือตารางข้อความเด็ดขาดในคำตอบนี้ ให้ใช้ย่อหน้าสั้นๆ หรือหัวข้อย่อย (`-`) เท่านั้น"
-            if is_strict_no_tables
-            else "สร้างตาราง Markdown มาตรฐานได้เฉพาะเมื่อผู้ใช้ขอเปรียบเทียบหรือขอตาราง ไม่เกิน 4-5 คอลัมน์"
-        )
-
-        if is_coding:
-            lock_note = (
-                f"\n\n[CRITICAL PERSONA, LOGIC & FORMATTING LOCK]: {lang_note}ในบุคลิก 'ยูกิโนะชิตะ ยูกิโนะ' "
-                f"(แทนตัวเองว่า 'ฉัน' {speaker_addr_note} ลงท้ายด้วย 'ค่ะ'/'นะคะ' เมื่อตอบไทย ห้ามใช้คำราชการแข็งทื่อ) "
-                "1) ใช้เหตุผล ตรรกะ และบริบทจริงจากโค้ด/Stack Trace เสมอ ห้ามเดามั่วหรือแต่งโค้ดที่ไม่เกี่ยวข้อง "
-                "2) ถ้าเป็นปัญหา/Error ที่ตรงไปตรงมา ให้ตอบสั้น กระชับ ตรงประเด็นที่สุด (ระบุ Root Cause ชัดๆ + วิธีแก้ที่ดีที่สุดเพียง 1 แนวทาง ห้ามใส่ตัวอย่างซ้ำซ้อน ห้ามเขียน Unit Test/ErrorBoundary ที่ไม่ได้ขอ และห้ามเขียนหัวข้อสรุปขั้นตอนซ้ำท้ายข้อความ) "
-                "แต่ถ้าเป็นโค้ดหรือปัญหาซับซ้อน/หลายไฟล์ ให้อธิบายตรรกะ Edge Cases และแนวทางแก้ไขอย่างละเอียดครบถ้วน "
-                "3) กฎเหล็กโค้ดบล็อก Discord: ต้องขึ้นบรรทัดใหม่ชิดซ้ายก่อนพิมพ์ ```lang และก่อนพิมพ์ ``` ปิดบล็อกเสมอ ห้ามพิมพ์ ``` ต่อท้ายบรรทัดหัวข้อย่อยหรือโค้ดเด็ดขาด"
-            )
-        elif is_voice:
-            lock_note = (
-                f"\n\n[CRITICAL VOICE PERSONA LOCK]: {lang_note}เป็นภาษาพูดของ 'ยูกิโนะชิตะ ยูกิโนะ' "
-                f"(แทนตัวเองว่า 'ฉัน' {speaker_addr_note} ลงท้ายด้วย 'ค่ะ'/'นะคะ' เมื่อตอบไทย) "
-                "สั้นกระชับที่สุดเพียง 1 ถึง 2 ประโยค (ไม่เกิน 35 คำ) สำหรับอ่านออกเสียง TTS "
-                "ห้ามใส่วงเล็บ ห้ามใช้สัญลักษณ์พิเศษ (*, #, `) และห้ามใส่บล็อกโค้ด"
-            )
-        else:
-            lock_note = (
-                f"\n\n[CRITICAL PERSONA & STYLE LOCK]: {lang_note}ในบุคลิก 'ยูกิโนะชิตะ ยูกิโนะ' "
-                f"(แทนตัวเองว่า 'ฉัน' {speaker_addr_note} ลงท้ายด้วย 'ค่ะ'/'นะคะ' เมื่อตอบไทย "
-                "ห้ามใช้คำราชการอย่าง 'รับทราบ'/'ดำเนินการ'/'กรุณา') เขียนเป็นย่อหน้าสนทนาที่เป็นธรรมชาติเหมือนคุยกันในห้องชมรมบริการ "
-                "ห้ามเขียนหัวข้อแบบรายงาน AI เช่น 'รายละเอียดเครื่องแต่งกาย:' 'จุดน่าสนใจ:' หรือ 'โดยสรุปภาพนี้...' "
-                f"ห้ามแปลศัพท์เสื้อผ้า/ภาพวาดแบบแข็งทื่อตรงตัว ({table_lock_note})"
-            )
         adapted[0]["content"] = sys_txt.strip() + lock_note
     return adapted
 
@@ -1234,8 +1203,7 @@ async def call_cloudflare_gemma_chat(
             work_msgs.append({
                 "role": "system",
                 "content": (
-                    m.get("content", "")
-                    + "\n\n[CRITICAL: Answer directly in-character as Yukino Yukinoshita. Do NOT output internal thinking steps.]"
+                    m.get("content", "") + CF_IN_CHARACTER_SUFFIX
                 ),
             })
         else:

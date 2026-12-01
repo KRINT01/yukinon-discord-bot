@@ -71,6 +71,7 @@ _FAV_TOPIC_NOISE_TOKENS = frozenset({
     "bot", "discord", "ot", "unknown", "user",
     "ping", "ram", "status", "memory", "profile", "scribe", "stopscribe", "voice",
     "imagine", "manga", "wakeword", "vstatus", "join", "leave", "sync", "ask", "source", "clear", "calc", "help", "menu",
+    "remind", "reminder", "reminders",
     "row", "col", "column", "header", "cell", "table", "error", "undefined", "null", "test",
 })
 
@@ -701,6 +702,31 @@ def _read_user_profiles_local_sync() -> dict | None:
         return None
 
 
+INTENT_LEXICON_META_FIELD = "intent_lexicon"
+
+
+def _apply_saved_intent_lexicon() -> None:
+    """Re-applies owner `!lexicon` overrides stored in `_meta` (survives Render redeploys via the Discord backup)."""
+    from intent_lexicon import apply_overrides
+
+    saved = (user_profiles.get(META_KEY) or {}).get(INTENT_LEXICON_META_FIELD)
+    warnings = apply_overrides(saved if isinstance(saved, dict) else {})
+    if saved:
+        api_log(f"IntentLexicon -> applied saved overrides for {len(saved)} intent(s)"
+                + (f" ({'; '.join(warnings)[:120]})" if warnings else ""))
+
+
+async def save_intent_lexicon_overrides() -> None:
+    """Persists the current lexicon overrides into `_meta` and force-backs-up to Discord."""
+    global _DIRTY_SINCE_LAST_BACKUP
+    from intent_lexicon import export_overrides
+
+    user_profiles.setdefault(META_KEY, {})[INTENT_LEXICON_META_FIELD] = export_overrides()
+    _DIRTY_SINCE_LAST_BACKUP = True
+    await save_user_profiles_local_async()
+    await backup_user_profiles_to_discord(force=True)
+
+
 def _apply_loaded_user_profiles(data: dict | None) -> None:
     """Mutates `user_profiles` in place so bot.py / ui_interactions.py references stay on the same dict object."""
     if data is None:
@@ -708,6 +734,7 @@ def _apply_loaded_user_profiles(data: dict | None) -> None:
     user_profiles.clear()
     user_profiles.update(data)
     print(f"[User Memory] Loaded {user_profile_count()} user profile(s) from local disk.", flush=True)
+    _apply_saved_intent_lexicon()
 
 
 def load_user_profiles_local():
@@ -715,10 +742,27 @@ def load_user_profiles_local():
     _apply_loaded_user_profiles(_read_user_profiles_local_sync())
 
 
-def _write_profiles_json_atomic_sync(serialized_json: str) -> None:
+# Snapshot sequence numbers: worker threads can finish out of order, so a write is skipped
+# when a newer snapshot already reached disk (an older snapshot must never overwrite it).
+_SAVE_SNAPSHOT_SEQ = 0
+_LAST_WRITTEN_SEQ = 0
+
+
+def _next_save_seq() -> int:
+    global _SAVE_SNAPSHOT_SEQ
+    _SAVE_SNAPSHOT_SEQ += 1
+    return _SAVE_SNAPSHOT_SEQ
+
+
+def _write_profiles_json_atomic_sync(serialized_json: str, snapshot_seq: int | None = None) -> None:
     """Thread-safe atomic disk flush via temp-file + os.replace so restarts never corrupt JSON."""
+    global _LAST_WRITTEN_SEQ
     tmp_path = f"{USER_PROFILES_FILE}.tmp"
     with _LOCAL_SAVE_THREAD_LOCK:
+        if snapshot_seq is not None:
+            if snapshot_seq <= _LAST_WRITTEN_SEQ:
+                return
+            _LAST_WRITTEN_SEQ = snapshot_seq
         try:
             with open(tmp_path, "w", encoding="utf-8") as f:
                 f.write(serialized_json)
@@ -739,7 +783,7 @@ def save_user_profiles_local():
     except Exception as e:
         print(f"[User Memory] Local serialize warning: {e}", flush=True)
         return
-    _write_profiles_json_atomic_sync(payload_str)
+    _write_profiles_json_atomic_sync(payload_str, _next_save_seq())
 
 
 async def save_user_profiles_local_async():
@@ -750,10 +794,11 @@ async def save_user_profiles_local_async():
     """
     try:
         payload_str = json.dumps(user_profiles, ensure_ascii=False, indent=2)
+        snapshot_seq = _next_save_seq()
     except Exception as e:
         print(f"[User Memory] Local serialize warning: {e}", flush=True)
         return
-    await asyncio.to_thread(_write_profiles_json_atomic_sync, payload_str)
+    await asyncio.to_thread(_write_profiles_json_atomic_sync, payload_str, snapshot_seq)
 
 
 def _find_backup_channel(bot: discord.Client):
@@ -789,6 +834,7 @@ async def restore_user_profiles_from_discord(bot: discord.Client):
                             data = json.loads(raw.decode("utf-8"))
                             if isinstance(data, dict) and data:
                                 user_profiles.update(data)
+                                _apply_saved_intent_lexicon()
                                 await save_user_profiles_local_async()
                                 print(
                                     f"[User Memory] Restored {user_profile_count()} user profile(s) "
@@ -825,7 +871,9 @@ async def restore_user_profiles_from_discord(bot: discord.Client):
                     async with sem:
                         audited = await audit_favorite_topics_with_decision_1(cur_favs, purpose="StartupTopicAudit")
                         if audited is not None and audited != cur_favs:
-                            prof_obj["favorite_topics"] = audited[-12:]
+                            dropped = {f for f in cur_favs if f not in audited}
+                            live_favs = list(prof_obj.get("favorite_topics") or [])
+                            prof_obj["favorite_topics"] = [f for f in live_favs if f not in dropped][-12:]
                             return True
                         return False
 
@@ -941,17 +989,37 @@ def ensure_user_profile_exists(
     return prof
 
 
-def _dedupe_clean_list(items: list[str], max_items: int = 12, max_item_len: int = 140) -> list[str]:
+def _dedupe_clean_list(
+    items: list[str], max_items: int = 12, max_item_len: int = 140, keep_latest: bool = False
+) -> list[str]:
+    """
+    Normalizes, dedupes (case-insensitive), and caps a memory list.
+    `keep_latest=False` keeps the first `max_items` (permanent lists such as `pinned_facts`).
+    `keep_latest=True` keeps the newest `max_items` in original order (rolling lists such as
+    `recent_topics`, `custom_notes`, `favorite_topics`), so a full list never drops the new entry.
+    """
+    seq = reversed(list(items)) if keep_latest else items
     out: list[str] = []
     seen_lower: set[str] = set()
-    for raw in items:
+    for raw in seq:
         s = re.sub(r"\s+", " ", str(raw or "")).strip()[:max_item_len]
         if s and s.lower() not in seen_lower:
             seen_lower.add(s.lower())
             out.append(s)
             if len(out) >= max_items:
                 break
-    return out
+    return out[::-1] if keep_latest else out
+
+
+MAX_PINNED_FACTS = 15
+_PINNED_FULL_NOTICE = (
+    "[Memory Notice: Pinned facts are full ({n}/15). Nothing was saved. "
+    "Ask the user which pinned fact to delete first.]"
+)
+_PINNED_FULL_REPLY_TH = (
+    "ข้อมูลถาวรที่ปักหมุดไว้เต็มแล้วค่ะ (`15/15`) ฉันเลยยังไม่ได้บันทึกเรื่องนี้นะคะ "
+    "ลบรายการเก่าออกก่อนสักข้อ เช่น `ลบปักหมุด P1` แล้วค่อยสั่งใหม่ค่ะ"
+)
 
 
 async def _summarize_recent_topic_bg(
@@ -1046,7 +1114,7 @@ async def _summarize_recent_topic_bg(
         elif _is_valid_recent_topic(summary):
             recents[idx] = summary
             # Deduplicate consecutive/duplicate entries
-            recents = _dedupe_clean_list(recents, max_items=6, max_item_len=80)
+            recents = _dedupe_clean_list(recents, max_items=6, max_item_len=80, keep_latest=True)
         else:
             return
 
@@ -1179,7 +1247,10 @@ async def consolidate_user_memory_async(uid_str: str):
                     from llm import audit_favorite_topics_with_decision_1
                     audited_favs = await audit_favorite_topics_with_decision_1(cur_favs, purpose="ConsolidateTopicAudit")
                     if audited_favs is not None and audited_favs != cur_favs:
-                        prof["favorite_topics"] = audited_favs[-12:]
+                        # Only drop topics the audit rejected; keep any topic added during the await
+                        dropped = {f for f in cur_favs if f not in audited_favs}
+                        live_favs = list(prof.get("favorite_topics") or [])
+                        prof["favorite_topics"] = [f for f in live_favs if f not in dropped][-12:]
                 except Exception:
                     pass
             _DIRTY_SINCE_LAST_BACKUP = True
@@ -1302,7 +1373,7 @@ def record_user_interaction(
         recents = list(profile.get("recent_topics") or [])
         if not recents or recents[-1].lower() != condensed_recent.lower():
             recents.append(condensed_recent)
-            profile["recent_topics"] = _dedupe_clean_list(recents, max_items=6, max_item_len=80)
+            profile["recent_topics"] = _dedupe_clean_list(recents, max_items=6, max_item_len=80, keep_latest=True)
             if wants_bg_summary:
                 _schedule_bg_task(
                     _summarize_recent_topic_bg(uid_str, condensed_recent, memo_prompt, assistant_reply)
@@ -1484,10 +1555,10 @@ def resolve_user_mentions_and_build_dossier(
 # ==============================================================================
 MEMORY_COMMAND_REGEX = re.compile(
     r"^(?:"
-    r"(?:ดู|เช็ค|เปิด|แสดง|สรุป|แก้|แก้ไข|อัปเดต|ลบ|ล้าง|รีเซ็ต)\s*(?:ข้อมูล)?(?:ความจำ|โปรไฟล์|บันทึกความจำ)\b|"
-    r"(?:ความจำ|โปรไฟล์)(?:ของฉัน|ส่วนตัว)\b|"
-    r"(?:จำไว้ว่า|ช่วยจำว่า|ปักหมุดความจำว่า?|บันทึกความจำว่า|เพิ่มบันทึก|เพิ่มโน้ต|เพิ่มหัวข้อที่ชอบ|เพิ่มความสนใจ)\b|"
-    r"(?:แก้|แก้ไข|อัปเดต|ลบ|ล้าง)\s*(?:ข้อมูลถาวร|ปักหมุด|หัวข้อที่ชอบ|ความสนใจ|บันทึก|โน้ต|เรื่องล่าสุด|หัวข้อล่าสุด|ชื่อแสดงผล)\b|"
+    r"(?:ดู|เช็ค|เปิด|แสดง|สรุป|แก้|แก้ไข|อัปเดต|ลบ|ล้าง|รีเซ็ต)\s*(?:ข้อมูล)?(?:ความจำ|โปรไฟล์|บันทึกความจำ)(?:\b|(?=\s|$))|"
+    r"(?:ความจำ|โปรไฟล์)(?:ของฉัน|ส่วนตัว)(?:\b|(?=\s|$))|"
+    r"(?:จำไว้ว่า|ช่วยจำว่า|ปักหมุดความจำว่า?|บันทึกความจำว่า|เพิ่มบันทึก|เพิ่มโน้ต|เพิ่มหัวข้อที่ชอบ|เพิ่มความสนใจ)(?:\b|(?=\s|$))|"
+    r"(?:แก้|แก้ไข|อัปเดต|ลบ|ล้าง)\s*(?:ข้อมูลถาวร|ปักหมุด|หัวข้อที่ชอบ|ความสนใจ|บันทึก|โน้ต|เรื่องล่าสุด|หัวข้อล่าสุด|ชื่อแสดงผล)(?:\b|(?=\s|$))|"
     r"(?:view|show|edit|update|clear|reset)\s+(?:my\s+)?(?:memory|profile)\b|"
     r"remember\s+that\b"
     r")",
@@ -1518,13 +1589,13 @@ async def update_user_memory_fields(
         if clean_disp:
             prof["display_name"] = clean_disp
     if pinned_facts is not None:
-        prof["pinned_facts"] = _dedupe_clean_list(pinned_facts, max_items=15, max_item_len=150)
+        prof["pinned_facts"] = _dedupe_clean_list(pinned_facts, max_items=MAX_PINNED_FACTS, max_item_len=150)
     if favorite_topics is not None:
-        prof["favorite_topics"] = _dedupe_clean_list(favorite_topics, max_items=12, max_item_len=80)
+        prof["favorite_topics"] = _dedupe_clean_list(favorite_topics, max_items=12, max_item_len=80, keep_latest=True)
     if custom_notes is not None:
-        prof["custom_notes"] = _dedupe_clean_list(custom_notes, max_items=14, max_item_len=150)
+        prof["custom_notes"] = _dedupe_clean_list(custom_notes, max_items=14, max_item_len=150, keep_latest=True)
     if recent_topics is not None:
-        prof["recent_topics"] = _dedupe_clean_list(recent_topics, max_items=8, max_item_len=120)
+        prof["recent_topics"] = _dedupe_clean_list(recent_topics, max_items=8, max_item_len=120, keep_latest=True)
 
     prof["last_seen"] = get_current_thai_datetime_str()
     user_profiles[target_uid] = prof
@@ -1603,6 +1674,10 @@ async def apply_tool_memory_action(speaker_user, action: str, value: str = "") -
         if not _is_valid_custom_note(val):
             return "[Memory Notice: Skipped saving non-personal code/log/table/URL noise into pinned_facts.]", ""
         pinned = list(prof.get("pinned_facts") or [])
+        if val.lower() in {p.lower() for p in pinned}:
+            return f"This fact is already pinned: '{val}'.", uid_str
+        if len(pinned) >= MAX_PINNED_FACTS:
+            return _PINNED_FULL_NOTICE.format(n=len(pinned)), ""
         pinned.append(val)
         await update_user_memory_fields(uid_str, pinned_facts=pinned)
         return f"Pinned permanent fact to user memory: '{val}'.\n" + format_user_memory_card(uid_str), uid_str
@@ -1716,6 +1791,8 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
     if m_pin_fact:
         new_fact = m_pin_fact.group(1).strip()
         pinned = list(prof.get("pinned_facts") or [])
+        if len(pinned) >= MAX_PINNED_FACTS and new_fact.lower() not in {p.lower() for p in pinned}:
+            return _PINNED_FULL_REPLY_TH, target_uid
         pinned.append(new_fact)
         await update_user_memory_fields(target_uid, pinned_facts=pinned)
         return (
@@ -1895,15 +1972,15 @@ OT_AUTO_REPORT_REGEX = re.compile(
     re.IGNORECASE,
 )
 OT_TRIGGER_REGEX = re.compile(
-    r"^(?:จด|บันทึก|ลง|เพิ่ม|แก้|อัปเดต|สรุป|ดู|เช็ค|ตาราง|ยอด|ลบ|ยกเลิก|เปิด|ปิด|สลับ)\s*(?:สรุป\s*|รายงาน\s*|เวลา\s*)?(?:ot|โอที)\b",
+    r"^(?:จด|บันทึก|ลง|เพิ่ม|แก้|อัปเดต|สรุป|ดู|เช็ค|ตาราง|ยอด|ลบ|ยกเลิก|เปิด|ปิด|สลับ)\s*(?:สรุป\s*|รายงาน\s*|เวลา\s*)?(?:ot|โอที)(?:\b|(?=\s|$))",
     re.IGNORECASE,
 )
 OT_SUMMARY_REGEX = re.compile(
-    r"^(?:สรุป|ดู|เช็ค|ตาราง|ยอด)\s*(?:เวลา\s*)?(?:ot|โอที)\b|(?:ot|โอที)\s*เดือน",
+    r"^(?:สรุป|ดู|เช็ค|ตาราง|ยอด)\s*(?:เวลา\s*)?(?:ot|โอที)(?:\b|(?=\s|$))|(?:ot|โอที)\s*เดือน",
     re.IGNORECASE,
 )
 OT_DELETE_REGEX = re.compile(
-    r"^(?:ลบ|ยกเลิก)\s*(?:เวลา\s*)?(?:ot|โอที)\b",
+    r"^(?:ลบ|ยกเลิก)\s*(?:เวลา\s*)?(?:ot|โอที)(?:\b|(?=\s|$))",
     re.IGNORECASE,
 )
 WEEKEND_TIME_REPLY_REGEX = re.compile(
@@ -2106,7 +2183,7 @@ def _format_time_dot(dt_or_str) -> str:
 def _extract_custom_date_from_text(text: str, default_dt: datetime) -> tuple[datetime | None, str]:
     s = text.strip()
 
-    m_yest = re.match(r"^(?:ของ)?(?:เมื่อวาน(?:นี้)?|วานนี้)\b\s*(.*)", s)
+    m_yest = re.match(r"^(?:ของ)?(?:เมื่อวาน(?:นี้)?|วานนี้)(?:\b|(?=\s|$))\s*(.*)", s)
     if m_yest:
         return default_dt - timedelta(days=1), m_yest.group(1).strip()
 
@@ -2176,6 +2253,26 @@ def _extract_custom_date_from_text(text: str, default_dt: datetime) -> tuple[dat
     return None, s
 
 
+_MAX_OT_DELETED_DATES = 120
+
+
+def mark_ot_date_deleted(prof: dict, date_str: str) -> None:
+    """
+    Records a deleted OT date (tombstone) so `recover_ot_logs_from_work_channels` never re-imports it
+    from an old `[OT_RECORD]` message in `#work` channel history on the next restart.
+    """
+    norm = _normalize_stored_date_to_thai_ddmmyyyy(date_str)
+    kept = [d for d in (prof.get("ot_deleted_dates") or []) if d != norm]
+    kept.append(norm)
+    prof["ot_deleted_dates"] = kept[-_MAX_OT_DELETED_DATES:]
+
+
+def _clear_ot_date_tombstone(prof: dict, date_str: str) -> None:
+    norm = _normalize_stored_date_to_thai_ddmmyyyy(date_str)
+    if norm in (prof.get("ot_deleted_dates") or []):
+        prof["ot_deleted_dates"] = [d for d in prof["ot_deleted_dates"] if d != norm]
+
+
 def _has_active_pending_weekend_ot(channel_id: int | None, user_id: int | None) -> bool:
     if not channel_id or not user_id:
         return False
@@ -2236,6 +2333,8 @@ async def recover_ot_logs_from_work_channels(bot: discord.Client):
                         start_s = _format_time_dot(start_s)
                         end_s = _format_time_dot(end_s)
                         prof = ensure_user_profile_exists(uid_s)
+                        if norm_date in (prof.get("ot_deleted_dates") or []):
+                            continue
                         prof.setdefault("ot_channel_id", ch.id)
                         ot_list = prof.setdefault("ot_logs", [])
                         if not any(_parse_stored_ot_date(x.get("date", "")) == parsed_key for x in ot_list):
@@ -2308,6 +2407,7 @@ async def _save_and_format_ot_entry(
 
     ot_logs.sort(key=lambda x: _parse_stored_ot_date(x.get("date", "")) or (0, 0, 0))
     prof["ot_logs"] = ot_logs
+    _clear_ot_date_tombstone(prof, target_date_th)
     # Default monthly DM auto-report to ON as soon as a user logs OT data (respects explicit user opt-out)
     prof.setdefault("ot_auto_report", True)
     if channel_id:
@@ -2483,10 +2583,10 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
         cur_enabled = is_user_ot_auto_report_enabled(prof)
         if any(tok in low_t for tok in ("ปิด", "off", "disable")):
             await set_user_ot_auto_report(uid_str, False)
-            return "🔕 ปิดการส่งสรุป OT อัตโนมัติทาง DM ประจำวันที่ 1 ของเดือนให้คุณแล้วค่ะ (ยังพิมพ์ `!ot` หรือ `สรุป OT` ดูเองได้ตลอดนะคะ)"
+            return "🔕 ปิดการส่งสรุป OT อัตโนมัติทาง DM ประจำวันที่ 1 ของเดือนให้แล้วค่ะ (ยังพิมพ์ `!ot` หรือ `สรุป OT` ดูเองได้ตลอดนะคะ)"
         if any(tok in low_t for tok in ("เปิด", "on", "enable")):
             await set_user_ot_auto_report(uid_str, True)
-            return "🔔 เปิดการส่งสรุป OT อัตโนมัติทาง DM ประจำวันที่ 1 ของเดือนให้คุณเรียบร้อยแล้วค่ะ (จะส่งเฉพาะเดือนที่มีรายการ OT เท่านั้นนะคะ)"
+            return "🔔 เปิดการส่งสรุป OT อัตโนมัติทาง DM ประจำวันที่ 1 ของเดือนให้เรียบร้อยแล้วค่ะ (จะส่งเฉพาะเดือนที่มีรายการ OT เท่านั้นนะคะ)"
         if any(tok in low_t for tok in ("สลับ", "toggle")):
             new_state = await set_user_ot_auto_report(uid_str, not cur_enabled)
             if new_state:
@@ -2494,7 +2594,7 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
             return "🔕 สลับเป็น **ปิดใช้งาน** ส่งสรุป OT อัตโนมัติทาง DM แล้วค่ะ"
         status_th = "**เปิดอยู่** (ส่งทาง DM อัตโนมัติวันที่ 1 เฉพาะเดือนที่มีข้อมูล OT)" if cur_enabled else "**ปิดอยู่**"
         return (
-            f"⚙️ สถานะการส่งสรุป OT อัตโนมัติทาง DM ของคุณตอนนี้: {status_th}\n"
+            f"⚙️ สถานะการส่งสรุป OT อัตโนมัติทาง DM ตอนนี้: {status_th}\n"
             "-# พิมพ์ `!ot auto on` เพื่อเปิด หรือ `!ot auto off` เพื่อปิดได้ตลอดเวลาค่ะ"
         )
 
@@ -2512,6 +2612,8 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
             if _parse_stored_ot_date(entry.get("date", "")) != target_key
         ]
         prof["ot_logs"] = ot_logs
+        if len(ot_logs) < before_len:
+            mark_ot_date_deleted(prof, target_date_th)
         _DIRTY_SINCE_LAST_BACKUP = True
         await save_user_profiles_local_async()
         await backup_user_profiles_to_discord(force=True)
@@ -2551,7 +2653,7 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
         )
 
     detail_str = re.sub(
-        r"^(?:จด|บันทึก|ลง|เพิ่ม|แก้|อัปเดต)\s*(?:เวลา\s*)?(?:ot|โอที)\b\s*",
+        r"^(?:จด|บันทึก|ลง|เพิ่ม|แก้|อัปเดต)\s*(?:เวลา\s*)?(?:ot|โอที)(?:\b|(?=\s|$))\s*",
         "",
         text,
         flags=re.IGNORECASE,

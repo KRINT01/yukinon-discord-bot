@@ -934,14 +934,27 @@ def _normalize_thai_dates_and_times_for_tts(text: str) -> str:
     s = re.sub(r"\(\s*เวลาประเทศไทย[^)]*\)", " ", s)
 
     def _time_repl(m):
-        hh = int(m.group(1))
-        mm = int(m.group(2))
+        hh = int(m.group("hh"))
+        mm = int(m.group("mm"))
         if 0 <= hh <= 23 and 0 <= mm <= 59:
-            return _format_colloquial_thai_time(hh, mm)
+            return f"{m.group('lead') or ''}{_format_colloquial_thai_time(hh, mm)}"
         return m.group(0)
 
-    # Convert both HH:MM and HH.MM (e.g., 18.00 - 19.00 น.) into colloquial Thai speech without extra pause spaces
-    s = re.sub(r"\b(\d{1,2})[:.](\d{2})\s*(?:น\.)?", _time_repl, s)
+    # Convert HH:MM and time-like HH.MM (e.g., 18.00 - 19.00 น.) into colloquial Thai speech.
+    # A dotted HH.MM only counts as a time when followed by 'น.', part of a range, or after a time cue,
+    # so bare decimals such as '2.50 ชั่วโมง' or '1.25 ล้าน' stay as numbers.
+    s = re.sub(r"(?P<lead>)\b(?P<hh>\d{1,2}):(?P<mm>\d{2})\b\s*(?:น\.)?", _time_repl, s)
+    s = re.sub(
+        r"(?P<lead>)(?<![\d.])(?P<hh>\d{1,2})\.(?P<mm>\d{2})(?=\s*(?:-|–|ถึง)\s*\d{1,2}[.:]\d{2})",
+        _time_repl,
+        s,
+    )
+    s = re.sub(
+        r"(?P<lead>(?:-|–|ถึง|เวลา|ตั้งแต่)\s*)(?P<hh>\d{1,2})\.(?P<mm>\d{2})(?![\d.]|\s*%)\s*(?:น\.)?",
+        _time_repl,
+        s,
+    )
+    s = re.sub(r"(?P<lead>)(?<![\d.])(?P<hh>\d{1,2})\.(?P<mm>\d{2})\s*น\.", _time_repl, s)
 
     def _day_num_repl(m):
         prefix = m.group(1)

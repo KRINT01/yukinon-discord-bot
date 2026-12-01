@@ -3,8 +3,12 @@ import json
 import time
 
 from config import (
+    EXPLICIT_JAPANESE_REQUEST_REGEX,
     GEMINI_API_KEY,
     GEMINI_CODE_FLASH_MODEL,
+    GEMINI_SEARCH_MODEL,
+    GEMINI_FALLBACK_MODEL,
+    GEMINI_PREVIEW_MODEL,
     CF_CODE_MODEL,
     CF_CHAT_FAST_MODEL,
     GROQ_API_KEY,
@@ -43,6 +47,7 @@ from search_engine import (
     run_safe_web_search_async,
 )
 from tools import ToolExecutionContext
+from persona_rules import language_repair_system_prompt
 from llm_providers import (
     _can_use_gemini_hydrogen,
     is_google_ai_studio_congested,
@@ -72,11 +77,7 @@ _EXPLICIT_ATTACHMENT_REF_REGEX = re.compile(
     r"that\s+(?:image|file|post|pdf|code)|page\s*\d+|attached\s+file)\b)",
     re.IGNORECASE,
 )
-_EXPLICIT_JP_REQ_REGEX = re.compile(
-    r"(ภาษาญี่ปุ่น|เป็นญี่ปุ่น|ตอบ(?:เป็น)?ญี่ปุ่น|แปล(?:เป็น)?ญี่ปุ่น|เขียน(?:เป็น)?ญี่ปุ่น|"
-    r"\b(?:in|into|to)\s+japanese\b|\bjapanese\s+(?:version|translation|reply)\b|日本語で)",
-    re.IGNORECASE,
-)
+_EXPLICIT_JP_REQ_REGEX = EXPLICIT_JAPANESE_REQUEST_REGEX  # shared lexicon pattern
 
 
 def _infer_target_output_language(raw_query: str, plan: dict) -> str:
@@ -98,6 +99,17 @@ def _infer_target_output_language(raw_query: str, plan: dict) -> str:
     if re.search(r"[A-Za-z]{2,}", q):
         return "en"
     return "th"
+
+
+# Internal marker returned by `_run_inference_pass` when every provider failed (never shown to users)
+_ALL_PROVIDERS_FAILED_SENTINEL = "\x00__ALL_PROVIDERS_FAILED__\x00"
+
+
+def _build_outage_reply(target_language: str) -> str:
+    """In-character outage notice (matched by `ui_interactions._FAILURE_OR_REFUSAL_REPLY_REGEX`)."""
+    if target_language == "en":
+        return "I'm sorry, I can't reach my sources right now. Please try again in a moment."
+    return "ขอโทษนะคะ ตอนนี้ฉันติดต่อแหล่งข้อมูลไม่ได้ชั่วคราว ลองส่งมาใหม่อีกสักครู่นะคะ"
 
 
 _TONE_CUE_INSTRUCTIONS = {
@@ -760,7 +772,7 @@ async def query_ai_chat(
                 or (complexity_score is not None and complexity_score >= 2.35 and complexity_conf >= 0.60)
             )
             use_short_groq_first = (not use_hydrogen_first) and (len(user_content) <= 3500)
-            code_gemini_models = [GEMINI_CODE_FLASH_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+            code_gemini_models = [GEMINI_CODE_FLASH_MODEL, GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL]
             tried_hydrogen = False
 
             if use_hydrogen_first and _can_use_gemini_hydrogen():
@@ -908,9 +920,9 @@ async def query_ai_chat(
                     )
                 )
                 if use_38_path_b:
-                    b_preferred_models = [GEMINI_CODE_FLASH_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+                    b_preferred_models = [GEMINI_CODE_FLASH_MODEL, GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL]
                 elif is_japanese_or_social_media and not is_voice_mode:
-                    b_preferred_models = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"]
+                    b_preferred_models = [GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_PREVIEW_MODEL]
                 else:
                     b_preferred_models = None
                 try:
@@ -1076,9 +1088,13 @@ async def query_ai_chat(
                 except Exception:
                     continue
 
-        return "ตอนนี้ระบบขัดข้องชั่วคราวค่ะ ลองส่งมาใหม่อีกสักครู่นะคะ"
+        return _ALL_PROVIDERS_FAILED_SENTINEL
 
     raw_answer = await _run_inference_pass(working_prompt)
+    if raw_answer == _ALL_PROVIDERS_FAILED_SENTINEL:
+        # Every provider failed: reply in-character and keep this outage out of channel/user memory
+        api_log("ChatPipeline -> all providers failed; returning outage notice without memory writes")
+        return _build_outage_reply(target_language), False
 
     if tool_ctx and tool_ctx.did_search:
         did_search = True
@@ -1101,6 +1117,8 @@ async def query_ai_chat(
                 "(ได้รับข้อมูลค้นหาเพิ่มเติมครบถ้วนแล้ว จงตอบคำถามของผู้ใช้โดยตรงตามข้อมูลด้านบน ห้ามพิมพ์แท็ก [SEARCH: ...] หรือ [IMAGE: ...] อีกเด็ดขาด)"
             )
             raw_answer = await _run_inference_pass(working_prompt)
+            if raw_answer == _ALL_PROVIDERS_FAILED_SENTINEL:
+                return _build_outage_reply(target_language), did_search
 
     from user_memory import AGENTIC_MEMO_TAG_REGEX, record_user_interaction
 
@@ -1117,21 +1135,7 @@ async def query_ai_chat(
         and detect_unexpected_japanese_reply(raw_answer, raw_user_query, target_lang=target_language)
     ):
         api_log(f"LanguageRepair -> unexpected Japanese reply on target_lang={target_language}; rewriting cleanly")
-        if target_language == "th":
-            lang_sys = (
-                "You are Yukino Yukinoshita (ยูกิโนะชิตะ ยูกิโนะ). The draft reply below was mistakenly written in Japanese "
-                "instead of Thai. Translate and rewrite the ENTIRE reply into natural, composed, articulate Thai "
-                "in Yukino's Service Club persona (use 'ฉัน', 'นาย', and polite female particles 'ค่ะ'/'นะคะ'; "
-                "never use 'ครับ', 'จ้า', or 'จ๊ะ'). Preserve all factual content, bullet structure, game/anime proper nouns, "
-                "and Markdown links accurately. Return ONLY the rewritten Thai reply with zero explanations."
-            )
-        else:
-            lang_sys = (
-                "You are Yukino Yukinoshita. The draft reply below was mistakenly written in Japanese instead of English. "
-                "Translate and rewrite the ENTIRE reply into natural, composed, articulate English in Yukino's persona. "
-                "Preserve all factual content, bullet structure, proper nouns, and Markdown links accurately. "
-                "Return ONLY the rewritten English reply with zero explanations."
-            )
+        lang_sys = language_repair_system_prompt(target_language)
         lang_msgs = [
             {"role": "system", "content": lang_sys},
             {"role": "user", "content": f"Draft reply to rewrite:\n{raw_answer}"},
@@ -1216,6 +1220,8 @@ async def query_ai_chat(
         retry_raw = await _run_inference_pass(
             f"{working_prompt}\n\n(ตอบคำถามโดยตรงตามข้อมูลที่มีในบริบท ห้ามใช้แท็ก [SEARCH: ...] เด็ดขาด)"
         )
+        if retry_raw == _ALL_PROVIDERS_FAILED_SENTINEL:
+            return _build_outage_reply(target_language), did_search
         answer = sanitize_yukino_output(
             retry_raw,
             raw_user_query,

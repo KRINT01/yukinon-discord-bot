@@ -9,6 +9,7 @@ import discord
 from discord import app_commands
 
 from config import (
+    EXPLICIT_JAPANESE_REQUEST_REGEX,
     ALLOWED_GUILD_IDS,
     IMAGE_EXTENSIONS,
     THAI_MONTHS,
@@ -52,6 +53,7 @@ from user_memory import (
     build_monthly_ot_summary_markdown,
     is_user_ot_auto_report_enabled,
     _parse_stored_ot_date,
+    mark_ot_date_deleted,
     save_user_profiles_local_async,
     backup_user_profiles_to_discord,
 )
@@ -67,8 +69,8 @@ _FAILURE_OR_REFUSAL_REPLY_REGEX = re.compile(
     r"(ไม่สามารถเข้าถึง|ไม่สามารถดึง|ไม่สามารถอ่าน|ไม่สามารถตรวจสอบ|ไม่สามารถเชื่อมต่อได้ชั่วคราว|"
     r"ไม่สามารถสร้างรูปภาพได้|ไม่สามารถตรวจจับข้อความ|ไม่พบรายการ|ไม่พบข้อมูล(?:ที่|ใน|เพียงพอ)|"
     r"ไม่มีข้อมูลเพียงพอ|ไฟล์มีขนาดใหญ่เกิน|ไม่มีข้อความที่สามารถอ่านได้|สแกนหรือเป็นรูปภาพ|"
-    r"ส่งไฟล์.*มาใหม่|แนบไฟล์.*มาใหม่|ลืมคำสั่งก่อนหน้า|ตอนนี้ระบบขัดข้องชั่วคราว|ตอนนี้วาดรูปให้ไม่ได้ชั่วคราว|"
-    r"\b(?:unable to access|cannot read|could not extract|no readable (?:article )?text|shallow, transparent attempt)\b)",
+    r"ส่งไฟล์.*มาใหม่|แนบไฟล์.*มาใหม่|ลืมคำสั่งก่อนหน้า|ตอนนี้ระบบขัดข้องชั่วคราว|ติดต่อแหล่งข้อมูลไม่ได้ชั่วคราว|ตอนนี้วาดรูปให้ไม่ได้ชั่วคราว|"
+    r"\b(?:unable to access|cannot read|could not extract|no readable (?:article )?text|shallow, transparent attempt|can't reach my sources)\b)",
     re.IGNORECASE,
 )
 
@@ -211,10 +213,7 @@ def _extract_clean_artist_or_topic_hint(
 
 _UI_THAI_CHAR_REGEX = re.compile(r"[\u0E00-\u0E7F]")
 _UI_KANA_CHAR_REGEX = re.compile(r"[\u3040-\u30FF]")
-_UI_EXPLICIT_JP_REQ_REGEX = re.compile(
-    r"(ภาษาญี่ปุ่น|เป็นญี่ปุ่น|ตอบ(?:เป็น)?ญี่ปุ่น|แปล(?:เป็น)?ญี่ปุ่น|\b(?:in|into|to)\s+japanese\b|日本語で)",
-    re.IGNORECASE,
-)
+_UI_EXPLICIT_JP_REQ_REGEX = EXPLICIT_JAPANESE_REQUEST_REGEX  # shared lexicon pattern
 
 
 def _detect_target_language_from_query(user_query: str) -> str:
@@ -759,7 +758,7 @@ FOLLOWUP_ACTION_REGISTRY: dict[str, tuple[str, str, str, bool]] = {
     ),
     "deep_image_inspect": (
         "ดูรายละเอียดภาพเพิ่ม",
-        "📌",
+        "🖼️",
         "__DEEP_IMAGE_INSPECT__",
         False,
     ),
@@ -1707,6 +1706,7 @@ class OTActionView(AutoDisappearingView):
         new_logs = [e for e in ot_logs if _parse_stored_ot_date(e.get("date", "")) != target_key]
         if len(new_logs) < len(ot_logs):
             prof["ot_logs"] = new_logs
+            mark_ot_date_deleted(prof, self.record_date)
             await save_user_profiles_local_async()
             await backup_user_profiles_to_discord(force=True)
             self.stop()

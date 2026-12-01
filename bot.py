@@ -158,6 +158,12 @@ from ui_interactions import (
 )
 from tools import ToolExecutionContext, TOOL_SPECS
 from discord_tables import format_markdown_tables_for_discord
+from reminders import (
+    ReminderActionView,
+    dispatch_due_reminders,
+    is_reminder_command_text,
+    process_reminder_request,
+)
 
 OT_REPORT_CHANNEL_ID = int(os.getenv("OT_REPORT_CHANNEL_ID", "0") or "0")
 
@@ -608,6 +614,22 @@ async def monthly_ot_auto_report_task():
             api_log(f"OT Auto-Report -> send note uid={uid_str[-4:]} ({type(e).__name__}: {str(e)[:100]})")
 
 
+@tasks.loop(seconds=30)
+async def reminder_dispatch_task():
+    # Waits for the profile restore so reminders loaded from the Discord backup are never missed
+    if not bot.is_ready() or not state.profiles_restored:
+        return
+    try:
+        await dispatch_due_reminders(bot)
+    except Exception as e:
+        api_log(f"Reminder Dispatch -> loop note ({type(e).__name__}: {str(e)[:100]})")
+
+
+async def _send_reminder_reply(channel, reply_to, author_id: int, reply_text: str, reminder_id: str):
+    view = ReminderActionView(author_id, reminder_id) if reminder_id else None
+    await _send_response_with_interactive_view(channel, reply_text, view, reply_to=reply_to)
+
+
 class YukinonBot(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -690,6 +712,8 @@ class YukinonBot(commands.Bot):
         unload_paradee_tts(reason="shutdown")
         if monthly_ot_auto_report_task.is_running():
             monthly_ot_auto_report_task.cancel()
+        if reminder_dispatch_task.is_running():
+            reminder_dispatch_task.cancel()
         await close_http_session()
         if self.web_runner:
             await self.web_runner.cleanup()
@@ -744,6 +768,8 @@ async def on_ready():
         api_log("Discord Gateway reconnected (on_ready) -> preserved in-RAM user profiles.")
     if not monthly_ot_auto_report_task.is_running():
         monthly_ot_auto_report_task.start()
+    if not reminder_dispatch_task.is_running():
+        reminder_dispatch_task.start()
     print(f"Logged in as {bot.user} on {platform.machine()} at {get_current_thai_datetime_str()}", flush=True)
 
 
@@ -1078,6 +1104,14 @@ async def on_message(message: discord.Message):
             await _send_response_with_interactive_view(message.channel, ot_reply, ot_view, reply_to=message)
             return
 
+        # Deterministic reminder fast path (zero API cost); unparseable times fall through to the
+        # LLM, which can ask for the time or call the `manage_reminder` tool.
+        if is_reminder_command_text(clean_prompt):
+            rem_reply, rem_id = await process_reminder_request(message, clean_prompt, strict=False)
+            if rem_reply is not None:
+                await _send_reminder_reply(message.channel, message, message.author.id, rem_reply, rem_id)
+                return
+
         if YUKIPEDIA_INTENT_PATTERN.search(clean_prompt):
             await process_yukipedia_request(message, clean_prompt)
             return
@@ -1355,7 +1389,9 @@ async def on_message(message: discord.Message):
             return
 
         action_view = None
-        if tool_ctx.ot_reply_meta and not is_failure_or_refusal_reply(answer):
+        if tool_ctx.reminder_set_id:
+            action_view = ReminderActionView(message.author.id, tool_ctx.reminder_set_id)
+        elif tool_ctx.ot_reply_meta and not is_failure_or_refusal_reply(answer):
             rec_d, rec_s, rec_det = tool_ctx.ot_reply_meta
             action_view = OTActionView(message.author.id, rec_d, rec_s, rec_det)
         elif tool_ctx.memory_updated_uid and not is_failure_or_refusal_reply(answer) and not tool_ctx.did_search and not use_coder:
@@ -1875,6 +1911,9 @@ async def status_command(ctx):
 
 @bot.command(name="clear")
 async def clear_memory(ctx, scope: str = ""):
+    if scope.strip().lower() == "all" and not is_owner_user(ctx.author):
+        await ctx.send("การล้างประวัติของทุกห้องแชทให้เฉพาะเจ้าของบอทใช้นะคะ (ใช้ `!clear` เพื่อล้างเฉพาะห้องนี้ได้ค่ะ)")
+        return
     if scope.strip().lower() == "all":
         channel_memory.clear()
         channel_last_attachment.clear()
@@ -1936,6 +1975,100 @@ async def ot_command(ctx, *, args: str = ""):
         else None
     )
     await _send_response_with_interactive_view(ctx.channel, reply, ot_view, reply_to=ctx.message)
+
+
+@bot.command(name="remind", aliases=["reminder", "reminders", "เตือน"])
+async def remind_command(ctx, *, args: str = ""):
+    """`!remind <when> <message>` | `!remind list` | `!remind cancel <id|all>`"""
+    reply, rem_id = await process_reminder_request(ctx.message, args.strip(), strict=True)
+    await _send_reminder_reply(ctx.channel, ctx.message, ctx.author.id, reply, rem_id)
+
+
+_LEXICON_HELP = (
+    "**`!lexicon` (เฉพาะเจ้าของบอท)**\n"
+    "- `!lexicon` — ดูรายการ intent ทั้งหมด\n"
+    "- `!lexicon show <intent>` — ดูคำทั้งหมดของ intent\n"
+    "- `!lexicon add <intent> <คำ>` / `!lexicon remove <intent> <คำ>` — เพิ่ม/ลบคำ (มีผลทันที ไม่ต้องรีสตาร์ท)\n"
+    "- `!lexicon test <ข้อความ>` — ดูว่าข้อความนี้ตรงกับ intent ไหนบ้าง\n"
+    "- `!lexicon reset <intent|all>` — คืนค่าเริ่มต้น"
+)
+
+
+@bot.command(name="lexicon", aliases=["lex"])
+async def lexicon_command(ctx, action: str = "", intent: str = "", *, term: str = ""):
+    """Owner-only runtime editor for the data-driven intent vocabulary (`intent_lexicon.py`)."""
+    import intent_lexicon as lx
+    from user_memory import save_intent_lexicon_overrides
+
+    if not is_owner_user(ctx.author):
+        await ctx.send("คำสั่งนี้ให้เฉพาะเจ้าของบอทใช้เท่านั้นนะคะ")
+        return
+    act = action.strip().lower()
+    overrides = lx.export_overrides()
+
+    if act in ("", "list", "ls"):
+        lines = ["🧩 **Intent Lexicon** (จำนวนคำ | +เพิ่ม / -ลบ จากค่าเริ่มต้น)"]
+        for name, entry in lx.LEXICON.items():
+            ov = overrides.get(name) or {}
+            delta = f" (+{len(ov.get('add', []))}/-{len(ov.get('remove', []))})" if ov else ""
+            lines.append(f"- `{name}` — {len(lx.list_terms(name))} คำ{delta} · {entry.description}")
+        lines.append("-# พิมพ์ `!lexicon help` เพื่อดูวิธีใช้ค่ะ")
+        await send_chunked_response(ctx.channel, "\n".join(lines))
+        return
+    if act == "help":
+        await ctx.send(_LEXICON_HELP)
+        return
+    if act == "test":
+        sample = f"{intent} {term}".strip()
+        if not sample:
+            await ctx.send("ใส่ข้อความที่จะทดสอบด้วยนะคะ เช่น `!lexicon test พรุ่งนี้ฝนจะตกไหม`")
+            return
+        hits = lx.explain(sample)
+        if not hits:
+            await ctx.send("ข้อความนี้ไม่ตรงกับ intent ไหนเลยค่ะ")
+            return
+        body = "\n".join(f"- `{k}`: " + ", ".join(f"`{h}`" for h in v) for k, v in hits.items())
+        await ctx.send(f"🔎 ข้อความนี้ตรงกับ:\n{body}")
+        return
+
+    if intent not in lx.LEXICON and not (act == "reset" and intent.lower() == "all"):
+        await ctx.send(f"ไม่รู้จัก intent `{intent or '-'}` ค่ะ ดูรายชื่อได้จาก `!lexicon`")
+        return
+
+    if act == "show":
+        entry = lx.LEXICON[intent]
+        terms = ", ".join(f"`{t}`" for t in lx.list_terms(intent))
+        extra = f"\n-# + regex โครงสร้างอีก {len(entry.patterns)} แบบ (แก้ได้เฉพาะในโค้ด)" if entry.patterns else ""
+        await send_chunked_response(ctx.channel, f"🧩 **{intent}** — {entry.description}\n{terms}{extra}")
+        return
+
+    if act in ("add", "remove", "rm", "del"):
+        if not term.strip():
+            await ctx.send("ใส่คำที่จะเพิ่มหรือลบด้วยนะคะ")
+            return
+        fn = lx.add_term if act == "add" else lx.remove_term
+        ok, code = fn(intent, term)
+        notes = {
+            "added": f"เพิ่ม `{term}` ใน `{intent}` แล้วค่ะ มีผลทันที",
+            "already_present": f"`{term}` มีอยู่ใน `{intent}` แล้วค่ะ",
+            "removed": f"ลบ `{term}` ออกจาก `{intent}` แล้วค่ะ มีผลทันที",
+            "not_found": f"ไม่พบ `{term}` ใน `{intent}` ค่ะ",
+            "invalid_term": f"คำต้องยาวไม่เกิน {lx.MAX_TERM_CHARS} ตัวอักษรและอยู่ในบรรทัดเดียวนะคะ",
+            "limit": f"เพิ่มคำใน `{intent}` ครบ {lx.MAX_OVERRIDE_TERMS_PER_INTENT} คำแล้วค่ะ",
+            "add_only": f"`{intent}` ลบคำเริ่มต้นไม่ได้ค่ะ (เพื่อความปลอดภัย เพิ่มได้อย่างเดียว)",
+        }
+        if ok:
+            await save_intent_lexicon_overrides()
+        await ctx.send(notes.get(code, code))
+        return
+
+    if act == "reset":
+        lx.reset_overrides(None if intent.lower() == "all" else intent)
+        await save_intent_lexicon_overrides()
+        await ctx.send(f"คืนค่าเริ่มต้นของ `{intent}` ให้แล้วค่ะ")
+        return
+
+    await ctx.send(_LEXICON_HELP)
 
 
 @bot.command(name="memory", aliases=["memo", "profile", "ความจำ"])

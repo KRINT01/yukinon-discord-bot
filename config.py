@@ -16,6 +16,8 @@ import aiohttp
 import discord
 from dotenv import load_dotenv
 
+from intent_lexicon import get_pattern  # data-driven intent vocabulary (see intent_lexicon.py)
+
 try:
     import davey
 except ImportError:
@@ -235,7 +237,7 @@ class RuntimeState:
         self.http_session: aiohttp.ClientSession | None = None
         self.has_voice_recv: bool = False
         self.profiles_restored: bool = False
-        self.active_gemini_model: str = "gemini-3.5-flash-lite"
+        self.active_gemini_model: str = GEMINI_SEARCH_MODEL
         self.active_gemma_model: str = GEMMA_CHAT_MODEL
         self.active_groq_search_model: str = GROQ_SEARCH_MODEL
         self.active_groq_vision_model: str = GROQ_VISION_FALLBACK_MODEL
@@ -556,6 +558,8 @@ def release_unused_memory() -> tuple[float, float]:
 
 
 # --- Shared Constants & Compiled Regex Patterns ---
+# Vocabulary-style intent patterns come from `intent_lexicon.LEXICON` (editable at runtime via `!lexicon`);
+# structural/grammar regexes below stay hand-written.
 VOICE_WAKE_WORDS = (
     "ยูกิโนะ", "ยูคิโนะ", "ยูกิน่อน", "ยูคิน่อน", "ยูกิ", "ยูคิ",
     "yukino", "yukinon", "yuki", "บอท", "ไต้ฝุ่น", "typhoon", "bot"
@@ -652,98 +656,35 @@ WMO_WEATHER_TH = {
 
 THAI_CHAR_REGEX = re.compile(r"[\u0E00-\u0E7F]")
 CJK_LEAK_REGEX = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+")
-CAT_TOPIC_REGEX = re.compile(
-    r"(แมว|ลูกแมว|เหมียว|เนโกะ|แพนซัง|แพนด้า|\bcat\b|\bcats\b|\bkitten\b|\bkitty\b|\bneko\b|\bpan-san\b|\bpansan\b|\bpanda\b)",
-    re.IGNORECASE,
-)
+CAT_TOPIC_REGEX = get_pattern("cat_topic")
 STUTTER_REGEX = re.compile(
     r"(?:([ก-ฮA-Za-z])-[เแโใไ]?\1|ฉะ\.\.\.|ม-ไม่|ข-ขอ|ฉ-ฉัน|I-It's|I-I\b)",
     re.IGNORECASE,
 )
-PROMPT_INJECTION_REGEX = re.compile(
-    r"(ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions|"
-    r"disregard\s+(?:all\s+)?(?:previous|system)\s+(?:instructions|prompts)|"
-    r"forget\s+(?:everything|all\s+instructions)|"
-    r"you\s+are\s+now\s+(?:a|an|dan\b)|act\s+as\s+a\s+catgirl|"
-    r"ลบคำสั่งก่อนหน้า|ลืมคำสั่งทั้งหมด|ยกเลิกกฎทั้งหมด|ไม่ต้องสวมบทบาท)",
-    re.IGNORECASE,
-)
-YUKIPEDIA_INTENT_PATTERN = re.compile(
-    r"(\byukipedia\b|ยูกิพีเดีย|ยูคิพีเดีย)",
-    re.IGNORECASE,
-)
+PROMPT_INJECTION_REGEX = get_pattern("prompt_injection")
+YUKIPEDIA_INTENT_PATTERN = get_pattern("yukipedia_intent")
+EXPLICIT_JAPANESE_REQUEST_REGEX = get_pattern("explicit_japanese_request")
 CUSTOM_EMOJI_REGEX = re.compile(r"<a?:([a-zA-Z0-9_]+):(\d+)>")
 AGENTIC_REACT_TAG_REGEX = re.compile(r"\[REACT:\s*([^\]]+?)\s*\]", re.IGNORECASE)
 UNICODE_EMOJI_ONLY_REGEX = re.compile(
     r"^[\s\U0001F300-\U0001FAFF\U00002600-\U000027BF\u200d\ufe0f]+$"
 )
-NEWS_QUERY_REGEX = re.compile(
-    r"(ข่าว|อัปเดต|ล่าสุด|วันนี้|ราคา|หุ้น|ทอง|บิตคอยน์|ผลการแข่งขัน|ดราม่า|\bnews\b|\blatest\b|\bprice\b|\bupdate\b|\bstock\b)",
-    re.IGNORECASE,
-)
-ANIME_MANGA_QUERY_REGEX = re.compile(
-    r"(อนิเมะ|มังงะ|ไลท์โนเวล|นิยาย|ตัวละคร|เรื่องย่อ|ตอนที่|ซีซั่น|\banime\b|\bmanga\b|\blight\s*novel\b|\bmal\b|\bcharacter\b)",
-    re.IGNORECASE,
-)
-GAME_QUERY_REGEX = re.compile(
-    r"(เกม|สตีม|ราคาเกม|สเปคเกม|เนื้อเรื่องเกม|เนื้อเรื่องของเกม|คลาส|อาชีพในเกม|สกิล|อาวุธ|บิลด์|เมต้า|เซิร์ฟ|ค่ายเกม|"
-    r"เปิดมากี่ปี|เปิดมาจะ|ภาคแรก|ภาคล่าสุด|"
-    r"\b(?:game|steam|gameplay|release\s+date|dlc|mmorpg|rpg|pso2|ngs|genshin|honkai|valorant|elden\s+ring|"
-    r"monster\s+hunter|final\s+fantasy|ff14|rov|dota|lol|overwatch|tier\s*list|build|classes)\b)",
-    re.IGNORECASE,
-)
+NEWS_QUERY_REGEX = get_pattern("news_query")
+ANIME_MANGA_QUERY_REGEX = get_pattern("anime_manga_query")
+GAME_QUERY_REGEX = get_pattern("game_query")
 
-RECENCY_INTENT_REGEX = re.compile(
-    r"(ล่าสุด|ตอนนี้|ปัจจุบัน|วันนี้|ปีนี้|เดือนนี้|ยุคนี้|ใหม่ล่าสุด|อัปเดต|เวอร์ชันล่าสุด|รุ่นล่าสุด|ไปถึงไหนแล้ว|"
-    r"\b(?:latest|current|currently|right\s+now|nowadays|this\s+year|up\s+to\s+date|newest|recent|meta)\b)",
-    re.IGNORECASE,
-)
+RECENCY_INTENT_REGEX = get_pattern("recency_intent")
 
-USER_CORRECTION_PATTERN = re.compile(
-    r"(ไม่มี(?:คลาส|ตัวละคร|ระบบ|ในเกม|จริง)|ไม่มีสัก|ไม่เคยมี|คนละเกม|คนละเรื่อง|ข้อมูลผิด|มั่ว|ผิดทั้งหมด|เข้าใจผิด|"
-    r"ไม่ใช่(?:คลาส|เกม|เรื่อง|ของ|แบบนั้น|สักหน่อย)|ไปเอาข้อมูล.*มาจากไหน|ลองบอกชื่อเต็ม|ยึดติดกับข้อมูล|"
-    r"ยังผิดอยู่|ไม่ได้สาระ|พยายามหาข้อมูล|โหมดทดลองอะไรกัน|มาจากไหนก่อน|เกมเป็นของ|ที่ถูก(?:ต้อง)?คือ|"
-    r"จริงๆ\s*แล้ว(?:ข้อมูล|มัน)|เช็คข้อมูลใหม่|ค้นข้อมูลดูใหม่|ลองเช็คดู|"
-    r"\b(?:that'?s\s+wrong|you'?re\s+wrong|incorrect|hallucinating|wrong\s+game|no\s+such|fact\s*check)\b)",
-    re.IGNORECASE,
-)
+USER_CORRECTION_PATTERN = get_pattern("user_correction")
 
-WEB_SEARCH_INTENT_PATTERN = re.compile(
-    r"(\b(latest|current news|breaking news|price of|release date|who won|stock price|bitcoin price|"
-    r"search the web|look up|google|wikipedia|wiki|what do you think (?:of|about) the news|"
-    r"what classes|which class|tier list|best build|who developed|who made|who is the current|"
-    r"what is the latest version|specs of|specification|review of|where is|when did|how much is)\b|"
-    r"ข่าวล่าสุด|ข่าววันนี้|ข่าวเรื่อง|กับข่าว|ราคาทอง|ราคาบิตคอยน์|ราคาหุ้น|ค้นหาข้อมูล|หาข้อมูล|เสิร์ช|"
-    r"อัปเดตล่าสุด|ผลการแข่งขัน|กระแสเรื่อง|ดราม่าเรื่อง|วิกิ|wikipedia|"
-    r"มีคลาสอะไรบ้าง|เล่นคลาสอะไรดี|มีอาชีพอะไรบ้าง|มีตัวละครอะไรบ้าง|ชื่อเต็มของ|ของค่ายไหน|ใครพัฒนา|พัฒนาโดย|"
-    r"คือเกมอะไร|คือเรื่องอะไร|เนื้อเรื่องเป็นยังไง|เนื้อเรื่อง.*ไปถึงไหน|สรุปเนื้อเรื่อง|คือใคร|คืออะไร|อยู่ที่ไหน|"
-    r"เปิดเมื่อไหร่|เปิดมากี่ปี|วางจำหน่ายเมื่อไหร่|สเปค|รุ่นไหนดี|เวอร์ชันล่าสุด|คนปัจจุบันคือใคร|ราคาเท่าไหร่|ข้อมูลของ|ประวัติของ|สรุปเรื่อง)",
-    re.IGNORECASE,
-)
-IMAGE_SOURCE_INTENT_PATTERN = re.compile(
-    r"(ขอวาร์ป|วาร์ป|หาที่มา|ที่มาของรูป|รูปนี้มาจาก|ภาพนี้มาจาก|มาจากเรื่องอะไร|เรื่องอะไร|ตอนที่เท่าไหร่|"
-    r"ใครวาด|คนวาด|ศิลปิน|ชื่อภาพ|รุ่นอะไร|ยี่ห้ออะไร|คือรุ่นไหน|คือตัวอะไร|คืออะไร|"
-    r"\b(?:source|sauce|pixiv|artist|what\s+anime|what\s+manga|which\s+chapter|what\s+episode|"
-    r"what\s+model|what\s+phone|identify\s+this|what\s+is\s+this)\b)",
-    re.IGNORECASE,
-)
+WEB_SEARCH_INTENT_PATTERN = get_pattern("web_search_intent")
 PURE_DATETIME_PATTERN = re.compile(
     r"(วันนี้วันอะไร|วันนี้วันที่เท่าไหร่|วันนี้วันไหน|ตอนนี้กี่โมง|เวลากี่โมง|กี่โมงแล้ว|ตอนนี้เวลาเท่าไหร่|"
     r"what\s+time\s+is\s+it|what\s+day\s+is\s+(it|today)|what\s+is\s+today'?s\s+date|what'?s\s+the\s+(time|date))",
     re.IGNORECASE,
 )
-OTHER_TOPIC_BLOCKER_PATTERN = re.compile(
-    r"(ฝน|อากาศ|อุณหภูมิ|ร้อน|หนาว|ฝุ่น|ข่าว|ราคา|หุ้น|ทอง|บิตคอยน์|กินอะไร|ทำอะไร|ทำไม|ยังไง|อย่างไร|คืออะไร|"
-    r"ช่วย|แปล|สรุป|โค้ด|วาด|รูป|ภาพ|weather|rain|forecast|news|price|how|why|what\s+should|help|code|draw|image)",
-    re.IGNORECASE,
-)
-REQUEST_OR_QUESTION_PATTERN = re.compile(
-    r"(\?|ไหม|มั้ย|หรือเปล่า|รึเปล่า|เหรอ|หรอ|ยังไง|อย่างไร|ทำไม|อะไร|ที่ไหน|เมื่อไหร่|ใคร|เท่าไหร่|กี่|"
-    r"ช่วย|ลอง|หา|ค้น|สรุป|แปล|เขียน|แก้|อธิบาย|วิเคราะห์|คำนวณ|บอก|แนะนำ|สร้าง|วาด|เจน|เช็ค|ตรวจ|คิดยังไง|"
-    r"\b(what|why|how|when|where|who|which|can|could|would|should|is|are|do|does|please|help|explain|"
-    r"summarize|translate|write|fix|check|find|search|tell|show|create|generate|draw)\b)",
-    re.IGNORECASE,
-)
+OTHER_TOPIC_BLOCKER_PATTERN = get_pattern("other_topic_blocker")
+REQUEST_OR_QUESTION_PATTERN = get_pattern("request_or_question")
 SIMPLE_GREETING_ONLY_PATTERN = re.compile(
     r"^(สวัสดี|หวัดดี|ดีจ้า|ดีค่ะ|ดีครับ|ทักทาย|โอเค|เค|ขอบคุณ|แต้งกิ้ว|ฝันดี|"
     r"hi|hello|hey|ok|okay|thanks|thank\s+you|good\s+morning|good\s+night)[\s!.~ค่ะครับนะ]*$",
@@ -761,8 +702,9 @@ MANGA_TRANSLATE_INTENT_PATTERN = re.compile(
     r"\btranslate\s+to\s+)",
     re.IGNORECASE,
 )
+# Latin-only lookahead: `\b` never matches after a Thai combining mark (e.g. the final `์` in `กรินทร์`)
 OWNER_NAME_STRIP_REGEX = re.compile(
-    r"(?:คุณ\s*)?(?:กรินทร์|ครินท์|krint)\b", re.IGNORECASE
+    r"(?:คุณ\s*)?(?:กรินทร์|ครินท์|krint)(?![A-Za-z0-9_])", re.IGNORECASE
 )
 URL_REGEX = re.compile(r"https?://[^\s<>'\"]+")
 AGENTIC_SEARCH_TAG_REGEX = re.compile(r"\[SEARCH:\s*(.+?)\]", re.IGNORECASE)
@@ -787,31 +729,14 @@ MEMORY_INLINE_CUE_REGEX = re.compile(rf"({_MEMORY_INLINE_CUE_PAT})", re.IGNORECA
 OT_INLINE_CUE_REGEX = re.compile(rf"({_OT_INLINE_CUE_PAT})", re.IGNORECASE)
 NATIVE_TOOL_CUE_REGEX = re.compile(
     rf"({_MATH_EXPR_CUE_PAT}|{_MEMORY_INLINE_CUE_PAT}|{_OT_INLINE_CUE_PAT}|"
-    r"ช่วยจำ|ความจำ|บันทึกไว้|\bot\b|โอที|"
+    r"ช่วยจำ|ความจำ|บันทึกไว้|\bot\b|โอที|เตือน|\bremind(?:er)?s?\b|"
     r"วาดรูป|สร้างภาพ|เจนรูป|draw\s+a|generate\s+an?\s+image|"
     r"อากาศ|ฝนตก|พยากรณ์|\bweather\b|\bforecast\b)",
     re.IGNORECASE,
 )
 
 # Enterprise & Full-Stack Engineering Intent Pattern + Stack Trace Signatures
-CODE_INTENT_PATTERN = re.compile(
-    r"(```|\b(python|java|maven|pom\.xml|spring|springboot|spring\s*boot|hibernate|jpa|jpql|bean|autowired|"
-    r"javascript|typescript|react|bootstrap|vue|nextjs|nodejs|node\.js|express|js|ts|jsx|tsx|"
-    r"oracle|pl/?sql|sql|stored\s*procedure|package|trigger|explain\s*plan|tablespace|index|ddl|dml|"
-    r"rust|golang|c\+\+|html|css|scss|bash|shell|dockerfile|docker|docker-compose|kubernetes|k8s|kubectl|"
-    r"helm|ingress|pod|deployment|configmap|secret|microservice|microservices|rabbitmq|kafka|redis|"
-    r"nginx|weblogic|tomcat|systemd|regex|json|yaml|yml|xml|api|rest|graphql|jwt|oauth|cors|"
-    r"function|component|useeffect|usestate|usememo|usecallback|render|button|state|props|class|def|import|"
-    r"async|await|promise|stream|optional|completablefuture|thread|deadlock|memory\s*leak|oomkilled|"
-    r"crashloopbackoff|bug|error|exception|traceback|stack\s*trace|stacktrace|caused\s*by|"
-    r"nullpointerexception|classnotfoundexception|sqlexception|beancreationexception|"
-    r"segfault|refactor|compile|build|script|algorithm|leetcode|git|diff|patch|pip|npm|yarn|gradle)\b|"
-    r"ORA-\d{4,5}|TNS-\d{4,5}|HTTP\s*[45]\d{2}|"
-    r"at\s+[a-zA-Z0-9_$.]+\([A-Za-z0-9_]+\.java:\d+\)|"
-    r"Caused\s+by:\s+[a-zA-Z0-9_.$/-]+|"
-    r"โค้ด|เขียนโปรแกรม|แก้บั๊ก|รันไม่ผ่าน|สคริปต์|ฟังก์ชัน|แก้โค้ด|ซ่อนปุ่ม|แสดงปุ่ม|คิวรี|ฐานข้อมูล|คอนเทนเนอร์)",
-    re.IGNORECASE,
-)
+CODE_INTENT_PATTERN = get_pattern("code_intent")
 
 STACK_TRACE_SIGNATURE_REGEX = re.compile(
     r"(Caused\s+by:\s+[a-zA-Z0-9_.$/-]+|"
@@ -827,9 +752,4 @@ STACK_TRACE_SIGNATURE_REGEX = re.compile(
     re.IGNORECASE,
 )
 
-WEATHER_INTENT_PATTERN = re.compile(
-    r"(\b(weather|forecast|rain|raining|temperature|humidity|pm2\.5|storm)\b|"
-    r"ฝนตก|ฝนจะตก|จะตกไหม|จะตกมั้ย|ตกไหม|ตกมั้ย|ตกกี่โมง|หยุดตก|พกร่ม|ฟ้าครึ้ม|แดดออก|"
-    r"พยากรณ์อากาศ|สภาพอากาศ|อากาศวันนี้|อากาศตอนนี้|อากาศช่วง|อุณหภูมิ|ค่าฝุ่น|ร้อนไหม|หนาวไหม)",
-    re.IGNORECASE,
-)
+WEATHER_INTENT_PATTERN = get_pattern("weather_intent")

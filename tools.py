@@ -159,6 +159,41 @@ TOOL_SPECS: list[dict[str, Any]] = [
         },
     },
     {
+        "name": "manage_reminder",
+        "modes": ("general", "voice"),
+        "description": (
+            "Set, list, or cancel one-time reminders for the current user (delivered by Yukino at the due time). "
+            "Use when the user asks to be reminded about something later (e.g. 'เตือนฉันพรุ่งนี้ 9 โมงให้ส่งรายงาน'). "
+            "If the user gave no time, ask for it instead of guessing."
+        ),
+        "parameters": {
+            "action": {
+                "type": "string",
+                "enum": ["set", "list", "cancel"],
+                "description": "Reminder operation (default 'set').",
+                "required": True,
+            },
+            "when": {
+                "type": "string",
+                "description": (
+                    "For 'set': due time in Bangkok time as 'YYYY-MM-DD HH:MM' computed from the Real-Time System Clock, "
+                    "or a relative phrase such as 'อีก 30 นาที' / 'in 2 hours'."
+                ),
+                "required": False,
+            },
+            "message": {
+                "type": "string",
+                "description": "For 'set': short reminder text in the user's language, from the user's own words.",
+                "required": False,
+            },
+            "reminder_id": {
+                "type": "string",
+                "description": "For 'cancel': the reminder id shown in the list, or 'all'.",
+                "required": False,
+            },
+        },
+    },
+    {
         "name": "generate_image",
         "modes": ("general",),
         "description": (
@@ -301,6 +336,7 @@ class ToolExecutionContext:
     ot_reply_text: str = ""
     ot_reply_meta: tuple[str, str, str] | None = None
     memory_updated_uid: str = ""
+    reminder_set_id: str = ""
     tools_used: list[str] = field(default_factory=list)
     _seen_call_keys: set[str] = field(default_factory=set)
     _total_calls: int = 0
@@ -430,7 +466,17 @@ async def execute_tool_call(
 
         if t_name == "calculate":
             expr = str(args.get("expression") or "").strip()
-            expr_clean = re.sub(r"[^0-9+\-*/().%\s^]", "", expr).replace("^", "**").strip()
+            # Normalize common math notation, then reject anything else instead of silently dropping
+            # characters (which turned '1e10' into '110' and '2x3' into '23')
+            expr_norm = expr.replace("×", "*").replace("÷", "/").replace("−", "-")
+            expr_norm = re.sub(r"(?<=\d)\s*[xX]\s*(?=[\d(])", "*", expr_norm)
+            expr_norm = re.sub(r"(?<=\d),(?=\d{3}\b)", "", expr_norm)
+            if re.search(r"[^0-9+\-*/().%\s^]", expr_norm):
+                return (
+                    "[Tool Error: Expression must contain only numbers and operators + - * / ** % ( ). "
+                    "Convert units/currency names into plain numbers and call calculate again.]"
+                )
+            expr_clean = expr_norm.replace("^", "**").strip()
             if not expr_clean:
                 return "[Tool Error: Invalid or empty math expression.]"
             val = SimpleEval().eval(expr_clean)
@@ -491,6 +537,21 @@ async def execute_tool_call(
             api_log(f"ToolExec -> manage_user_memory({action}, '{value[:35]}') ({time.monotonic() - t0:.2f}s)")
             return res_text[:MAX_TOOL_OUTPUT_CHARS]
 
+        if t_name == "manage_reminder":
+            from reminders import execute_reminder_tool
+
+            res_text = await execute_reminder_tool(
+                ctx.speaker_user,
+                ctx.channel_id,
+                getattr(ctx.guild, "id", None),
+                args,
+            )
+            if res_text.startswith("Reminder scheduled (id="):
+                ctx.reminder_set_id = res_text.split("id=", 1)[1].split(")", 1)[0]
+            ctx.tools_used.append(t_name)
+            api_log(f"ToolExec -> manage_reminder({args.get('action') or 'set'}) ({time.monotonic() - t0:.2f}s)")
+            return res_text[:MAX_TOOL_OUTPUT_CHARS]
+
         if t_name == "generate_image":
             prompt = str(args.get("prompt") or "").strip()
             style = str(args.get("style") or "default").strip().lower()
@@ -514,7 +575,8 @@ async def execute_tool_call(
             )
 
         if t_name == "add_reaction":
-            emoji = str(args.get("emoji") or "").strip().split()[0] if args.get("emoji") else ""
+            emoji_parts = str(args.get("emoji") or "").split()
+            emoji = emoji_parts[0] if emoji_parts else ""
             if ctx.message is None:
                 api_log(f"ToolExec -> add_reaction('{emoji}') skipped (no target message)")
                 return "[Reaction skipped: no direct user message target in this interaction. Reply directly now.]"

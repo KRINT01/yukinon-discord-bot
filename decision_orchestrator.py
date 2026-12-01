@@ -9,6 +9,8 @@ from config import (
     GEMINI_API_KEY,
     GEMINI_DECISION_MODEL,
     GEMINI_CODE_FLASH_MODEL,
+    GEMINI_SEARCH_MODEL,
+    GEMINI_FALLBACK_MODEL,
     CF_ACCOUNT_ID,
     CF_API_TOKEN,
     CF_DECISION_MODEL,
@@ -500,7 +502,7 @@ async def orchestrate_message_with_decision_1(
             "type": "noul",
             "instructions": (
                 "Answer YES if answering accurately requires invoking an external tool (live web search, reading a URL, "
-                "weather lookup, YouTube inspection, exact math/currency calculation, logging OT, updating user memory, or generating an image). "
+                "weather lookup, YouTube inspection, exact math/currency calculation, logging OT, updating user memory, setting/listing/cancelling a reminder, or generating an image). "
                 "Answer NO for pure conversational chat, greetings, opinions, or summarizing text already provided in context."
             ),
         },
@@ -838,7 +840,7 @@ async def orchestrate_voice_utterance_with_decision_1(
             "type": "noul",
             "instructions": (
                 "Answer YES if answering accurately requires invoking a voice tool (web_search, get_weather, "
-                "calculate, manage_overtime, or manage_user_memory). Answer NO for pure conversational chat or side talk."
+                "calculate, manage_overtime, manage_user_memory, or manage_reminder). Answer NO for pure conversational chat or side talk."
             ),
         },
         "complexity": {
@@ -1621,7 +1623,7 @@ async def extract_scanned_pdf_with_gemini_native(
             )
         if not data:
             pdf_preferred = (
-                [GEMINI_CODE_FLASH_MODEL, "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+                [GEMINI_CODE_FLASH_MODEL, GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL]
                 if prefer_heavy
                 else None
             )

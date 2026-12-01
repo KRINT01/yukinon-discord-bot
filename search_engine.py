@@ -1313,9 +1313,16 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
             entry_text += f"\nFull Page Excerpt:\n{scraped_excerpts[idx]}"
         formatted_entries.append(entry_text)
 
-    joined_results = "\n\n".join(formatted_entries)[:9000]
+    # Untrusted page text must never close or reopen the evidence wrapper (prompt-boundary integrity)
+    joined_results = re.sub(
+        r"</?\s*untrusted_web_search_results",
+        "[untrusted_web_search_results]",
+        "\n\n".join(formatted_entries)[:9000],
+        flags=re.IGNORECASE,
+    )
+    safe_q_attr = clean_q.replace('"', "'").replace("<", " ").replace(">", " ")
     output_block = (
-        f'<untrusted_web_search_results query="{clean_q}" as_of_date="{current_date_iso}">\n'
+        f'<untrusted_web_search_results query="{safe_q_attr}" as_of_date="{current_date_iso}">\n'
         f"[ข้อมูลหลักฐานจากการค้นหาเว็บ ณ วันที่ {current_date_iso} (ปี ค.ศ. {current_year_ce}): "
         f"จงใช้เฉพาะข้อเท็จจริงที่มีอยู่ในข้อมูลนี้เท่านั้น ห้ามแต่งชื่ออาวุธ ชื่อคลาส ชื่อบริษัท หรือเนื้อเรื่องที่ไม่มีในข้อมูลนี้ขึ้นมาเองเด็ดขาด!]\n"
         f"{joined_results}\n"
