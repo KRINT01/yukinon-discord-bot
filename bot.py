@@ -2062,7 +2062,7 @@ async def lexicon_command(ctx, action: str = "", intent: str = "", *, term: str 
             "limit": f"เพิ่มคำใน `{intent}` ครบ {lx.MAX_OVERRIDE_TERMS_PER_INTENT} คำแล้วค่ะ",
             "add_only": f"`{intent}` ลบคำเริ่มต้นไม่ได้ค่ะ (เพื่อความปลอดภัย เพิ่มได้อย่างเดียว)",
         }
-        if ok:
+        if ok and code in ("added", "removed"):
             await save_intent_lexicon_overrides()
         await ctx.send(notes.get(code, code))
         return

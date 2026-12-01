@@ -1871,11 +1871,14 @@ async def call_groq_vision_chat(
                     _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 60.0
                 elif resp.status == 404:
                     _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 3600.0
+                elif resp.status >= 500:
+                    _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 60.0
                 api_log(f"Groq ({purpose}) -> {g_mod} HTTP {resp.status} ({elapsed:.2f}s)")
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            api_log(f"Groq ({purpose}) -> {g_mod} failed ({type(e).__name__})")
+            _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 60.0
+            api_log(f"Groq ({purpose}) -> {g_mod} failed ({type(e).__name__}, {time.monotonic() - t0:.2f}s); cooldown 60s")
     return ""
 
 
@@ -1933,11 +1936,14 @@ async def call_groq_multi_image_vision(
                     _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 60.0
                 elif resp.status == 404:
                     _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 3600.0
+                elif resp.status >= 500:
+                    _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 60.0
                 api_log(f"Groq ({purpose}) -> {g_mod} HTTP {resp.status} ({elapsed:.2f}s)")
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            api_log(f"Groq ({purpose}) -> {g_mod} failed ({type(e).__name__})")
+            _GROQ_MODEL_COOLDOWN_UNTIL[g_mod] = time.time() + 60.0
+            api_log(f"Groq ({purpose}) -> {g_mod} failed ({type(e).__name__}, {time.monotonic() - t0:.2f}s); cooldown 60s")
     return ""
 
 

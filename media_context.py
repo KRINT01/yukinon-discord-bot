@@ -16,6 +16,8 @@ from config import (
     YOUTUBE_PROXY_URL,
     GROQ_API_KEY,
     GEMINI_API_KEY,
+    GEMINI_FALLBACK_MODEL,
+    GEMINI_PREVIEW_MODEL,
     CF_ACCOUNT_ID,
     CF_API_TOKEN,
     CF_VISION_MODEL,
@@ -43,7 +45,7 @@ from search_engine import (
     open_safe_public_url_async,
 )
 from llm import (
-    get_google_model_cooldown,
+    is_google_ai_studio_congested,
     call_gemma_ai_studio_vision,
     call_cloudflare_vision_chat,
     call_cloudflare_vision_fallback_qwen,
@@ -206,12 +208,8 @@ def _is_blind_handle_or_id_query(q: str) -> bool:
 
 
 def _is_google_ai_studio_congested() -> bool:
-    """True when all 3 primary Flash endpoints just entered cooldown (503/Timeout storm)."""
-    now = time.time()
-    return all(
-        now < get_google_model_cooldown(m)
-        for m in ("gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview")
-    )
+    """Delegates to `llm.is_google_ai_studio_congested()` (env-configured Gemini Flash models)."""
+    return is_google_ai_studio_congested()
 
 
 def _strip_vision_thought_blocks(text: str) -> str:
@@ -1777,7 +1775,7 @@ async def _call_gemini_multi_image_batch(
                 purpose=f"{purpose}-Retry",
                 max_models=2,
                 max_wall_sec=40.0,
-                preferred_models=["gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+                preferred_models=[m for m in (GEMINI_FALLBACK_MODEL, GEMINI_PREVIEW_MODEL) if m] or None,
             )
             out_txt = _extract_gemini_vision_text_with_diag(data2, f"{purpose}-Retry") if data2 else ""
         if out_txt:
@@ -2136,7 +2134,7 @@ async def _call_gemini_single_image_vision(
         purpose=retry_purpose,
         max_models=2,
         max_wall_sec=22.0,
-        preferred_models=["gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+        preferred_models=[m for m in (GEMINI_FALLBACK_MODEL, GEMINI_PREVIEW_MODEL) if m] or None,
     )
     return _extract_gemini_vision_text_with_diag(data2, retry_purpose) if data2 else ""
 
