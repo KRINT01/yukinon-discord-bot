@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v30"
+MANGA_CV_RENDER_VERSION = "v31"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -406,7 +406,8 @@ def _extract_and_filter_white_components_cv2(
 
         ink_bin = np.where((inner_core > 0) & (g_sub < 145) & (c_sub < (45 if is_pastel_pass else 35)), np.uint8(255), np.uint8(0))
         num_ink_cc, _ = cv2.connectedComponents(ink_bin, connectivity=8)
-        if (num_ink_cc - 1) < 3:
+        min_ink_cc = 2 if ((not is_pastel_pass) and rect_fill >= 0.68 and solidity >= 0.82 and ink_density >= 0.045) else 3
+        if (num_ink_cc - 1) < min_ink_cc:
             continue
 
         # Anti-False-Positive Guard 3: Full-res (~1024px) compact text-glyph count!
@@ -430,7 +431,9 @@ def _extract_and_filter_white_components_cv2(
                 vn_cc, _, vcc_st, _ = cv2.connectedComponentsWithStats(v_ink, connectivity=8)
                 reg_glyphs = 0
                 dot_glyphs = 0
+                bold_glyphs = 0
                 max_ink_span_v = 0
+                max_bold_dim_v = max(68, int(max(vw_v, vh_v) * 0.075))
                 for k_cc in range(1, vn_cc):
                     gw_v = int(vcc_st[k_cc, cv2.CC_STAT_WIDTH])
                     gh_v = int(vcc_st[k_cc, cv2.CC_STAT_HEIGHT])
@@ -441,18 +444,44 @@ def _extract_and_filter_white_components_cv2(
                         reg_glyphs += 1
                     elif 2 <= gw_v <= 5 and 2 <= gh_v <= 5 and 4 <= ga_v <= 16:
                         dot_glyphs += 1
-                glyph_count = reg_glyphs + dot_glyphs
-                min_glyphs = 6 if (rect_fill < 0.62 or solidity < 0.86) else 3
+                    elif (
+                        (not is_pastel_pass)
+                        and 16 <= gw_v <= max_bold_dim_v
+                        and 16 <= gh_v <= max_bold_dim_v
+                        and 220 <= ga_v <= int(max_bold_dim_v * max_bold_dim_v * 0.72)
+                        and (max(gw_v, gh_v) / float(max(1, min(gw_v, gh_v)))) <= 2.2
+                        and (ga_v / float(max(1, gw_v * gh_v))) >= 0.22
+                    ):
+                        bold_glyphs += 1
+                glyph_count = reg_glyphs + dot_glyphs + bold_glyphs
+                is_bold_display_oval = (
+                    (not is_pastel_pass)
+                    and bold_glyphs >= 2
+                    and rect_fill >= 0.68
+                    and solidity >= 0.82
+                    and ink_density >= 0.045
+                    and max_ink_span_v <= max_bold_dim_v
+                )
+                is_dense_bold_bubble = (
+                    (not is_pastel_pass)
+                    and ink_density >= 0.085
+                    and glyph_count >= 6
+                    and solidity >= 0.86
+                    and max_ink_span_v <= 75
+                )
+                min_glyphs = 2 if is_bold_display_oval else (6 if (rect_fill < 0.62 or solidity < 0.86) else 3)
                 if glyph_count < min_glyphs:
                     continue
                 gly_per_k = glyph_count / float(max(1, filled_area)) * 1000.0
                 # Anti-Face / Anti-Hair-Gap Guard for irregular low-rect_fill (< 0.65) white shapes:
                 # Rejects character faces (`gly/k ~ 4.0`) and hair/earring gaps (`gly/k ~ 7.4`, `max_span=135`)
-                # across ALL resolutions (1.0x/1.5x/2.0x), while keeping 100% of real low-rf bubbles (`gly/k >= 9.7`)!
-                if (not is_pastel_pass) and rect_fill < 0.65 and (gly_per_k < 8.5 or max_ink_span_v > 75):
+                # across ALL resolutions (1.0x/1.5x/2.0x), while keeping bold-font & standard low-rf bubbles!
+                if (not is_pastel_pass) and (not is_dense_bold_bubble) and rect_fill < 0.65 and (gly_per_k < 8.5 or max_ink_span_v > 75):
                     continue
                 if (
                     (not is_pastel_pass)
+                    and (not is_dense_bold_bubble)
+                    and (not is_bold_display_oval)
                     and filled_area > int(sw * sh * 0.035)
                     and (rect_fill < 0.70 or solidity < 0.88)
                     and gly_per_k < 8.0

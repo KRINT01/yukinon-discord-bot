@@ -2220,7 +2220,12 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
             and bh <= max(165, int(height * 0.165))
             and ink_ratio >= 0.012
         )
-        min_inner_gly = 1 if (is_compact_small_oval or is_slender_breath_box) else 3
+        is_bold_display_white_box = (
+            white_ratio >= 0.62
+            and ink_ratio >= 0.045
+            and inner_gly >= 2
+        )
+        min_inner_gly = 1 if (is_compact_small_oval or is_slender_breath_box) else (2 if is_bold_display_white_box else 3)
         if inner_gly < min_inner_gly:
             return None
 
