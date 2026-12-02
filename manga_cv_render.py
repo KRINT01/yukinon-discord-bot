@@ -1504,6 +1504,7 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         place_mask = safe_core
     else:
         non_chroma = _build_true_chroma_art_shield_cv2(sub_bgr, chroma_thresh=34, is_dark=is_dark)
+        rim_art_shield = None
         if is_dark:
             dark_bgr, bg_lum, _ = _sample_dark_bg_bgr_and_lum_cv2(img_bgr, base_gray, rx1, ry1, rx2, ry2)
             diff_ink = np.where(np.abs(sub_gray.astype(np.int16) - bg_lum) > 18, np.uint8(255), np.uint8(0))
@@ -1516,12 +1517,26 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         else:
             ink_mask = np.where(sub_gray < 246, np.uint8(255), np.uint8(0))
             ink_dil = _fast_dilate_mask_cv2(ink_mask, kernel_half=3)
-            erase_bool = (ink_dil > 0) & (safe_core > 0) & (non_chroma > 0)
+            # v32: Shield long curved bubble rims / panel lines accidentally bridged into safe_core
+            rim_art_shield = np.zeros_like(safe_core)
+            max_stroke_dim = max(85, int(max(width, height) * 0.095))
+            core_dark = np.where((sub_gray < 145) & (safe_core > 0) & (non_chroma > 0), np.uint8(255), np.uint8(0))
+            rn_cc, r_lbls, r_st, _ = cv2.connectedComponentsWithStats(core_dark, connectivity=8)
+            for rk in range(1, rn_cc):
+                rgw = int(r_st[rk, cv2.CC_STAT_WIDTH])
+                rgh = int(r_st[rk, cv2.CC_STAT_HEIGHT])
+                if rgw > max_stroke_dim or rgh > max_stroke_dim:
+                    rim_art_shield[r_lbls == rk] = 255
+            if np.any(rim_art_shield):
+                rim_art_shield = cv2.dilate(rim_art_shield, _CV2_K5, iterations=1)
+            erase_bool = (ink_dil > 0) & (safe_core > 0) & (non_chroma > 0) & (rim_art_shield == 0)
             sub_bgr[erase_bool] = (255, 255, 255)
             fg_rgb = (15, 15, 15)
             stroke_rgb = (255, 255, 255)
 
         place_mask = np.where((safe_core > 0) & (non_chroma > 0), np.uint8(255), np.uint8(0))
+        if rim_art_shield is not None and np.any(rim_art_shield):
+            place_mask[rim_art_shield > 0] = 0
         if not np.any(place_mask):
             place_mask = safe_core
 

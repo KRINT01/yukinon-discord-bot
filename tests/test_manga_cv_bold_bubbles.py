@@ -74,5 +74,71 @@ class MangaCvBoldBubbleTests(unittest.TestCase):
         self.assertIsNotNone(res)
 
 
+class MangaCvPanelGuardPurePythonTests(unittest.TestCase):
+    def test_version_at_least_v32(self):
+        ver_num = int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v"))
+        self.assertGreaterEqual(ver_num, 32)
+
+    def test_prune_drops_giant_white_panel_enclosing_real_bubble(self):
+        detected = [
+            {"bbox_norm": [0, 0, 430, 525], "rect_fill": 0.90, "glyph_count": 12, "is_pastel": False, "is_dark": False},
+            {"bbox_norm": [261, 27, 419, 153], "rect_fill": 0.85, "glyph_count": 8, "is_pastel": False, "is_dark": False},
+            {"bbox_norm": [0, 529, 428, 1000], "rect_fill": 0.92, "glyph_count": 10, "is_pastel": False, "is_dark": False},
+            {"bbox_norm": [119, 659, 375, 867], "rect_fill": 0.88, "glyph_count": 18, "is_pastel": False, "is_dark": False},
+        ]
+        pruned = mcd._prune_nested_child_bubbles(detected, close_pil=False)
+        boxes = [d["bbox_norm"] for d in pruned]
+        self.assertEqual(boxes, [[261, 27, 419, 153], [119, 659, 375, 867]])
+
+
+@unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+class MangaCvPanelAndRimV32Tests(unittest.TestCase):
+    def test_rejects_large_white_panel_with_connected_character_artwork(self):
+        # 724x1024 manga page with a giant white top-left panel containing large connected artwork
+        # plus one real speech bubble on the right.
+        vis_bgr = np.full((1024, 724, 3), 255, dtype=np.uint8)
+        # Panel dividers enclosing top-left panel (x=4..382, y=4..438 -> ~18% of page)
+        cv2.rectangle(vis_bgr, (4, 4), (382, 438), (15, 15, 15), 4)
+        # Large connected character silhouette (> 160px wide/tall) + sparse tiny marks inside panel
+        cv2.ellipse(vis_bgr, (195, 220), (110, 125), 0, 0, 360, (15, 15, 15), 5)
+        for ix in (70, 95, 120, 145):
+            cv2.rectangle(vis_bgr, (ix, 60), (ix + 10, 72), (15, 15, 15), -1)
+        # Real speech bubble on the right with dense Japanese-sized glyphs
+        cv2.ellipse(vis_bgr, (560, 220), (85, 130), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(vis_bgr, (560, 220), (85, 130), 0, 0, 360, (15, 15, 15), 4)
+        for gy in range(130, 310, 22):
+            cv2.rectangle(vis_bgr, (525, gy), (545, gy + 12), (15, 15, 15), -1)
+            cv2.rectangle(vis_bgr, (565, gy), (585, gy + 12), (15, 15, 15), -1)
+        ok, enc = cv2.imencode(".jpg", vis_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        self.assertTrue(ok)
+        _, detected = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), 1280, 90)
+        self.assertEqual(len(detected), 1)
+        self.assertGreater(detected[0]["bbox_norm"][1], 500)
+
+    def test_light_bubble_cleaner_preserves_long_curved_rim_inside_safe_core(self):
+        # White canvas with a long curved black rim (150px wide) bridged into safe_core + two bold glyphs
+        img_bgr = np.full((1024, 724, 3), 255, dtype=np.uint8)
+        cv2.ellipse(img_bgr, (660, 560), (110, 130), 0, 180, 360, (15, 15, 15), 4)
+        cv2.rectangle(img_bgr, (615, 495), (668, 550), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (620, 570), (668, 610), (15, 15, 15), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        cv_obj = {
+            "bbox_norm": [380, 750, 680, 1000],
+            "mask_np": np.full((108, 64), 255, dtype=np.uint8),
+            "rect_fill": 0.90,
+            "solidity": 0.95,
+            "is_dark": False,
+            "is_pastel": False,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, cv_obj, "อ๊ะ"
+        )
+        self.assertEqual(len(slots), 1)
+        # Bold glyphs erased to pure white
+        self.assertGreater(int(img_bgr[520, 640].mean()), 245)
+        # Long curved black rim at y=430, x=640..680 preserved intact
+        self.assertLess(int(cv2.cvtColor(img_bgr[424:438, 630:690], cv2.COLOR_BGR2GRAY).min()), 80)
+
+
 if __name__ == "__main__":
     unittest.main()

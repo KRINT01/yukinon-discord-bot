@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v31"
+MANGA_CV_RENDER_VERSION = "v32"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -88,6 +88,26 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
                     contained_real.append(i)
         if len(contained_real) >= 2:
             drop_indices.add(j)
+
+    # v32: Drop any giant white/light panel (>= 8% of page) that encloses >= 1 real inner speech bubble
+    for j, b in enumerate(detected):
+        if j in drop_indices or b.get("is_pastel") or b.get("is_dark") or b.get("is_outlined_text"):
+            continue
+        by1, bx1, by2, bx2 = b["bbox_norm"]
+        if ((by2 - by1) * (bx2 - bx1)) < 80000:
+            continue
+        for i, a in enumerate(detected):
+            if i == j or i in drop_indices:
+                continue
+            ay1, ax1, ay2, ax2 = a["bbox_norm"]
+            if (
+                _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.70
+                and (ax2 - ax1) >= 55
+                and (ay2 - ay1) >= 55
+                and int(a.get("glyph_count") or 0) >= 3
+            ):
+                drop_indices.add(j)
+                break
 
     # Drop tiny white text-glow halos inside surviving pastel speech bubbles
     for i, a in enumerate(detected):
@@ -433,13 +453,19 @@ def _extract_and_filter_white_components_cv2(
                 dot_glyphs = 0
                 bold_glyphs = 0
                 max_ink_span_v = 0
+                large_art_px = 0
+                total_ink_v = 0
                 max_bold_dim_v = max(68, int(max(vw_v, vh_v) * 0.075))
+                max_art_span_v = max(85, int(max(vw_v, vh_v) * 0.095))
                 for k_cc in range(1, vn_cc):
                     gw_v = int(vcc_st[k_cc, cv2.CC_STAT_WIDTH])
                     gh_v = int(vcc_st[k_cc, cv2.CC_STAT_HEIGHT])
                     ga_v = int(vcc_st[k_cc, cv2.CC_STAT_AREA])
                     if ga_v >= 8:
                         max_ink_span_v = max(max_ink_span_v, gw_v, gh_v)
+                        total_ink_v += ga_v
+                        if gw_v > max_art_span_v or gh_v > max_art_span_v:
+                            large_art_px += ga_v
                     if 3 <= gw_v <= 40 and 3 <= gh_v <= 42 and ga_v >= 8:
                         reg_glyphs += 1
                     elif 2 <= gw_v <= 5 and 2 <= gh_v <= 5 and 4 <= ga_v <= 16:
@@ -487,6 +513,22 @@ def _extract_and_filter_white_components_cv2(
                     and gly_per_k < 8.0
                 ):
                     continue
+                # v32 Anti-White-Panel Guard: rejects rectangular manga panels (high rect_fill/solidity)
+                # containing large connected artwork (> max_art_span_v) and sparse text glyphs
+                if not is_pastel_pass:
+                    large_art_ratio = large_art_px / float(max(1, total_ink_v))
+                    if (
+                        filled_area > int(sw * sh * 0.08)
+                        and max_ink_span_v > max_art_span_v
+                        and (gly_per_k < 5.5 or large_art_ratio >= 0.30)
+                    ):
+                        continue
+                    if (
+                        filled_area > int(sw * sh * 0.04)
+                        and max_ink_span_v > max(120, int(max(vw_v, vh_v) * 0.14))
+                        and large_art_ratio >= 0.45
+                    ):
+                        continue
 
         # Seal concave rim-kanji bays ONLY AFTER passing all validation guards (keeps Page 3 調子乗/思 inside mask!)
         final_mask = _close_rim_bays_cv2(filled_crop, gentle=(not is_pastel_pass))
