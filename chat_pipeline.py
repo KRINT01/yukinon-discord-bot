@@ -105,6 +105,28 @@ def _infer_target_output_language(raw_query: str, plan: dict) -> str:
 _ALL_PROVIDERS_FAILED_SENTINEL = "\x00__ALL_PROVIDERS_FAILED__\x00"
 
 
+def _extract_script_repair_source_hint(working_prompt: str, raw_user_query: str) -> str:
+    """Extracts a compact caption/title/canonical-name hint (<= 420 chars) for ScriptRepair."""
+    lines: list[str] = []
+    for raw_ln in (working_prompt or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln:
+            continue
+        if re.match(
+            r"^(?:Post Caption / Title Text:|Artwork Title / Caption:|Caption:|Embed Title:|Author / Artist:|Artist / Illustrator:|\s*-\s*\[Canonical Character Names)",
+            ln,
+            re.IGNORECASE,
+        ):
+            lines.append(ln[:180])
+            if len(lines) >= 4:
+                break
+    if not lines and raw_user_query:
+        cleaned_q = re.sub(r"\s+", " ", raw_user_query).strip()
+        if cleaned_q:
+            lines.append(cleaned_q[:240])
+    return "\n".join(lines)[:420]
+
+
 def _build_outage_reply(target_language: str) -> str:
     """In-character outage notice (matched by `ui_interactions._FAILURE_OR_REFUSAL_REPLY_REGEX`)."""
     if target_language == "en":
@@ -1168,20 +1190,29 @@ async def query_ai_chat(
     corrupted_tokens = detect_mixed_script_corruption(raw_answer, raw_user_query) if raw_answer else []
     if corrupted_tokens and not is_voice_mode:
         api_log(f"ScriptRepair -> detected mixed-script token(s) {corrupted_tokens}; running 1-shot cleanup")
+        repair_src_hint = _extract_script_repair_source_hint(working_prompt, raw_user_query)
+        repair_src_block = (
+            f"Reference Source Context (verify Japanese names/kanji readings against this):\n{repair_src_hint}\n\n"
+            if repair_src_hint
+            else ""
+        )
         repair_msgs = [
             {
                 "role": "system",
                 "content": (
-                    "You are a precision Thai/English proofreader. Fix ONLY corrupted mixed-script words "
+                    "You are a precision Thai/English proofreader. Fix corrupted mixed-script words "
                     "(such as Thai fused with Romaji fragments or Korean Hangul) into natural Thai transliteration "
                     "or clean Romaji, and remove any stray leading symbols like '°- '. "
+                    "If Reference Source Context contains Japanese kanji/kana character names, verify the official/standard "
+                    "Japanese surname or character reading from the source text instead of mechanically transliterating "
+                    "garbled Hangul syllables, and keep both Thai and Romaji spellings of that name consistent across the entire text. "
                     "Preserve the exact meaning, Yukino tone, paragraph breaks, and valid links verbatim. "
                     "Return ONLY the corrected text with zero explanations."
                 ),
             },
             {
                 "role": "user",
-                "content": f"Corrupted token(s) to fix: {', '.join(corrupted_tokens)}\n\nText:\n{raw_answer}",
+                "content": f"{repair_src_block}Corrupted token(s) to fix: {', '.join(corrupted_tokens)}\n\nText:\n{raw_answer}",
             },
         ]
         repaired_out = ""
@@ -1191,7 +1222,7 @@ async def query_ai_chat(
                     repair_msgs,
                     temperature=0.1,
                     purpose="ScriptRepair",
-                    thinking_level="MINIMAL",
+                    thinking_level="LOW",
                 )
             if not repaired_out:
                 repaired_out = await call_cloudflare_gemma_chat(

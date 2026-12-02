@@ -1731,6 +1731,7 @@ async def _call_gemini_multi_image_batch(
     timeout_sec: int = 36,
     max_output_tokens: int = 4096,
     triage_header: str = "",
+    thinking_level: str = "LOW",
 ) -> str:
     if not GEMINI_API_KEY:
         return ""
@@ -1746,7 +1747,7 @@ async def _call_gemini_multi_image_batch(
         "generationConfig": {
             "temperature": 0.1,
             "maxOutputTokens": safe_max_tokens,
-            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+            "thinkingConfig": {"thinkingLevel": thinking_level},
         },
     }
     purpose = f"MultiImageOCR({len(encoded_images)}p)"
@@ -1947,12 +1948,15 @@ async def extract_multi_images_batch_ocr(
             " - If the franchise or character names are not 100% certain from the visuals or caption, write 'Unknown / Unconfirmed Series' "
             "and describe the characters strictly by appearance rather than guessing.\n"
             " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script from metadata (NEVER translate or transliterate artist/author names into Thai).\n"
-            " - [Canonical Character Names & Terms]: Record all Japanese character names (using official readings / visible furigana) and specific anime/manga terms "
+            " - [Canonical Character Names & Terms]: Record all Japanese character names (using official character readings / standard Japanese surname kanji readings / visible furigana — NEVER literal verb readings) and specific anime/manga terms "
             "in canonical `Japanese / Romaji / accurate Japanese-phonetic Thai` form (e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`; NEVER translate proper names literally).\n"
             "2. [Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX (Right-to-Left, Top-to-Bottom)]:\n"
             " - For each page (Page 1, Page 2, ...), summarize only what is literally drawn inside the frame "
             "(note if a face/head is cropped out so off-screen expressions are not invented), "
-            "and list all dialogue, thoughts, and key SFX in Japanese reading order tagged with the speaker."
+            "and list all dialogue, thoughts, and key SFX in Japanese reading order tagged with the speaker.\n"
+            "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if a Japanese character name, surname kanji reading, or series/franchise title needs verification "
+            "(NEVER pure comic SFX, NEVER a raw Twitter @handle, URL, or numeric status ID!), output:\n"
+            " `[WEB_VERIFY_QUERY: <exact Japanese character name / series title to verify>]`"
         )
 
     has_gemini = bool(GEMINI_API_KEY)
@@ -1960,6 +1964,29 @@ async def extract_multi_images_batch_ocr(
     gemini_timeout = min(38, 18 + (2 * len(encoded_images)))
     cf_timeout = min(55, 25 + (3 * len(encoded_images)))
     ocr_hedge_delay = 22.0 if len(encoded_images) >= 5 else 16.0
+    multi_thinking_level = "MINIMAL" if triage_type in ("code_or_error", "document_table") else "LOW"
+    triage_needs_lookup = bool((triage or {}).get("needs_source_lookup"))
+
+    async def _finalize_multi_ocr(raw_out: str) -> str:
+        if not raw_out:
+            return ""
+        q_match = re.search(r"\[WEB_VERIFY_QUERY:\s*([^\]]+?)\s*\]", raw_out, re.IGNORECASE)
+        cleaned_out = re.sub(r"\[WEB_VERIFY_QUERY:\s*[^\]]+?\]", "", raw_out, flags=re.IGNORECASE).strip()
+        if triage_needs_lookup and triage_type not in ("code_or_error", "document_table") and q_match:
+            verify_q = q_match.group(1).strip()[:120]
+            if (
+                verify_q
+                and verify_q.lower() not in ("none", "n/a")
+                and not _is_pure_sfx_query(verify_q)
+                and not _is_blind_handle_or_id_query(verify_q)
+            ):
+                try:
+                    web_verify = await run_safe_web_search_async(verify_q, max_results=3)
+                    if web_verify:
+                        cleaned_out = f"{cleaned_out}\n\n=== Web Verification for Multi-Image Post (`{verify_q}`) ===\n{web_verify}"
+                except Exception:
+                    pass
+        return cleaned_out
 
     async def _run_multi_vision_fallbacks() -> str:
         prefix = f"{triage_header}\n" if triage_header else ""
@@ -2015,18 +2042,18 @@ async def extract_multi_images_batch_ocr(
             res = await _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
             )
-            return res or await _run_multi_vision_fallbacks()
+            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks())
         if has_gemini and not has_cf:
             res = await _call_gemini_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header
+                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level
             )
-            return res or await _run_multi_vision_fallbacks()
+            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks())
         if not has_gemini and not has_cf:
-            return await _run_multi_vision_fallbacks()
+            return await _finalize_multi_ocr(await _run_multi_vision_fallbacks())
 
         gemini_task = asyncio.create_task(
             _call_gemini_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header
+                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level
             )
         )
         done, _ = await asyncio.wait({gemini_task}, timeout=ocr_hedge_delay)
@@ -2034,13 +2061,13 @@ async def extract_multi_images_batch_ocr(
             try:
                 res = gemini_task.result()
                 if res:
-                    return res
+                    return await _finalize_multi_ocr(res)
             except Exception:
                 pass
             res_cf = await _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
             )
-            return res_cf or await _run_multi_vision_fallbacks()
+            return await _finalize_multi_ocr(res_cf or await _run_multi_vision_fallbacks())
 
         api_log(f"Hedge (MultiImageOCR {len(encoded_images)}p) -> Gemini >{ocr_hedge_delay:.0f}s; racing Cloudflare batch in parallel")
         cf_task = asyncio.create_task(
@@ -2063,7 +2090,7 @@ async def extract_multi_images_batch_ocr(
                             p.cancel()
                         if pending_set:
                             await asyncio.gather(*pending_set, return_exceptions=True)
-                        return out
+                        return await _finalize_multi_ocr(out)
         finally:
             for t in tasks:
                 if not t.done():
@@ -2071,13 +2098,13 @@ async def extract_multi_images_batch_ocr(
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        return await _run_multi_vision_fallbacks()
+        return await _finalize_multi_ocr(await _run_multi_vision_fallbacks())
     finally:
         encoded_images.clear()
 
 
 async def _call_gemini_single_image_vision(
-    ocr_prompt: str, mime_type: str, b64_img: str, purpose: str = "Image OCR Tier 1 Gemini"
+    ocr_prompt: str, mime_type: str, b64_img: str, purpose: str = "Image OCR Tier 1 Gemini", thinking_level: str = "MINIMAL"
 ) -> str:
     """
     Calls Gemini Flash Vision with `maxOutputTokens=4096` (prevents Gemini 3.5 hidden thinking
@@ -2101,7 +2128,7 @@ async def _call_gemini_single_image_vision(
         "generationConfig": {
             "temperature": 0.1,
             "maxOutputTokens": 4096,
-            "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+            "thinkingConfig": {"thinkingLevel": thinking_level},
         },
     }
     data = await call_gemini_generate_content_self_healing(
@@ -2324,19 +2351,19 @@ async def extract_image_via_transient_ocr(
         do_saucenao = False
         do_iqdb = False
         do_tracemoe = False
-        do_web_verify = bool(run_source_lookup)
+        do_web_verify = bool(run_source_lookup or triage_needs_lookup)
     elif triage_type == "manga_comic":
         do_saucenao = bool(run_source_lookup and triage_needs_lookup)
         do_iqdb = do_saucenao
         do_tracemoe = bool(run_source_lookup and is_color_img and triage_is_anime_ss)
-        do_web_verify = bool(run_source_lookup)
+        do_web_verify = bool(run_source_lookup or triage_needs_lookup)
     elif triage_type == "anime_fanart":
         # Even on X/Pixiv posts where author is known, SauceNAO (when API key exists) runs in parallel
         # at 0 extra latency and returns character/series tags for cropped fanart!
         do_saucenao = bool(run_source_lookup or (SAUCENAO_API_KEY and triage_needs_lookup))
         do_iqdb = bool(run_source_lookup)
         do_tracemoe = bool(run_source_lookup and is_color_img and (triage_is_anime_ss or triage_anime_ss_prob >= 0.35))
-        do_web_verify = bool(run_source_lookup)
+        do_web_verify = bool(run_source_lookup or triage_needs_lookup)
     elif triage_type == "meme_casual":
         do_saucenao = bool(run_source_lookup and triage_needs_lookup)
         do_iqdb = do_saucenao
@@ -2369,8 +2396,9 @@ async def extract_image_via_transient_ocr(
     # Tier 1: Google AI Studio Gemini Flash-Lite (`gemini-3.5-flash-lite` -> `3.1-flash-lite` -> `3-flash-preview`)
     # Fastest (~1.5-2.5s) and strongest Google Lens–grade real-world/model-kit/anime entity recognition!
     if GEMINI_API_KEY:
+        single_thinking_level = "LOW" if (not skip_triage and triage_type in ("manga_comic", "anime_fanart", "")) else "MINIMAL"
         vision_result = await _call_gemini_single_image_vision(
-            ocr_prompt, mime_type, b64_img, purpose="Image OCR Tier 1 Gemini"
+            ocr_prompt, mime_type, b64_img, purpose="Image OCR Tier 1 Gemini", thinking_level=single_thinking_level
         )
         if vision_result:
             used_gemini_tier1 = True
