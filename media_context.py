@@ -207,6 +207,45 @@ def _is_blind_handle_or_id_query(q: str) -> bool:
     return False
 
 
+_KANJI_OR_LATIN_REGEX = re.compile(r"[\u4E00-\u9FFF]|[A-Za-z]{2,}")
+_KATAKANA_ONLY_TOKEN_REGEX = re.compile(r"[\u30A0-\u30FF]{2,}")
+_PURE_HIRAGANA_SHOUT_REGEX = re.compile(r"^[\u3040-\u309Fー〜～ッっ!！?？…、。・「」『』()（）\s]+$")
+_DIALOGUE_PUNCT_REGEX = re.compile(r"[!！?？…]")
+_UNCONFIRMED_ID_REGEX = re.compile(
+    r"(?:unknown\s*/\s*unconfirmed|unconfirmed\s+(?:series|character|franchise)|"
+    r"unknown\s+(?:series|character|franchise)|unidentified\s+(?:character|girl|boy|series)|"
+    r"unnamed\s+(?:character|girl|boy)|not\s+identifiable|cannot\s+be\s+identified|"
+    r"original\s+character|no\s+specific\s+(?:anime|series|franchise|character))",
+    re.IGNORECASE,
+)
+
+
+def _is_generic_dialogue_or_exclamation_query(q: str) -> bool:
+    """Blocks generic kana exclamations or dialogue fragments (zero kanji, zero Latin) from web verification."""
+    if not q:
+        return True
+    s = re.sub(r"\s+", " ", q).strip()
+    if not s:
+        return True
+    if _KANJI_OR_LATIN_REGEX.search(s):
+        return False
+    # Exclamation/question punctuation without any Kanji or Latin proper noun is dialogue, not an entity query
+    if _DIALOGUE_PUNCT_REGEX.search(s):
+        return True
+    # Single-phrase pure Hiragana (including elongated vowel mark) with zero Kanji/Katakana/Latin is an exclamation
+    if _PURE_HIRAGANA_SHOUT_REGEX.match(s) and (" " not in s) and not _KATAKANA_ONLY_TOKEN_REGEX.search(s):
+        return True
+    return False
+
+
+def _needs_character_id_escalation(vision_text: str) -> bool:
+    """True when Tier 1 Vision OCR left the character/series explicitly unconfirmed."""
+    if not vision_text:
+        return False
+    head = vision_text[:1400]
+    return bool(_UNCONFIRMED_ID_REGEX.search(head))
+
+
 def _is_google_ai_studio_congested() -> bool:
     """Delegates to `llm.is_google_ai_studio_congested()` (env-configured Gemini Flash models)."""
     return is_google_ai_studio_congested()
@@ -1625,9 +1664,10 @@ def _build_tailored_single_image_ocr_prompt(
         "franchise/character identity, visual story, speaker attribution, and source.\n"
         "Provide your output in 3 concise, well-structured sections:\n"
         "1. [Identification & Visual Context]:\n"
-        " - Identify the Anime/VTuber/Game/Manga Series, Character name(s), or iconic mecha/ship/item whenever recognizable "
-        "from unmistakable visual features (hair color/style, signature outfit/costume, ornaments, straps, weapons, insignia, halos/no halos) "
-        "or the post caption above — EVEN IF the character's face is partially or fully cropped out of frame. "
+        " - First inspect persistent character design anchors closely: exact hair color/gradient/style (e.g., side ponytail, twin-tails), "
+        "hair ribbons/bows/clips, collar brooches/star or crest emblems, eye color/motifs, signature outfit/costume, straps, weapons, insignia, and halos/no halos.\n"
+        " - Identify the Anime/VTuber/Game/Manga Series, Character name(s), or iconic mecha/ship/item whenever recognizable from those visual features "
+        "or the post caption above — EVEN IF the character's face is cropped out of frame OR the character is drawn in an alternate outfit, casual wear, or playful accessories (such as animal ears) in a fan comic. "
         "NEVER mix character names from one franchise with a different franchise title, and write 'Unknown / Unconfirmed Series' only if genuinely unrecognizable.\n"
         " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script exactly as shown in the post metadata "
         "(e.g., `<Original Artist Name> (@<handle>)`). NEVER translate or transliterate artist/author names into Thai.\n"
@@ -1641,9 +1681,10 @@ def _build_tailored_single_image_ocr_prompt(
         "2. [Ordered Dialogue & Verbatim OCR Text]:\n"
         " - For comics/manga: list the dialogue and key SFX in reading order (Right-to-Left, Top-to-Bottom) tagged with the speaker.\n"
         " - Transcribe ALL visible text (Thai, Japanese, English, code, labels) verbatim, paying close attention to Thai tone marks/vowels.\n"
-        "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if the image contains actual spoken dialogue or a clearly identified subject/product name "
-        "(NEVER pure comic SFX like タッ/ドシッ, NEVER a raw Twitter @handle, URL, or numeric status ID!), output:\n"
-        " `[WEB_VERIFY_QUERY: <exact verbatim dialogue quote or identified subject/series name>]`"
+        "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if you need to verify a concrete character/series/product name or Japanese surname kanji reading "
+        "(OR if uncertain on fanart/fan-comic, output `<artist name if in context> <3-4 distinctive hair/accessory/outfit visual cues> character` — "
+        "NEVER generic spoken dialogue or exclamations, NEVER pure comic SFX, NEVER a bare @handle, URL, or numeric status ID!), output:\n"
+        " `[WEB_VERIFY_QUERY: <identified character/series/surname OR artist + distinctive visual cues>]`"
     )
 
 
@@ -1699,6 +1740,28 @@ def _build_gemma_feature_first_vision_prompt(
         )
 
     return _build_tailored_single_image_ocr_prompt(context_header, triage_type)
+
+
+def _build_visual_id_escalation_prompt(context_header: str, triage_type: str | None) -> str:
+    """
+    Focused Google Lens escalation prompt run on `GEMINI_PREVIEW_MODEL` ONLY when Tier 1
+    `flash-lite` leaves a `manga_comic` or `anime_fanart` character unconfirmed.
+    """
+    return (
+        f"{context_header}"
+        "Act like Google Lens and focus purely on identifying the exact character(s) and franchise in this illustration/comic.\n"
+        "1. [Persistent Visual Anchors]: List the character's core design traits carefully: exact hair color/gradient/style "
+        "(side ponytail, twin-tails, bangs), hair bows/ribbons/clips, collar brooches/star or crest emblems, eye color/motifs, "
+        "presence or absence of floating halos, and any signature props or outfit accents.\n"
+        "2. [Character & Franchise Identification]: Remember that fan comics and illustrations frequently draw canonical anime/VTuber/game characters "
+        "in alternate outfits, casual wear, school uniforms, or playful accessories (such as animal ears) — rely on the persistent hair, ribbon, eye, "
+        "and brooch/emblem anchors in Section 1 together with the artist/caption context above to identify the exact Character and Franchise/Agency.\n"
+        "   - Record canonical Japanese / Romaji / accurate Japanese-phonetic Thai name(s) using official character readings.\n"
+        "   - NEVER guess or mix franchises; write 'Unknown / Unconfirmed Series' ONLY if genuinely unrecognizable or clearly an original character.\n"
+        "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if you deduced a concrete character/series name to confirm "
+        "(NEVER generic dialogue/exclamations, NEVER pure SFX, NEVER a bare @handle, URL, or numeric ID!), output:\n"
+        " `[WEB_VERIFY_QUERY: <character name> <series/franchise>]`"
+    )
 
 
 def _extract_gemini_vision_text_with_diag(data: dict, purpose: str) -> str:
@@ -1979,6 +2042,7 @@ async def extract_multi_images_batch_ocr(
                 and verify_q.lower() not in ("none", "n/a")
                 and not _is_pure_sfx_query(verify_q)
                 and not _is_blind_handle_or_id_query(verify_q)
+                and not _is_generic_dialogue_or_exclamation_query(verify_q)
             ):
                 try:
                     web_verify = await run_safe_web_search_async(verify_q, max_results=3)
@@ -2104,7 +2168,13 @@ async def extract_multi_images_batch_ocr(
 
 
 async def _call_gemini_single_image_vision(
-    ocr_prompt: str, mime_type: str, b64_img: str, purpose: str = "Image OCR Tier 1 Gemini", thinking_level: str = "MINIMAL"
+    ocr_prompt: str,
+    mime_type: str,
+    b64_img: str,
+    purpose: str = "Image OCR Tier 1 Gemini",
+    thinking_level: str = "MINIMAL",
+    preferred_models: list[str] | None = None,
+    max_models: int = 3,
 ) -> str:
     """
     Calls Gemini Flash Vision with `maxOutputTokens=4096` (prevents Gemini 3.5 hidden thinking
@@ -2135,8 +2205,9 @@ async def _call_gemini_single_image_vision(
         payload,
         timeout_sec=16,
         purpose=purpose,
-        max_models=3,
+        max_models=max_models,
         max_wall_sec=26.0,
+        preferred_models=preferred_models,
     )
     if data is None:
         return ""
@@ -2392,6 +2463,8 @@ async def extract_image_via_transient_ocr(
 
     vision_result = ""
     used_gemini_tier1 = False
+    strong_id_block = ""
+    strong_id_raw = ""
 
     # Tier 1: Google AI Studio Gemini Flash-Lite (`gemini-3.5-flash-lite` -> `3.1-flash-lite` -> `3-flash-preview`)
     # Fastest (~1.5-2.5s) and strongest Google Lens–grade real-world/model-kit/anime entity recognition!
@@ -2402,6 +2475,30 @@ async def extract_image_via_transient_ocr(
         )
         if vision_result:
             used_gemini_tier1 = True
+            # Selective Google Lens Escalation: when flash-lite marks manga_comic/anime_fanart as Unknown/Unconfirmed
+            # (e.g. alternate outfit / cat-ear fan comic), run ONE escalation pass on GEMINI_PREVIEW_MODEL.
+            if (
+                not skip_triage
+                and triage_type in ("manga_comic", "anime_fanart")
+                and triage_needs_lookup
+                and GEMINI_PREVIEW_MODEL
+                and not _is_google_ai_studio_congested()
+                and _needs_character_id_escalation(vision_result)
+            ):
+                esc_prompt = _build_visual_id_escalation_prompt(context_header, triage_type or None)
+                esc_out = await _call_gemini_single_image_vision(
+                    esc_prompt,
+                    mime_type,
+                    b64_img,
+                    purpose="Image OCR Strong-ID Escalation",
+                    thinking_level="LOW",
+                    preferred_models=[GEMINI_PREVIEW_MODEL],
+                    max_models=1,
+                )
+                if esc_out and not _needs_character_id_escalation(esc_out):
+                    strong_id_raw = esc_out
+                    strong_id_block = re.sub(r"\[WEB_VERIFY_QUERY:\s*[^\]]+?\]", "", esc_out, flags=re.IGNORECASE).strip()
+                    api_log(f"ImageOCR (StrongID Escalation) -> resolved character/series via {GEMINI_PREVIEW_MODEL}")
 
     # Tier 2: Google AI Studio Gemma 4 Vision (`gemma-4-26b-a4b-it`)
     # Skipped immediately if all 3 primary Flash endpoints just hit 503/Timeout so failover to Cloudflare is instant!
@@ -2505,6 +2602,9 @@ async def extract_image_via_transient_ocr(
     if tracemoe_txt:
         out_parts.append(tracemoe_txt)
 
+    if strong_id_block:
+        out_parts.append(f"=== Strong Visual Character Identification (Google Lens Escalation) ===\n{strong_id_block}")
+
     if vision_result:
         clean_vis = re.sub(r"\[WEB_VERIFY_QUERY:\s*[^\]]+?\]", "", vision_result, flags=re.IGNORECASE).strip()
         out_parts.append(f"=== Vision Analysis & OCR ===\n{clean_vis}")
@@ -2515,7 +2615,11 @@ async def extract_image_via_transient_ocr(
         not used_gemini_tier1
         and triage_type in ("anime_fanart", "real_world_product")
     )
-    q_match = re.search(r"\[WEB_VERIFY_QUERY:\s*([^\]]+?)\s*\]", vision_result, re.IGNORECASE)
+    q_match = (
+        re.search(r"\[WEB_VERIFY_QUERY:\s*([^\]]+?)\s*\]", strong_id_raw, re.IGNORECASE)
+        if strong_id_raw
+        else None
+    ) or re.search(r"\[WEB_VERIFY_QUERY:\s*([^\]]+?)\s*\]", vision_result, re.IGNORECASE)
     if (do_web_verify or fallback_web_verify) and q_match:
         verify_q = q_match.group(1).strip()[:120]
         if (
@@ -2523,6 +2627,7 @@ async def extract_image_via_transient_ocr(
             and verify_q.lower() not in ("none", "n/a")
             and not _is_pure_sfx_query(verify_q)
             and not _is_blind_handle_or_id_query(verify_q)
+            and not _is_generic_dialogue_or_exclamation_query(verify_q)
         ):
             try:
                 web_verify = await run_safe_web_search_async(verify_q, max_results=3)
