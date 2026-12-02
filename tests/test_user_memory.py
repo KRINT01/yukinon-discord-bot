@@ -115,5 +115,44 @@ class OtWeekdayMidnight(unittest.TestCase):
             self.assertIn("7 ชม.", reply)
 
 
+class MultiUserMemoryIsolation(unittest.TestCase):
+    def test_first_turn_non_owner_sees_manually_saved_notes(self):
+        with _support.NoPersistence():
+            prof = um.ensure_user_profile_exists("333", display_name="Fern", username="fern", is_owner=False)
+            prof["interaction_count"] = 1
+            ctx_empty = um.get_speaker_volatile_memory_context(USER)
+            self.assertIn("พูดคุยครั้งแรก", ctx_empty)
+
+            prof["custom_notes"] = ["กำลังทำโปรเจกต์ React"]
+            ctx_with_note = um.get_speaker_volatile_memory_context(USER)
+            self.assertIn("กำลังทำโปรเจกต์ React", ctx_with_note)
+
+    def test_passive_add_note_skips_forced_cloud_backup(self):
+        from unittest.mock import patch
+
+        forced_calls = []
+
+        async def _fake_backup(force=False):
+            forced_calls.append(force)
+
+        with _support.NoPersistence(), patch.object(um, "backup_user_profiles_to_discord", side_effect=_fake_backup):
+            asyncio.run(um.apply_tool_memory_action(USER, "add_note", "likes pour-over coffee", force_cloud_backup=False))
+            self.assertIn("likes pour-over coffee", um.user_profiles["333"]["custom_notes"])
+            self.assertNotIn(True, forced_calls)
+
+    def test_find_backup_channel_ignores_non_owner_guild_fallback(self):
+        from unittest.mock import patch
+        import config
+
+        ch_shared = types.SimpleNamespace(name="yukinon-memory", id=901)
+        ch_owner = types.SimpleNamespace(name="yukinon-memory", id=902)
+        g_shared = types.SimpleNamespace(owner_id=888, text_channels=[ch_shared])
+        g_owner = types.SimpleNamespace(owner_id=999, text_channels=[ch_owner])
+        fake_bot = types.SimpleNamespace(guilds=[g_shared, g_owner], get_channel=lambda cid: None)
+        with patch.object(um, "MEMORY_BACKUP_CHANNEL_ID", 0), patch.object(config, "OWNER_USER_ID", 999):
+            found = um._find_backup_channel(fake_bot)
+            self.assertIs(found, ch_owner)
+
+
 if __name__ == "__main__":
     unittest.main()

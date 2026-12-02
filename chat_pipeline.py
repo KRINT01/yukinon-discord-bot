@@ -172,8 +172,8 @@ async def _extract_and_save_durable_fact_bg(
         _PASSIVE_TOPIC_COOLDOWN_UNTIL[uid_str] = now + 60.0
     try:
         fact_rule = (
-            "- `fact`: at most ONE concise durable long-term personal fact explicitly stated about the speaker "
-            "(hardware/setup, profession, tech stack, preferences, pets, hobbies, or recurring goals; <= 100 chars, Thai/English). "
+            "- `fact`: at most ONE concise personal fact, preference, ongoing project, or current plan explicitly stated about the speaker "
+            "(hardware/setup, profession, tech stack, preferences, pets, hobbies, active plans, or recurring goals; <= 100 chars, Thai/English). "
             "Otherwise `\"\"`.\n"
             if do_fact
             else "- `fact`: ALWAYS return `\"\"`.\n"
@@ -229,7 +229,7 @@ async def _extract_and_save_durable_fact_bg(
         if do_fact:
             fact = re.sub(r"\s+", " ", str(parsed.get("fact") or "")).strip()[:120]
             if len(fact) >= 6 and _is_valid_custom_note(fact):
-                await apply_tool_memory_action(speaker_user, "add_note", fact)
+                await apply_tool_memory_action(speaker_user, "add_note", fact, force_cloud_backup=False)
                 api_log(f"PassiveMemory -> saved note for uid={uid_str[-4:]}: '{fact[:55]}'")
 
         if do_topic:

@@ -522,11 +522,12 @@ async def _send_interaction_with_auto_view(
     view: AutoDisappearingView | None,
     chunked_header: str = "❄️ เรียบร้อยแล้วค่ะ:",
     allow_view_on_error: bool = False,
+    ephemeral: bool = False,
 ):
     """
     Delivers a deferred slash/modal response with an auto-expiring View.
-    Includes a `discord.NotFound` fallback to `interaction.channel.send(...)` in case
-    the original thinking placeholder message was manually deleted before completion.
+    Includes a `discord.NotFound` fallback to `interaction.channel.send(...)` for non-ephemeral
+    responses; when `ephemeral=True`, content is never leaked into a public channel.
     """
     if not answer or not answer.strip():
         return
@@ -536,14 +537,14 @@ async def _send_interaction_with_auto_view(
     if len(display_answer) <= 1900:
         try:
             if effective_view is not None:
-                sent_msg = await interaction.followup.send(display_answer, view=effective_view, wait=True)
+                sent_msg = await interaction.followup.send(display_answer, view=effective_view, wait=True, ephemeral=ephemeral)
                 effective_view.message = sent_msg
                 effective_view.delete_message_on_timeout = False
             else:
-                await interaction.followup.send(display_answer)
+                await interaction.followup.send(display_answer, ephemeral=ephemeral)
             return
         except discord.NotFound:
-            if interaction.channel is not None:
+            if not ephemeral and interaction.channel is not None:
                 sent_msg = await interaction.channel.send(display_answer, view=effective_view)
                 if effective_view is not None:
                     effective_view.message = sent_msg
@@ -551,7 +552,7 @@ async def _send_interaction_with_auto_view(
                 return
             raise
 
-    if interaction.channel is not None:
+    if not ephemeral and interaction.channel is not None:
         try:
             await interaction.followup.send(chunked_header)
         except discord.NotFound:
@@ -566,6 +567,7 @@ async def _send_interaction_with_auto_view(
         kwargs = {
             "content": chunked_header,
             "file": discord.File(io.StringIO(answer), filename="output.md"),
+            "ephemeral": ephemeral,
         }
         if effective_view is not None:
             sent_msg = await interaction.followup.send(**kwargs, view=effective_view, wait=True)
@@ -574,11 +576,11 @@ async def _send_interaction_with_auto_view(
         else:
             await interaction.followup.send(**kwargs)
 
-
 async def _safe_edit_or_followup_after_defer(
     interaction: discord.Interaction,
     content: str,
     view: AutoDisappearingView | None,
+    ephemeral: bool = False,
 ) -> None:
     """
     Safely updates the original message after `interaction.response.defer()`.
@@ -594,7 +596,7 @@ async def _safe_edit_or_followup_after_defer(
             return
         except Exception:
             pass
-    await _send_interaction_with_auto_view(interaction, content, view, allow_view_on_error=True)
+    await _send_interaction_with_auto_view(interaction, content, view, allow_view_on_error=True, ephemeral=ephemeral)
 
 
 # ==============================================================================
@@ -609,6 +611,14 @@ class CodeReviewActionView(AutoDisappearingView):
         self.channel_id = channel_id
         self.original_prompt = original_prompt[:2500]
         self.original_answer = original_answer[:3500]
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if interaction.user.id != self.author_id and not is_owner_user(interaction.user):
+            await interaction.response.send_message(
+                "ปุ่มวิเคราะห์โค้ดนี้ให้เฉพาะคนที่ส่งคำถามหรือเจ้าของบอทกดเท่านั้นนะคะ", ephemeral=True
+            )
+            return False
+        return True
 
     async def _run_followup(self, interaction: discord.Interaction, followup_instruction: str):
         await interaction.response.defer(thinking=True)
@@ -1483,7 +1493,8 @@ class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำ
 
     async def on_submit(self, interaction: discord.Interaction):
         # Defer immediately BEFORE Discord cloud backup so slow network never hits the 3-second limit!
-        await interaction.response.defer(thinking=True)
+        is_guild = interaction.guild is not None
+        await interaction.response.defer(thinking=True, ephemeral=is_guild)
         new_disp = self.display_name_input.value.strip()
         raw_pinned = self.pinned_facts_input.value.strip()
         raw_favs = self.favorite_topics_input.value.strip()
@@ -1515,6 +1526,7 @@ class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำ
             view,
             chunked_header="❄️ บันทึกการแก้ไขความจำเรียบร้อยแล้วค่ะ:",
             allow_view_on_error=True,
+            ephemeral=is_guild,
         )
 
     async def on_error(self, interaction: discord.Interaction, error: Exception) -> None:
@@ -1550,7 +1562,7 @@ class MemoryActionView(AutoDisappearingView):
         card_text = format_user_memory_card(
             self.target_uid, header_title="ล้างรายการเรื่องที่คุยล่าสุดเรียบร้อยแล้วค่ะ"
         )
-        await _safe_edit_or_followup_after_defer(interaction, card_text, self)
+        await _safe_edit_or_followup_after_defer(interaction, card_text, self, ephemeral=(interaction.guild is not None))
 
     @discord.ui.button(label="รีเซ็ตความจำ", style=discord.ButtonStyle.danger, emoji="🗑️")
     async def btn_reset_memory(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1565,7 +1577,7 @@ class MemoryActionView(AutoDisappearingView):
         card_text = format_user_memory_card(
             self.target_uid, header_title="รีเซ็ตความจำถาวรเรียบร้อยแล้วค่ะ (คงข้อมูล OT ไว้ให้ครบ)"
         )
-        await _safe_edit_or_followup_after_defer(interaction, card_text, self)
+        await _safe_edit_or_followup_after_defer(interaction, card_text, self, ephemeral=(interaction.guild is not None))
 
 
 def parse_memory_record_metadata(mem_reply_text: str) -> str:
@@ -1796,7 +1808,8 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             await interaction.response.send_modal(MemoryEditModal(target_uid=target_uid))
             return
 
-        await interaction.response.defer(thinking=True)
+        is_guild = interaction.guild is not None
+        await interaction.response.defer(thinking=True, ephemeral=is_guild)
 
         class _ProxyMemMsg:
             def __init__(self):
@@ -1824,6 +1837,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             view,
             chunked_header="❄️ ข้อมูลความจำพร้อมแล้วค่ะ:",
             allow_view_on_error=True,
+            ephemeral=is_guild,
         )
 
     @bot.tree.command(name="code", description="วิเคราะห์โค้ด, Stack Trace, SQL หรือ Manifest ตามมาตรฐาน Enterprise")

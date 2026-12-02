@@ -806,7 +806,11 @@ def _find_backup_channel(bot: discord.Client):
         ch = bot.get_channel(MEMORY_BACKUP_CHANNEL_ID)
         if ch:
             return ch
+    import config as _cfg
+    owner_id = int(getattr(_cfg, "OWNER_USER_ID", 0) or 0)
     for guild in bot.guilds:
+        if owner_id and getattr(guild, "owner_id", None) != owner_id:
+            continue
         for ch in guild.text_channels:
             if ch.name.lower() in ("yukinon-memory", "bot-memory", "ai-memory"):
                 return ch
@@ -1435,11 +1439,18 @@ def get_speaker_volatile_memory_context(user) -> str:
         return ""
     uid_str = str(getattr(user, "id", ""))
     profile = user_profiles.get(uid_str)
-    if not profile or int(profile.get("interaction_count", 0)) <= 1:
+    if not profile:
         if not is_owner_user(user):
             return "- ประวัติการคุย: นี่เป็นการพูดคุยครั้งแรกๆ กับสมาชิกคนนี้ในเซิร์ฟเวอร์"
-        if not profile:
-            return ""
+        return ""
+    has_saved_volatile = bool(
+        profile.get("favorite_topics")
+        or profile.get("custom_notes")
+        or profile.get("recent_topics")
+    )
+    if int(profile.get("interaction_count", 0)) <= 1 and not has_saved_volatile:
+        if not is_owner_user(user):
+            return "- ประวัติการคุย: นี่เป็นการพูดคุยครั้งแรกๆ กับสมาชิกคนนี้ในเซิร์ฟเวอร์"
 
     cnt = profile.get("interaction_count", 1)
     favs = ", ".join(profile.get("favorite_topics") or [])
@@ -1580,6 +1591,7 @@ async def update_user_memory_fields(
     favorite_topics: list[str] | None = None,
     custom_notes: list[str] | None = None,
     recent_topics: list[str] | None = None,
+    force_cloud_backup: bool = True,
 ) -> dict:
     """Updates specified fields on `user_profiles[target_uid]`, saves atomically off-thread, and force-syncs `#yukinon-memory`."""
     global _DIRTY_SINCE_LAST_BACKUP
@@ -1601,7 +1613,10 @@ async def update_user_memory_fields(
     user_profiles[target_uid] = prof
     _DIRTY_SINCE_LAST_BACKUP = True
     await save_user_profiles_local_async()
-    await backup_user_profiles_to_discord(force=True)
+    if force_cloud_backup:
+        await backup_user_profiles_to_discord(force=True)
+    else:
+        _schedule_bg_task(backup_user_profiles_to_discord(force=False))
     return prof
 
 
@@ -1644,7 +1659,7 @@ def format_user_memory_card(target_uid: str, header_title: str = "ข้อม�
     )
 
 
-async def apply_tool_memory_action(speaker_user, action: str, value: str = "") -> tuple[str, str]:
+async def apply_tool_memory_action(speaker_user, action: str, value: str = "", force_cloud_backup: bool = True) -> tuple[str, str]:
     """Native function-calling handler for `manage_user_memory` with strict noise hygiene."""
     uid_str = str(getattr(speaker_user, "id", ""))
     if not uid_str:
@@ -1687,7 +1702,7 @@ async def apply_tool_memory_action(speaker_user, action: str, value: str = "") -
             return "[Memory Notice: Skipped saving non-personal code/log/table/URL noise into custom_notes.]", ""
         notes = list(prof.get("custom_notes") or [])
         notes.append(val)
-        await update_user_memory_fields(uid_str, custom_notes=notes)
+        await update_user_memory_fields(uid_str, custom_notes=notes, force_cloud_backup=force_cloud_backup)
         if len(notes) > 10:
             _schedule_bg_task(consolidate_user_memory_async(uid_str))
         return f"Saved rolling note to user memory: '{val}'.", uid_str

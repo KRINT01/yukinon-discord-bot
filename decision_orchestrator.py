@@ -542,9 +542,10 @@ async def orchestrate_message_with_decision_1(
         "has_durable_user_fact": {
             "type": "noul",
             "instructions": (
-                "Answer YES only if the user explicitly states a durable personal fact about themselves "
-                "(e.g., their hardware/setup, job/project stack, preferences, pets, hobbies, or recurring goals) "
-                "that is worth remembering across future sessions. Answer NO for questions, transient remarks, or pasted articles/logs."
+                "Answer YES if the user explicitly states a personal fact, preference, ongoing project, current plan, "
+                "hardware/software setup, job/workflow, pet, hobby, or recurring goal about themselves "
+                "that is useful to remember across upcoming turns or sessions. "
+                "Answer NO for pure questions, generic chitchat, transient reactions, or pasted articles/code/logs."
             ),
         },
         "has_interest_topic": {
@@ -657,7 +658,7 @@ async def orchestrate_message_with_decision_1(
         references_prior = ref_prior_prob >= 0.55
 
         durable_fact_prob = float(fact_ans.get("noul") or 0.0)
-        has_durable_fact = durable_fact_prob >= 0.80
+        has_durable_fact = durable_fact_prob >= 0.68
 
         interest_topic_prob = float(interest_ans.get("noul") or 0.0)
         has_interest_topic = interest_topic_prob >= 0.72
@@ -700,7 +701,7 @@ async def orchestrate_message_with_decision_1(
             f"complexity={complexity_score:.2f} ({complexity_conf:.2f}), "
             f"search={needs_search} ({search_conf:.2f}/{search_domain}:{search_domain_conf:.2f}), "
             f"tools={needs_tools} ({tool_conf:.2f}), "
-            f"buttons={attach_btns} ({buttons_conf:.2f}/{btn_domain}:{domain_conf:.2f}), tone={tone_cue}{triage_log}"
+            f"buttons={attach_btns} ({buttons_conf:.2f}/{btn_domain}:{domain_conf:.2f}), fact={durable_fact_prob:.2f}, tone={tone_cue}{triage_log}"
         )
         return {
             "route": chosen_route,
@@ -870,9 +871,9 @@ async def orchestrate_voice_utterance_with_decision_1(
         "has_durable_user_fact": {
             "type": "noul",
             "instructions": (
-                "Answer YES only if the speaker explicitly shares a durable personal fact about themselves "
-                "(hardware/setup, job/project, preferences, pets, hobbies, recurring goals) worth remembering long-term. "
-                "Answer NO for questions, side talk, or transient comments."
+                "Answer YES if the speaker explicitly shares a personal fact, preference, ongoing project, current plan, "
+                "hardware/setup, job/workflow, pet, hobby, or recurring goal about themselves useful to remember across sessions. "
+                "Answer NO for pure questions, side talk, or transient comments."
             ),
         },
         "has_interest_topic": {
@@ -958,7 +959,7 @@ async def orchestrate_voice_utterance_with_decision_1(
             f"VoiceOrchestrator ({purpose} | vc_humans={human_count_in_vc}) -> "
             f"addressed={addressed_prob:.2f}, action={voice_action} ({voice_action_conf:.2f}), "
             f"route={chosen_route} ({route_conf:.2f}), complexity={complexity_score:.2f}, "
-            f"search={search_prob >= 0.55} ({search_domain}), tools={tool_prob >= 0.45}"
+            f"search={search_prob >= 0.55} ({search_domain}), tools={tool_prob >= 0.45}, fact={durable_fact_prob:.2f}"
         )
         return {
             "addressed_to_bot": addressed_prob >= 0.50,
@@ -984,7 +985,7 @@ async def orchestrate_voice_utterance_with_decision_1(
             "is_user_correction": correction_prob >= 0.72,
             "correction_prob": correction_prob,
             "correction_confidence": correction_conf,
-            "has_durable_user_fact": durable_fact_prob >= 0.80,
+            "has_durable_user_fact": durable_fact_prob >= 0.68,
             "durable_fact_prob": durable_fact_prob,
             "has_interest_topic": interest_topic_prob >= 0.72,
             "interest_topic_prob": interest_topic_prob,

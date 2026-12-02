@@ -634,6 +634,49 @@ async def _send_reminder_reply(channel, reply_to, author_id: int, reply_text: st
     await _send_response_with_interactive_view(channel, reply_text, view, reply_to=reply_to)
 
 
+async def _send_memory_response(channel, reply_to, author, reply_text: str, target_uid: str):
+    """Delivers memory cards privately via DM when invoked from a guild channel (never leaks publicly)."""
+    mem_view = MemoryActionView(requester_id=author.id, target_uid=target_uid)
+    if getattr(reply_to, "guild", None) is None:
+        await _send_response_with_interactive_view(channel, reply_text, mem_view, reply_to=reply_to)
+        return
+    try:
+        dm_ch = await author.create_dm()
+        await _send_response_with_interactive_view(dm_ch, reply_text, mem_view)
+        await _send_or_reply(
+            channel,
+            reply_to,
+            content="-# 🧠 ส่งข้อมูลความจำไปให้ทาง DM ส่วนตัวแล้วค่ะ (หรือใช้ `/memory` เพื่อดูแบบส่วนตัวในห้องนี้ได้เลยนะคะ)",
+        )
+    except discord.Forbidden:
+        await _send_or_reply(
+            channel,
+            reply_to,
+            content="ฉันส่งข้อมูลความจำให้ทาง DM ไม่ได้ค่ะ (ตั้งปิดรับ DM จากเซิร์ฟเวอร์ไว้) ใช้คำสั่ง `/memory` เพื่อดูและแก้ไขแบบส่วนตัวในห้องนี้แทนได้เลยนะคะ",
+        )
+    except Exception as e:
+        api_log(f"MemoryDM -> fallback notice ({type(e).__name__})")
+        await _send_or_reply(
+            channel,
+            reply_to,
+            content="ส่งข้อมูลความจำทาง DM ไม่สำเร็จค่ะ ใช้คำสั่ง `/memory` เพื่อดูและแก้ไขแบบส่วนตัวในห้องนี้แทนได้เลยนะคะ",
+        )
+
+
+def _can_control_voice_room(ctx) -> bool:
+    """Allows Owner, voice moderators (`move_members`/`manage_channels`), or members currently in the bot's VC."""
+    if is_owner_user(ctx.author) or ctx.guild is None:
+        return True
+    perms = ctx.channel.permissions_for(ctx.author)
+    if perms.move_members or perms.manage_channels or perms.administrator:
+        return True
+    vc = ctx.guild.voice_client
+    author_vc = getattr(getattr(ctx.author, "voice", None), "channel", None)
+    if vc and vc.is_connected() and getattr(vc, "channel", None) is not None and author_vc == vc.channel:
+        return True
+    return False
+
+
 class YukinonBot(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -1065,8 +1108,7 @@ async def on_message(message: discord.Message):
     # 0A. Pure Single-Intent Persistent User Memory Viewer & Editor (Zero API cost)
     if is_memory_command_text(clean_prompt) and not is_compound_prompt:
         mem_reply, target_uid = await process_memory_request(message, clean_prompt)
-        mem_view = MemoryActionView(requester_id=message.author.id, target_uid=target_uid)
-        await _send_response_with_interactive_view(message.channel, mem_reply, mem_view, reply_to=message)
+        await _send_memory_response(message.channel, message, message.author, mem_reply, target_uid)
         return
 
     clean_prompt, mentioned_dossier = resolve_user_mentions_and_build_dossier(
@@ -1212,8 +1254,7 @@ async def on_message(message: discord.Message):
             preloaded_att_bytes.clear()
             preencoded_ocr.clear()
             mem_reply, target_uid = await process_memory_request(message, clean_prompt)
-            mem_view = MemoryActionView(requester_id=message.author.id, target_uid=target_uid)
-            await _send_response_with_interactive_view(message.channel, mem_reply, mem_view, reply_to=message)
+            await _send_memory_response(message.channel, message, message.author, mem_reply, target_uid)
             return
         # Natural phrasing (e.g. "ปกติเธอจำอะไรเกี่ยวกับฉันไว้บ้าง") -> force native `manage_user_memory` tool!
         if isinstance(pre_plan, dict):
@@ -1429,7 +1470,7 @@ async def on_message(message: discord.Message):
             message.channel, message, answer, user_request, tool_ctx, decision_plan=decision_plan
         )
         if has_audio and not use_coder:
-            await speak_in_voice_channel(message.guild, answer, fallback_channel=message.channel)
+            await speak_in_voice_channel(message.guild, answer, fallback_channel=message.channel, speaker_user=message.author)
 
 
 @bot.command(name="sync")
@@ -1578,6 +1619,9 @@ async def stop_scribe_command(ctx):
     if not ctx.guild or not is_voice_scribe_active(ctx.guild.id):
         await ctx.send("ตอนนี้ยังไม่มีโหมดจดบันทึกที่กำลังทำงานอยู่ค่ะ")
         return
+    if not _can_control_voice_room(ctx):
+        await ctx.send("ต้องอยู่ในห้องเสียงเดียวกับฉันหรือมีสิทธิ์จัดการห้องเสียงถึงจะสั่งหยุดจดประชุมได้นะคะ")
+        return
     await stop_voice_scribe_session(
         ctx.guild,
         fallback_text_channel=ctx.channel,
@@ -1590,6 +1634,9 @@ async def stop_scribe_command(ctx):
 async def leave_voice(ctx):
     if not ctx.guild:
         await ctx.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์ที่มีห้องเสียงค่ะ")
+        return
+    if not _can_control_voice_room(ctx):
+        await ctx.send("ต้องอยู่ในห้องเสียงเดียวกับฉันหรือมีสิทธิ์จัดการห้องเสียงถึงจะสั่งให้ฉันออกจากห้องได้นะคะ")
         return
     if is_voice_scribe_active(ctx.guild.id):
         await stop_voice_scribe_session(
@@ -1623,6 +1670,9 @@ async def leave_voice(ctx):
 async def toggle_wakeword(ctx, mode: str = ""):
     if not ctx.guild:
         await ctx.send("คำสั่งนี้ใช้ได้เฉพาะในเซิร์ฟเวอร์ที่มีห้องเสียงค่ะ")
+        return
+    if not _can_control_voice_room(ctx):
+        await ctx.send("ต้องอยู่ในห้องเสียงเดียวกับฉันหรือมีสิทธิ์จัดการห้องเสียงถึงจะเปลี่ยนโหมดเรียกชื่อได้นะคะ")
         return
     gid = ctx.guild.id
     m = mode.strip().lower()
@@ -1916,6 +1966,9 @@ async def status_command(ctx):
 
 @bot.command(name="clear")
 async def clear_memory(ctx, scope: str = ""):
+    if ctx.guild and not is_owner_user(ctx.author) and not ctx.channel.permissions_for(ctx.author).manage_messages:
+        await ctx.send("การล้างประวัติห้องแชทในเซิร์ฟเวอร์ต้องมีสิทธิ์ `Manage Messages` หรือเป็นเจ้าของบอทนะคะ")
+        return
     if scope.strip().lower() == "all" and not is_owner_user(ctx.author):
         await ctx.send("การล้างประวัติของทุกห้องแชทให้เฉพาะเจ้าของบอทใช้นะคะ (ใช้ `!clear` เพื่อล้างเฉพาะห้องนี้ได้ค่ะ)")
         return
@@ -2080,8 +2133,7 @@ async def lexicon_command(ctx, action: str = "", intent: str = "", *, term: str 
 async def memory_command(ctx, *, args: str = ""):
     query = args.strip() or "ดูความจำ"
     reply, target_uid = await process_memory_request(ctx.message, query)
-    mem_view = MemoryActionView(requester_id=ctx.author.id, target_uid=target_uid)
-    await _send_response_with_interactive_view(ctx.channel, reply, mem_view, reply_to=ctx.message)
+    await _send_memory_response(ctx.channel, ctx.message, ctx.author, reply, target_uid)
 
 
 if __name__ == "__main__":
