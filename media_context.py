@@ -246,6 +246,40 @@ def _needs_character_id_escalation(vision_text: str) -> bool:
     return bool(_UNCONFIRMED_ID_REGEX.search(head))
 
 
+_KANJI_ONLY_REGEX = re.compile(r"[\u4E00-\u9FFF]")
+_GENERIC_SCENE_QUERY_REGEX = re.compile(
+    r"\b(?:costume\s+swap|outfit\s+swap|clothes\s+swap|clothing\s+swap|role\s+swap|"
+    r"fanart|fan\s+comic|4koma|yonkoma|illustration|sketch|wip)\b",
+    re.IGNORECASE,
+)
+
+
+def _should_run_embed_web_verify(
+    verify_q: str,
+    run_source_lookup: bool,
+    triage_type: str,
+    used_gemini_tier1: bool,
+    strong_id_raw: str,
+) -> bool:
+    """
+    Prevents redundant low-relevance web searches (e.g. `<artist> <charA> <charB> costume swap`)
+    on already-identified X/Pixiv embeds (`run_source_lookup=False`) while still allowing:
+    - Direct Discord uploads (`run_source_lookup=True`),
+    - Strong-ID Escalation confirmations (`strong_id_raw` non-empty),
+    - Non-Gemini fallback vision (`not used_gemini_tier1`),
+    - Real-world product/model-kit lookups (`triage_type == 'real_world_product'`), and
+    - Concise Japanese kanji name/surname reading verification queries.
+    """
+    if run_source_lookup or (not used_gemini_tier1) or bool(strong_id_raw):
+        return True
+    if triage_type == "real_world_product":
+        return True
+    s = (verify_q or "").strip()
+    if not s or len(s) > 60 or _GENERIC_SCENE_QUERY_REGEX.search(s):
+        return False
+    return bool(_KANJI_ONLY_REGEX.search(s))
+
+
 def _is_google_ai_studio_congested() -> bool:
     """Delegates to `llm.is_google_ai_studio_congested()` (env-configured Gemini Flash models)."""
     return is_google_ai_studio_congested()
@@ -1675,16 +1709,21 @@ def _build_tailored_single_image_ocr_prompt(
         "record their canonical official Japanese reading + Romaji + accurate Japanese-phonetic Thai "
         "(e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`). "
         "Use the character's official reading (not literal kanji guesses), NEVER translate character names literally, and transcribe kana mora accurately.\n"
-        " - For comics/manga: describe what happens visually in each panel in traditional Japanese reading order (Top-to-Bottom, Right-to-Left).\n"
+        " - For comics/manga: first state the exact panel count (`Total Panels: N` — count literally; NEVER call a 2- or 3-panel comic a 4-koma). "
+        "Then describe each panel in traditional Japanese reading order (Top-to-Bottom, Right-to-Left).\n"
+        " - [CRITICAL — OUTFIT-SWAP / ROLE-REVERSAL BINDING]: Whenever characters wear swapped or non-default outfits, identify each character by their "
+        "hair/face and screen position (Left/Right) and explicitly bind WHO is currently wearing WHOSE outfit and how it fits "
+        "(e.g., `Right: <Character A by hair/face> is wearing <Character B>'s outfit — looks baggy; Left: <Character B by hair/face> is wearing <Character A>'s outfit — looks tight`). "
+        "Cross-check speech-bubble possessives directly against what is drawn and NEVER revert outfits back to each character's default prior!\n"
         " - For illustrations/fanart: note the camera framing (if the head/face is cropped out of frame, briefly state 'Head/face not in frame' and skip facial expression), "
         "and concisely describe the visible pose, outfit, accessories, lighting, props, and mood.\n"
         "2. [Ordered Dialogue & Verbatim OCR Text]:\n"
         " - For comics/manga: list the dialogue and key SFX in reading order (Right-to-Left, Top-to-Bottom) tagged with the speaker.\n"
         " - Transcribe ALL visible text (Thai, Japanese, English, code, labels) verbatim, paying close attention to Thai tone marks/vowels.\n"
-        "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if you need to verify a concrete character/series/product name or Japanese surname kanji reading "
-        "(OR if uncertain on fanart/fan-comic, output `<artist name if in context> <3-4 distinctive hair/accessory/outfit visual cues> character` — "
-        "NEVER generic spoken dialogue or exclamations, NEVER pure comic SFX, NEVER a bare @handle, URL, or numeric status ID!), output:\n"
-        " `[WEB_VERIFY_QUERY: <identified character/series/surname OR artist + distinctive visual cues>]`"
+        "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if a character/series/product identity or Japanese surname kanji reading is STILL UNCERTAIN "
+        "(OMIT this tag completely if the character(s) and series are already confirmed from the artwork or post caption/hashtags! "
+        "NEVER output generic scene/costume phrases, spoken dialogue/exclamations, pure comic SFX, a bare @handle, URL, or numeric status ID!), output:\n"
+        " `[WEB_VERIFY_QUERY: <uncertain kanji name/surname OR artist + distinctive visual cues>]`"
     )
 
 
@@ -2014,8 +2053,8 @@ async def extract_multi_images_batch_ocr(
             " - [Canonical Character Names & Terms]: Record all Japanese character names (using official character readings / standard Japanese surname kanji readings / visible furigana — NEVER literal verb readings) and specific anime/manga terms "
             "in canonical `Japanese / Romaji / accurate Japanese-phonetic Thai` form (e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`; NEVER translate proper names literally).\n"
             "2. [Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX (Right-to-Left, Top-to-Bottom)]:\n"
-            " - For each page (Page 1, Page 2, ...), summarize only what is literally drawn inside the frame "
-            "(note if a face/head is cropped out so off-screen expressions are not invented), "
+            " - For each page (Page 1, Page 2, ...), state the exact panel count and summarize only what is literally drawn inside the frame "
+            "(note if a face/head is cropped out; on outfit-swap or role-reversal scenes, explicitly bind each character by hair/face & Left/Right position to whose outfit they are currently wearing and cross-check possessives against the dialogue), "
             "and list all dialogue, thoughts, and key SFX in Japanese reading order tagged with the speaker.\n"
             "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if a Japanese character name, surname kanji reading, or series/franchise title needs verification "
             "(NEVER pure comic SFX, NEVER a raw Twitter @handle, URL, or numeric status ID!), output:\n"
@@ -2628,6 +2667,7 @@ async def extract_image_via_transient_ocr(
             and not _is_pure_sfx_query(verify_q)
             and not _is_blind_handle_or_id_query(verify_q)
             and not _is_generic_dialogue_or_exclamation_query(verify_q)
+            and _should_run_embed_web_verify(verify_q, run_source_lookup, triage_type, used_gemini_tier1, strong_id_raw)
         ):
             try:
                 web_verify = await run_safe_web_search_async(verify_q, max_results=3)

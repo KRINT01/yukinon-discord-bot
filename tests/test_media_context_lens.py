@@ -182,5 +182,80 @@ class CharacterIdEscalation(unittest.TestCase):
         self.assertEqual(searched_queries, [])
 
 
+class EmbedWebVerifyAndComicGrounding(unittest.TestCase):
+    def test_embed_web_verify_gate_blocks_redundant_costume_swap_noise(self):
+        self.assertFalse(
+            mc._should_run_embed_web_verify(
+                "まな CharacterA CharacterB costume swap",
+                run_source_lookup=False,
+                triage_type="manga_comic",
+                used_gemini_tier1=True,
+                strong_id_raw="",
+            )
+        )
+        # Concise Kanji surname verification on an embed IS still allowed
+        self.assertTrue(
+            mc._should_run_embed_web_verify(
+                "氷渡さん",
+                run_source_lookup=False,
+                triage_type="manga_comic",
+                used_gemini_tier1=True,
+                strong_id_raw="",
+            )
+        )
+        # Direct uploads, Strong-ID escalations, fallback vision, and real-world products remain enabled
+        self.assertTrue(mc._should_run_embed_web_verify("Sample Char Series", True, "manga_comic", True, ""))
+        self.assertTrue(mc._should_run_embed_web_verify("Sample Char Series", False, "manga_comic", True, "esc"))
+        self.assertTrue(mc._should_run_embed_web_verify("Sample Char Series", False, "anime_fanart", False, ""))
+        self.assertTrue(mc._should_run_embed_web_verify("Scale Kit 1/1000", False, "real_world_product", True, ""))
+
+    def test_comic_ocr_prompt_enforces_panel_count_and_outfit_swap_binding(self):
+        prompt = mc._build_tailored_single_image_ocr_prompt("", "manga_comic")
+        self.assertIn("Total Panels:", prompt)
+        self.assertIn("OUTFIT-SWAP", prompt)
+        self.assertIn("OMIT this tag completely", prompt)
+
+    def test_already_identified_social_embed_skips_redundant_costume_swap_search(self):
+        searched_queries = []
+
+        async def _fake_triage(*args, **kwargs):
+            return {
+                "image_type": "manga_comic",
+                "image_type_confidence": 0.91,
+                "has_japanese_dialogue": True,
+                "needs_source_lookup": True,
+                "is_anime_screenshot": False,
+                "anime_screenshot_prob": 0.08,
+            }
+
+        async def _fake_vision(ocr_prompt, mime_type, b64_img, purpose="", **kwargs):
+            return (
+                "1. [Identification & Visual Context]: Total Panels: 3. CharacterA and CharacterB swap outfits.\n"
+                "[WEB_VERIFY_QUERY: まな CharacterA CharacterB costume swap]"
+            )
+
+        async def _fake_search(q, max_results=3):
+            searched_queries.append(q)
+            return f"verified:{q}"
+
+        with (
+            patch.object(mc, "GEMINI_API_KEY", "k"),
+            patch.object(mc, "GEMINI_PREVIEW_MODEL", "gemini-3-flash-preview"),
+            patch.object(mc, "_is_google_ai_studio_congested", return_value=False),
+            patch.object(mc, "triage_image_with_decision_1", side_effect=_fake_triage),
+            patch.object(mc, "_call_gemini_single_image_vision", side_effect=_fake_vision),
+            patch.object(mc, "run_safe_web_search_async", side_effect=_fake_search),
+        ):
+            asyncio.run(
+                mc.extract_image_via_transient_ocr(
+                    b"fake-img",
+                    "swap.jpg",
+                    run_source_lookup=False,
+                    preencoded_ocr=("AAAA", "image/jpeg", True, 1280, 90),
+                )
+            )
+        self.assertEqual(searched_queries, [])
+
+
 if __name__ == "__main__":
     unittest.main()
