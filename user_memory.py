@@ -2475,8 +2475,8 @@ def build_monthly_ot_summary_markdown(ot_logs: list[dict], target_year: int, tar
     table_lines = [
         f"📊 **ตารางสรุปเวลาทำ OT ประจำเดือน{month_th} พ.ศ. {year_be} ({target_month:02d}/{year_be})**",
         "",
-        "| ลำดับ | วันที่ | เวลาที่บันทึก (OT) | จำนวนชั่วโมง | รายละเอียดงาน |",
-        "| :---: | :---: | :---: | :---: | :--- |",
+        "| ลำดับ | วันที่ | รายละเอียดงาน | เวลาที่บันทึก (OT) | จำนวนชั่วโมง |",
+        "| :---: | :---: | :--- | :---: | :---: |",
     ]
     total_hours = 0.0
     for idx, entry in enumerate(month_entries, 1):
@@ -2488,7 +2488,7 @@ def build_monthly_ot_summary_markdown(ot_logs: list[dict], target_year: int, tar
         hrs_label = f"{int(hrs)} ชม." if hrs.is_integer() else f"{hrs:.2f} ชม."
         det = (entry.get("detail") or "-").replace("|", "\\|")
         table_lines.append(
-            f"| {idx} | {d_th} | {n_start} - {n_end} | {hrs_label} | {det} |"
+            f"| {idx} | {d_th} | {det} | {n_start} - {n_end} | {hrs_label} |"
         )
 
     days_count = len(month_entries)
