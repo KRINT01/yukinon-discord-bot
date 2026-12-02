@@ -1,0 +1,142 @@
+import asyncio
+import json
+import unittest
+from unittest.mock import patch
+
+import _support  # noqa: F401
+
+import manga_translator as mt
+
+
+class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
+    def test_version_at_least_v17_24(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 24))
+
+    def test_stage1_thai_prompt_bans_japanese_romaji_and_requests_pose_cues(self):
+        rule_th = mt._build_english_preservation_prompt_rule("Thai")
+        self.assertIn("Romaji", rule_th)
+        self.assertIn("physical pose/action", rule_th)
+
+        rule_en = mt._build_english_preservation_prompt_rule("English")
+        self.assertIn("physical pose/action", rule_en)
+
+    def test_stage2_prefers_flash_lite_over_cloudflare_when_ai_studio_gemma_503s(self):
+        call_order = []
+        captured_payloads = []
+
+        async def _fake_ai_gemma(model_id, prompt_text, req_id, timeout_sec=22.0):
+            call_order.append(f"ai:{model_id}")
+            return "", 0.18
+
+        async def _fake_gemini(payload, **kwargs):
+            call_order.append("gemini:flash-lite")
+            captured_payloads.append(payload)
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "s": {"1": "สรุปฉากสะอาด"},
+                                            "b": {"0": "โอ๊ะ ก้มแล้ว ก้มแล้ว", "1": "เห็นหน่อย เห็นหน่อย!!"},
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+        async def _fake_cf(*args, **kwargs):
+            call_order.append("cf:gemma-4-26b")
+            return '{"s":{"1":"cf"},"b":{"0":"cf0","1":"cf1"}}'
+
+        chunk_pages = [
+            {
+                "p": 1,
+                "sum": "สรุปฉาก",
+                "b": [
+                    {"i": 0, "spk": "Friend (male)", "src": "おっ 屈むぞ屈むぞ", "draft": "โอ๊ะ ก้มแล้ว ก้มแล้ว"},
+                    {"i": 1, "spk": "Friend (male)", "src": "見えろ 見えろ!!", "draft": "เห็นหน่อย เห็นหน่อย!!"},
+                ],
+            }
+        ]
+        ai_sem = asyncio.Semaphore(2)
+        cf_sem = asyncio.Semaphore(4)
+
+        with (
+            patch.object(mt, "GEMINI_API_KEY", "test-key"),
+            patch.object(mt, "_call_gemma_ai_studio_polish_json", side_effect=_fake_ai_gemma),
+            patch.object(mt, "call_gemini_generate_content_self_healing", side_effect=_fake_gemini),
+            patch.object(mt, "call_cloudflare_gemma_chat", side_effect=_fake_cf),
+        ):
+            s_m, b_m, model_used, _ = asyncio.run(
+                mt._polish_single_chunk_gemma_async(
+                    1, 1, chunk_pages, "", "Thai", "", "req-1", ai_sem, cf_sem
+                )
+            )
+
+        # Tier 1 AI Studio Gemma 26B -> Tier 2 Gemini Flash-Lite (Cloudflare NOT called!)
+        self.assertEqual(call_order, ["ai:gemma-4-26b-a4b-it", "gemini:flash-lite"])
+        self.assertEqual(model_used, "gemini-flash-lite-polish")
+        self.assertEqual(b_m[0], "โอ๊ะ ก้มแล้ว ก้มแล้ว")
+        self.assertEqual(b_m[1], "เห็นหน่อย เห็นหน่อย!!")
+        self.assertEqual(s_m[1], "สรุปฉากสะอาด")
+
+        # Verify LOW thinkingLevel + 8192 maxOutputTokens + visual-action & no-Romaji rules in prompt
+        self.assertEqual(captured_payloads[0]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
+        self.assertGreaterEqual(captured_payloads[0]["generationConfig"]["maxOutputTokens"], 8192)
+        prompt_sent = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+        self.assertIn("การกระทำทางกายภาพ", prompt_sent)
+        self.assertIn("มาลาของกริยา", prompt_sent)
+        self.assertIn("Romaji", prompt_sent)
+
+    def test_stage2_falls_back_to_cloudflare_when_google_ai_studio_is_down(self):
+        call_order = []
+
+        async def _fake_ai_gemma(model_id, prompt_text, req_id, timeout_sec=22.0):
+            call_order.append(f"ai:{model_id}")
+            return "", 0.2
+
+        async def _fake_gemini(payload, **kwargs):
+            call_order.append("gemini:flash-lite")
+            return None
+
+        async def _fake_cf(*args, **kwargs):
+            call_order.append("cf:gemma-4-26b")
+            return '{"s":{"1":"สรุปฉาก"},"b":{"0":"แปลแล้ว"}}'
+
+        chunk_pages = [
+            {
+                "p": 1,
+                "sum": "สรุปฉาก",
+                "b": [{"i": 0, "spk": "Girl (female)", "src": "テスト", "draft": "ทดสอบ"}],
+            }
+        ]
+        ai_sem = asyncio.Semaphore(2)
+        cf_sem = asyncio.Semaphore(4)
+
+        with (
+            patch.object(mt, "GEMINI_API_KEY", "test-key"),
+            patch.object(mt, "_call_gemma_ai_studio_polish_json", side_effect=_fake_ai_gemma),
+            patch.object(mt, "call_gemini_generate_content_self_healing", side_effect=_fake_gemini),
+            patch.object(mt, "call_cloudflare_gemma_chat", side_effect=_fake_cf),
+        ):
+            _, b_m, model_used, _ = asyncio.run(
+                mt._polish_single_chunk_gemma_async(
+                    1, 1, chunk_pages, "", "Thai", "", "req-2", ai_sem, cf_sem
+                )
+            )
+
+        self.assertEqual(call_order, ["ai:gemma-4-26b-a4b-it", "gemini:flash-lite", "cf:gemma-4-26b"])
+        self.assertEqual(model_used, "cf-gemma-4-26b")
+        self.assertEqual(b_m[0], "แปลแล้ว")
+
+
+if __name__ == "__main__":
+    unittest.main()

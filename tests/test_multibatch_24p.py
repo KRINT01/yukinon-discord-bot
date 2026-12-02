@@ -44,7 +44,8 @@ class MultiBatchSplittingTests(unittest.TestCase):
         self.assertEqual(mc.MAX_VISION_OCR_BATCH_SIZE, 12)
         self.assertEqual(mt.MAX_MANGA_BATCH_PAGES, 24)
         self.assertEqual(mt.MAX_MANGA_VISION_BATCH_PAGES, 12)
-        self.assertEqual(mt.MANGA_TRANSLATOR_VERSION, "v17.23")
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 23))
 
 
 class MultiBatchOcrExecutionTests(unittest.TestCase):

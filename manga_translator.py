@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.23"
+MANGA_TRANSLATOR_VERSION = "v17.24"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 12  # Max pages per single Vision API call (<=12p stays 1 batch: 0 overhead)
 MAX_MANGA_BATCH_PAGES = 24  # Total pages supported across 20-image X posts & multi-part threads (auto multi-batched)
@@ -1244,11 +1244,12 @@ async def _polish_single_chunk_gemma_async(
 ) -> tuple[dict[int, str], dict[int, str], str, float]:
     """
     Polishes one <=22-bubble chunk using:
-    1) Google AI Studio `gemma-4-26b-a4b-it` (fast 4B-active MoE; saves Cloudflare Neurons,
-       15s timeout, fails in ~0.27s on HTTP 503).
-    2) Cloudflare Workers AI `@cf/google/gemma-4-26b-a4b-it` (~6-8s per chunk).
-    3) Google AI Studio dense `gemma-4-31b-it` (35s timeout fallback if both MoEs fail).
-    4) Text-only Gemini Flash-Lite fallback.
+      1) Google AI Studio `gemma-4-26b-a4b-it` (fast 4B-active MoE; saves Gemini/CF quota,
+         15s timeout, fails in ~0.27s on HTTP 503).
+      2) Text-only Gemini Flash-Lite (`gemini-3.5-flash-lite` / `gemini-3.1-flash-lite`, LOW thinking) —
+         preserves high Japanese Kanji/grammar nuance when AI Studio Gemma hits 503.
+      3) Cloudflare Workers AI `@cf/google/gemma-4-26b-a4b-it` (independent provider failover).
+      4) Google AI Studio dense `gemma-4-31b-it` (last-resort 35s fallback).
     """
     chunk_bubble_cnt = sum(len(p.get("b") or []) for p in chunk_pages)
     if chunk_bubble_cnt == 0:
@@ -1269,9 +1270,10 @@ async def _polish_single_chunk_gemma_async(
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
             "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นทุกแบบ (ทั้งคันจิ ฮิรางานะ และคาตาคานะ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อตัวละครเป็นตัวอักษรโรมัน/อังกฤษในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุชื่อผู้พูดเป็นภาษาอังกฤษก็ตาม เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ต้องใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ` และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
-            "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่านอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า สำหรับคำผสมคันจิ+คาตาคานะ ให้แปลส่วนคันจิเป็นไทยและคงศัพท์คาตาคานะเฉพาะทางเป็นอังกฤษ ห้ามแปลศัพท์เฉพาะเหล่านี้ตรงตัวตามพจนานุกรมไทย\n"
+            "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษแท้เท่านั้น (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า ห้ามถอดเสียงคำภาษาญี่ปุ่น คำประสมคันจิ+คาตาคานะ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
+            "- รักษาความหมายของการกระทำทางกายภาพและมาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ และคงรูปคำสั่ง/วิงวอน/ลุ้น (เช่น รูปคำสั่ง `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดรูปเป็นประโยคบอกเล่าธรรมดา\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
             "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละครอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม` เด็ดขาด; `Store Owner (male)` ใช้ `ครับ`/กันเอง) และห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ที่มีอยู่ใน `draft` ให้กลายเป็นเพศชาย (`ครับ`/`ผม`) เพราะต้นฉบับ `draft` เห็นเพศตัวละครจากภาพโดยตรง\n"
             "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครภาษาญี่ปุ่นทุกคนให้เขียนเป็นอักษรไทยตามเสียงอ่านคานะที่ถูกต้องให้สม่ำเสมอทุกหน้า (ห้ามสลับไปใช้ Romaji/อังกฤษในบางหน้าและภาษาไทยในบางหน้า และห้ามแต่งชื่อตัวละครที่ไม่ได้อยู่ในหน้าเรื่องขึ้นมาเอง)\n"
@@ -1284,6 +1286,7 @@ async def _polish_single_chunk_gemma_async(
             f"- Use ONLY pure {target_lang_name} script and standard ASCII punctuation (`...`, `~`, `-`, `!`, `?`, `\"`, `'`) — convert Japanese brackets `「」『』` to standard quotes `\"...\"`, with no emojis or heart/music symbols.\n"
             "- Keep character names (including Katakana names inferred from page context — never translate a proper name into an unrelated dictionary word) and in-world technical/system/weapon/skill terms consistent across EVERY banner, label, and page.\n"
             "- Respect visual cues in `spk` strictly: if `spk` describes a detail zoom/crop (e.g. `Detail: chest/bust close-up`, `Detail: right eye`), translate short ambiguous words (`デカい`, `小さい`) to match what is actually shown (e.g. `Huge` / `Large`, NEVER `Tall` for a bust close-up!).\n"
+            "- Preserve visually grounded physical actions and grammatical mood from `src` and `draft` (since `draft` saw the artwork directly): NEVER rewrite concrete physical actions (e.g. bending down, crouching, leaning, peeking) into unrelated abstract meanings, and preserve imperative/wishful forms rather than flattening them into plain statements.\n"
             "- Keep section banners, table labels, and expression tags concise (1-3 words) so they fit cleanly inside compact label boxes.\n"
             "- Preserve Japanese honorifics directly attached with a hyphen (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).\n"
             "- If `src` has a minor OCR typo or `draft` is truncated/mistranslated, infer the true meaning from surrounding dialogue and complete it cleanly.\n"
@@ -1305,8 +1308,8 @@ async def _polish_single_chunk_gemma_async(
 
     min_accept = max(1, int(chunk_bubble_cnt * 0.5))
 
-    # Tier 1: Google AI Studio `gemma-4-26b-a4b-it` (4B-active MoE — fast when healthy, saves Cloudflare Neurons,
-    # fails in ~0.27s on HTTP 503; never stalls on dense 31B before trying Cloudflare!)
+    # Tier 1: Google AI Studio `gemma-4-26b-a4b-it` (4B-active MoE — fast when healthy, saves Gemini/CF quota,
+    # fails in ~0.27s on HTTP 503).
     async with ai_sem:
         raw_out, el = await _call_gemma_ai_studio_polish_json(
             "gemma-4-26b-a4b-it", combined_prompt, req_id=chunk_tag, timeout_sec=15.0
@@ -1317,11 +1320,49 @@ async def _polish_single_chunk_gemma_async(
             return s_m, b_m, "gemma-4-26b-a4b-it", el
         api_log(
             f"MangaPolish [req={chunk_tag}] -> gemma-4-26b-a4b-it incomplete "
-            f"({len(b_m)}/{chunk_bubble_cnt}); trying Cloudflare Gemma fallback"
+            f"({len(b_m)}/{chunk_bubble_cnt}); trying Gemini Flash-Lite fallback"
         )
 
-    # Tier 2: Cloudflare Workers AI Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`, ~6-8s per chunk!)
-    # Passing an explicit `system` role activates `llm.py`'s anti-thinking directive!
+    # Tier 2: Text-only Gemini Flash-Lite (LOW thinking) — faster and far stronger on Japanese Kanji
+    # nuance & Thai verb mood than quantized anti-thinking Cloudflare Gemma when AI Studio Gemma 503s.
+    if GEMINI_API_KEY:
+        t_fb = time.monotonic()
+        fb_payload = {
+            "contents": [{"parts": [{"text": combined_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.0,
+                "maxOutputTokens": 8192,
+                "responseMimeType": "application/json",
+                "thinkingConfig": {"thinkingLevel": "LOW"},
+            },
+        }
+        try:
+            data = await call_gemini_generate_content_self_healing(
+                fb_payload,
+                timeout_sec=18,
+                purpose=f"MangaPolishFL[{chunk_tag}]",
+                max_models=2,
+                max_wall_sec=24.0,
+                preferred_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+            )
+            if data:
+                r_parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                raw_out_fl = "".join(
+                    p.get("text", "") for p in r_parts
+                    if p.get("text") and not p.get("thought", False)
+                ).strip()
+                s_m, b_m = _parse_polish_json_response(raw_out_fl)
+                if len(b_m) >= min_accept:
+                    return s_m, b_m, "gemini-flash-lite-polish", time.monotonic() - t_fb
+                api_log(
+                    f"MangaPolish [req={chunk_tag}] -> gemini-flash-lite-polish incomplete "
+                    f"({len(b_m)}/{chunk_bubble_cnt}); trying Cloudflare Gemma fallback"
+                )
+        except Exception as e:
+            api_log(f"MangaPolish [req={chunk_tag}] Flash-Lite fallback note ({type(e).__name__})")
+
+    # Tier 3: Cloudflare Workers AI Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`, independent provider failover)
+    # Passing an explicit `system` role activates `llm.py`'s anti-thinking directive.
     async with cf_sem:
         t_cf = time.monotonic()
         try:
@@ -1345,7 +1386,7 @@ async def _polish_single_chunk_gemma_async(
         except Exception as e:
             api_log(f"MangaPolish [req={chunk_tag}] Cloudflare Gemma note ({type(e).__name__})")
 
-    # Tier 3: Google AI Studio dense `gemma-4-31b-it` fallback (realistic 35s timeout for dense 31B)
+    # Tier 4: Google AI Studio dense `gemma-4-31b-it` last-resort fallback (35s timeout)
     async with ai_sem:
         raw_out_31, el_31 = await _call_gemma_ai_studio_polish_json(
             "gemma-4-31b-it", combined_prompt, req_id=chunk_tag, timeout_sec=35.0
@@ -1354,43 +1395,6 @@ async def _polish_single_chunk_gemma_async(
         s_m, b_m = _parse_polish_json_response(raw_out_31)
         if len(b_m) >= min_accept:
             return s_m, b_m, "gemma-4-31b-it", el_31
-        api_log(
-            f"MangaPolish [req={chunk_tag}] -> gemma-4-31b-it incomplete "
-            f"({len(b_m)}/{chunk_bubble_cnt}); trying Flash-Lite fallback"
-        )
-
-    # Tier 4: Text-only Gemini Flash-Lite fallback (only if all Gemma tiers unavailable)
-    if GEMINI_API_KEY:
-        t_fb = time.monotonic()
-        fb_payload = {
-            "contents": [{"parts": [{"text": combined_prompt}]}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 4096,
-                "responseMimeType": "application/json",
-                "thinkingConfig": {"thinkingLevel": "MINIMAL"},
-            },
-        }
-        try:
-            data = await call_gemini_generate_content_self_healing(
-                fb_payload,
-                timeout_sec=16,
-                purpose=f"MangaPolishFB[{chunk_tag}]",
-                max_models=2,
-                max_wall_sec=22.0,
-                preferred_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-            )
-            if data:
-                r_parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                raw_out = "".join(
-                    p.get("text", "") for p in r_parts
-                    if p.get("text") and not p.get("thought", False)
-                ).strip()
-                s_m, b_m = _parse_polish_json_response(raw_out)
-                if b_m:
-                    return s_m, b_m, "gemini-flash-lite-fb", time.monotonic() - t_fb
-        except Exception as e:
-            api_log(f"MangaPolish [req={chunk_tag}] Flash-Lite fallback note ({type(e).__name__})")
 
     return {}, {}, "", 0.0
 
@@ -2126,7 +2130,7 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
             "  - CONTEXT-AWARE KATAKANA NAMES & TERMS (READ THE WHOLE PAGE/SHEET FIRST!):\n"
             "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships), render it consistently as a proper name across EVERY bubble and page — NEVER turn a character's name into an unrelated common dictionary word!\n"
             "    * TECHNICAL / IN-WORLD TERMS: Keep English-origin Katakana technical/system/form/weapon/skill terms consistent across EVERY banner, label, and paragraph on ALL pages.\n"
-            "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye`) so proofreading preserves the exact visual meaning!\n"
+            "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` for detail zooms OR dialogue reacting to a visible physical pose/action (e.g. `Detail: chest/bust close-up`, `Friend (male, watching character bend down)`) so downstream proofreading preserves the exact visual meaning and grammatical mood!\n"
         )
     return (
         "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
@@ -2135,9 +2139,9 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
         "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
         "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships), render it in CONSISTENT Thai phonetic spelling across EVERY bubble and page — NEVER turn a character's name into an unrelated English dictionary word!\n"
-        "    * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds, translate the Kanji part into Thai and keep the Katakana technical term in English rather than translating it literally into an awkward dictionary word.\n"
+        "    * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English technical loanword, translate the Kanji part into Thai and keep ONLY that genuine English loanword in English. NEVER romanize native Japanese words, Japanese game/activity names, or non-English Katakana compounds into Japanese Romaji inside Thai — translate them into natural Thai!\n"
         "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
-        "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` (e.g. `Detail: chest/bust close-up`, `Detail: right eye`) so proofreading preserves the exact visual meaning!\n"
+        "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` for detail zooms OR dialogue reacting to a visible physical pose/action (e.g. `Detail: chest/bust close-up`, `Friend (male, watching character bend down)`) so downstream proofreading preserves the exact visual meaning and grammatical mood!\n"
     )
 
 
