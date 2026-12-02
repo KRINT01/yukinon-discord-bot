@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.21"
+MANGA_TRANSLATOR_VERSION = "v17.22"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
@@ -1267,7 +1267,7 @@ async def _polish_single_chunk_gemma_async(
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
-            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นทุกแบบ (ทั้งคันจิ ฮิรางานะ และคาตาคานะ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อตัวละครเป็นตัวอักษรโรมัน/อังกฤษในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุชื่อผู้พูดเป็นภาษาอังกฤษก็ตาม เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
+            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นทุกแบบ (ทั้งคันจิ ฮิรางานะ และคาตาคานะ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อตัวละครเป็นตัวอักษรโรมัน/อังกฤษในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุชื่อผู้พูดเป็นภาษาอังกฤษก็ตาม เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ต้องใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ` และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
             "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษตามเสียงอ่านอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า สำหรับคำผสมคันจิ+คาตาคานะ ให้แปลส่วนคันจิเป็นไทยและคงศัพท์คาตาคานะเฉพาะทางเป็นอังกฤษ ห้ามแปลศัพท์เฉพาะเหล่านี้ตรงตัวตามพจนานุกรมไทย\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
@@ -1291,7 +1291,7 @@ async def _polish_single_chunk_gemma_async(
 
     system_rules = (
         f"You are a senior Manga Localization Proofreader ({target_lang_name}).\n"
-        "Review EVERY bubble `i` (`src` = Japanese OCR, `draft` = initial translation) and EVERY page `sum` in the JSON input, "
+        "Review EVERY bubble `i` (`src` = Original comic OCR in Japanese/Chinese/Korean/English, `draft` = initial translation) and EVERY page `sum` in the JSON input, "
         f"and return polished, natural, typo-free {target_lang_name}.\n"
         f"RULES:\n{lang_guidance}\n"
         "- Keep lines concise enough to fit cleanly inside manga speech bubbles and compact UI banners.\n"
@@ -2228,7 +2228,7 @@ You are given {num_pages} sequential manga / character-profile page image(s) (la
 Every enclosed speech bubble, rectangular narration/caption box, colored section banner, and table label has ALREADY been outlined in RED with a high-contrast RED/WHITE/BLACK NUMBERED BADGE (`1`, `2`, `3`, ...) at its top-right rim!
 {context_block}
 Analyze all {num_pages} page(s) in sequence so character names, titles/ranks, pronouns, and ongoing story stay consistent across every page,
-and translate EVERY SINGLE Japanese speech bubble, narration/caption box, section banner, table header, and expression label on EVERY page into natural, idiomatic {target_lang_name}.
+and translate EVERY SINGLE foreign-language (Japanese, Chinese, Korean, or English) speech bubble, narration/caption box, section banner, table header, and expression label on EVERY page into natural, idiomatic {target_lang_name}.
 
 CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
@@ -2251,7 +2251,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER invent, guess, or borrow a character name from unrelated series or prompt examples! Only use a proper character name if it is explicitly written on the page (e.g. a nameplate/introduction box or spoken dialogue) or provided in Series / Post Context; otherwise label the speaker by visual role + gender (e.g. `Girl (female)`, `Boy (male)`, `Villain (male)`, `Talking Pig (male)`). Also note that a standalone nameplate box (e.g. a small vertical box next to a character showing their name + furigana) introduces THAT character — translate the nameplate as its own entry rather than attributing another character's speech bubble to it!
   - For generic/unnamed roles (e.g. Clerk, Store Owner, Student, Guard, Customer), ALWAYS tag their visually observed gender in `speaker_or_note` — e.g. `Clerk (female)`, `Store Owner (male)`, `Student (female)` — so downstream text proofreading NEVER flips their gender particle!
   - Spoken exclamations, mumbles, and whispers (`まずっ`, `くっ`, `あっ`, `ハァ…`, `ありゃ`) are DIALOGUE — attribute them to the speaking character (NEVER label spoken words as `SFX`).
-  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. When translating to Thai, ALWAYS write EVERY Japanese character's name (Kanji, Hiragana, and Katakana) in Thai phonetic script inside `translated_text` (NEVER leave a character name in Romaji/English letters inside Thai dialogue, even if `speaker_or_note` uses Romaji!).
+  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. When translating to Thai, ALWAYS write EVERY Japanese character's name (Kanji, Hiragana, and Katakana) in Thai phonetic script inside `translated_text` (NEVER leave a character name in Romaji/English letters inside Thai dialogue, even if `speaker_or_note` uses Romaji!; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ).
   - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female clerks, subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
   - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
@@ -2524,7 +2524,7 @@ async def extract_and_translate_manga_bubbles(
 You are a professional Manga, Manhwa, and Comic Localizer.
 This page has {badge_note}.
 {context_block}
-Translate EVERY SINGLE Japanese speech bubble, narration/caption box, section banner, table header, and expression label on this page into natural, idiomatic {target_lang_name}.
+Translate EVERY SINGLE foreign-language (Japanese, Chinese, Korean, or English) speech bubble, narration/caption box, section banner, table header, and expression label on this page into natural, idiomatic {target_lang_name}.
 
 CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
@@ -2541,7 +2541,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
-  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics (when translating to Thai, ALWAYS write Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji/English letters even if `speaker_or_note` uses Romaji); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
+  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics (when translating to Thai, ALWAYS write Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji/English letters even if `speaker_or_note` uses Romaji; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{

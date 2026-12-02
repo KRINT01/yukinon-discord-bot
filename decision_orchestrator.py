@@ -67,9 +67,9 @@ _IMAGE_TRIAGE_DECISION_QUESTIONS: dict[str, dict] = {
     "has_japanese_dialogue": {
         "type": "noul",
         "instructions": (
-            "Answer YES if this image visibly contains Japanese speech-bubble dialogue, comic narration, "
-            "or Japanese character speech lines that a reader would want translated. "
-            "Answer NO for pure sound effects, logos, UI buttons, English/Thai-only images, or textless art."
+            "Answer YES if this image visibly contains foreign-language comic speech-bubble dialogue, comic narration, "
+            "or character speech lines (Japanese, Chinese, Korean, or English) that a Thai reader would want translated. "
+            "Answer NO for pure sound effects, logos, UI buttons, Thai-only images, or textless art."
         ),
     },
     "needs_source_lookup": {
@@ -168,7 +168,7 @@ _DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS: dict[str, dict] = {
         "instructions": (
             "Would a follow-up button 'Inspect Fine Visual Details & Framing' be genuinely helpful "
             "because the user shared an illustration, fanart, real-world photo, scale model kit, or artwork "
-            "without Japanese speech bubbles?"
+            "without comic speech bubbles?"
         ),
     },
 }

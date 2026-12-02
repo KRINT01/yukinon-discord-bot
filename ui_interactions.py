@@ -107,7 +107,7 @@ def _parse_image_triage_metadata(extracted_ctx: str) -> tuple[str, float, bool |
 
 
 def _has_japanese_in_ocr_body_only(extracted_ctx: str) -> bool:
-    """Checks for Japanese dialogue strictly inside Vision/OCR blocks (never tweet captions)."""
+    """Checks for foreign East Asian dialogue strictly inside Vision/OCR blocks (never tweet captions)."""
     if not extracted_ctx:
         return False
     ocr_sections = re.findall(
@@ -117,7 +117,47 @@ def _has_japanese_in_ocr_body_only(extracted_ctx: str) -> bool:
     )
     if not ocr_sections:
         return False
-    return bool(re.search(r"[ぁ-んァ-ヶ一-龯]", "\n".join(ocr_sections)))
+    return bool(re.search(r"[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]", "\n".join(ocr_sections)))
+
+
+_OCR_SFX_ONLY_LINE_RE = re.compile(
+    r"^(?:[-*•\s]*)(?:sfx|sound\s+effects?|onomatopoeia|เอฟเฟกต์)\s*[:：\-]",
+    re.IGNORECASE,
+)
+_OCR_EMPTY_DIALOGUE_RE = re.compile(r"^(?:none|n/a|ไม่มี|\(none\)|-)$", re.IGNORECASE)
+
+
+def _has_foreign_comic_dialogue_in_ocr(extracted_ctx: str) -> bool:
+    """
+    Inspects the Ordered Dialogue / Page-by-Page section inside Vision OCR output for real
+    foreign-language comic dialogue (Japanese, Chinese, Korean, or quoted English speech),
+    ignoring SFX-only lines and empty/None placeholders.
+    """
+    if not extracted_ctx:
+        return False
+    ocr_sections = re.findall(
+        r"===\s*(?:Vision Analysis & OCR|Unified Multi-Image Visual & OCR Analysis)[^\n]*===\n([\s\S]*?)(?=\n===|\Z)",
+        extracted_ctx,
+        re.IGNORECASE,
+    )
+    if not ocr_sections:
+        return False
+    body = "\n".join(ocr_sections)
+    dlg_match = re.search(
+        r"(?:2\.\s*\[(?:Ordered Dialogue|Page-by-Page)[^\]]*\][^\n]*\n)([\s\S]*?)(?=\n3\.\s*\[|\Z)",
+        body,
+        re.IGNORECASE,
+    )
+    target_text = dlg_match.group(1) if dlg_match else body
+    for raw_ln in target_text.splitlines():
+        ln = raw_ln.strip()
+        if not ln or _OCR_EMPTY_DIALOGUE_RE.match(ln) or _OCR_SFX_ONLY_LINE_RE.match(ln):
+            continue
+        if re.search(r"[\u3040-\u30FF\u4E00-\u9FFF\uAC00-\uD7AF]{2,}", ln):
+            return True
+        if re.search(r"[\x22\x27“”][A-Za-z][^\n\x22\x27“”]{3,}[\x22\x27“”]", ln):
+            return True
+    return False
 
 
 def _strip_internal_prompt_hints(text: str) -> str:
@@ -1196,9 +1236,16 @@ def build_contextual_suggestion_view(
     else:
         domain = "general"
 
-    # Trust ImageTriage's visual dialogue flag first; only fall back to OCR body (never tweet captions!)
-    if triage_has_jp is not None:
-        has_foreign_dialogue = triage_has_jp
+    # Trust ImageTriage's visual dialogue flag first; for high-confidence manga_comic pages where
+    # ImageTriage returned False (e.g. Chinese/Korean fan-TL comics), verify the OCR dialogue section.
+    if triage_has_jp is True:
+        has_foreign_dialogue = True
+    elif triage_has_jp is False:
+        has_foreign_dialogue = bool(
+            triage_type == "manga_comic"
+            and triage_conf >= 0.75
+            and _has_foreign_comic_dialogue_in_ocr(extracted_ctx)
+        )
     else:
         has_foreign_dialogue = _has_japanese_in_ocr_body_only(extracted_ctx)
 
