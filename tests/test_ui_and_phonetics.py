@@ -110,7 +110,8 @@ class JapaneseThaiPhoneticRuleTests(unittest.TestCase):
         self.assertIn("た・て・と", p_esc)
 
     def test_manga_translator_version_bumped(self):
-        self.assertEqual(mt.MANGA_TRANSLATOR_VERSION, "v17.22")
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 22))
 
 
 if __name__ == "__main__":

@@ -62,7 +62,8 @@ from llm import (
 
 MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB cap (supports standard Discord PDF/doc uploads safely)
 MAX_EMBED_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB per embedded image cap for 512MB Render container
-MAX_BATCH_IMAGES = 12  # 12-image cap across multi-part threads and batch requests (safe within 512MB RAM)
+MAX_BATCH_IMAGES = 24  # Total images collected/cached across 20-image X posts, threads & multi-links
+MAX_VISION_OCR_BATCH_SIZE = 12  # Max images per single Vision OCR call (1..12 stays 1 call; 13..24 auto-batches)
 
 # Universal Gemini REST safetySettings so anime fanart / battle scenes / swimsuits are not silently blanked on HTTP 200
 _GEMINI_VISION_SAFETY_SETTINGS = [
@@ -136,6 +137,29 @@ def get_batch_ocr_encode_params(n_imgs: int) -> tuple[int, int, int]:
     if n_imgs >= 2:
         return 896, 84, 4096
     return 1280, 90, 4096
+
+
+def _split_items_into_balanced_batches(items: list, max_per_batch: int = MAX_VISION_OCR_BATCH_SIZE) -> list[list]:
+    """
+    Splits `items` into balanced sequential chunks of at most `max_per_batch`.
+    - `<= max_per_batch` (e.g. 1..12): returns `[items]` untouched (0 overhead).
+    - `> max_per_batch` (e.g. 20 -> [10, 10], 14 -> [7, 7]): avoids tiny orphan tail chunks.
+    """
+    n = len(items)
+    if n == 0:
+        return []
+    cap = max(1, int(max_per_batch))
+    if n <= cap:
+        return [list(items)]
+    num_batches = (n + cap - 1) // cap
+    base_size, extra = divmod(n, num_batches)
+    chunks: list[list] = []
+    idx = 0
+    for b_i in range(num_batches):
+        sz = base_size + (1 if b_i < extra else 0)
+        chunks.append(list(items[idx : idx + sz]))
+        idx += sz
+    return chunks
 
 
 def _extract_x_page_range_bounds(text: str) -> tuple[int, int] | None:
@@ -953,15 +977,18 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
 
     merged_photo_urls: list[str] = []
     seen_photo_keys: set[str] = set()
+    total_unique_photos = 0
     for tw in ordered_tweets:
         p_list = list(tw["photos"])
         if not p_list and tw.get("quote") and tw["quote"].get("photos"):
             p_list = list(tw["quote"]["photos"])
         for pu in p_list:
             dkey = _normalize_image_dedup_key(pu)
-            if pu and dkey not in seen_photo_keys and len(merged_photo_urls) < MAX_BATCH_IMAGES:
+            if pu and dkey not in seen_photo_keys:
                 seen_photo_keys.add(dkey)
-                merged_photo_urls.append(pu)
+                total_unique_photos += 1
+                if len(merged_photo_urls) < MAX_BATCH_IMAGES:
+                    merged_photo_urls.append(pu)
 
     primary = ordered_tweets[0]
     a_disp = (
@@ -999,6 +1026,8 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
             if q_obj and q_obj.get("text"):
                 lines.append(f"Quoted Post (@{q_obj['handle']}): {q_obj['text']}")
 
+    if total_unique_photos > len(merged_photo_urls):
+        lines.append(f"Notice: Collected first {len(merged_photo_urls)} of {total_unique_photos} photo(s) (max {MAX_BATCH_IMAGES} per request).")
     api_log(
         f"Embed Link (FxTwitter) -> tweet={tweet_id}, parts={len(ordered_tweets)}, "
         f"photos={len(merged_photo_urls)}, profile_scan={did_profile_scan} ({time.monotonic() - t0:.2f}s)"
@@ -1181,13 +1210,17 @@ async def collect_embedded_images_and_metadata(
     seen_dedup_keys: set[str] = set()
     resolved_social_api_post = False
 
+    skipped_over_cap = 0
+
     def _queue_img(u: str, referer: str = ""):
-        if len(candidate_image_urls) >= effective_cap:
-            return
+        nonlocal skipped_over_cap
         cu = clean_url(u)
         dkey = _normalize_image_dedup_key(cu)
         if cu and dkey not in seen_dedup_keys:
             seen_dedup_keys.add(dkey)
+            if len(candidate_image_urls) >= effective_cap:
+                skipped_over_cap += 1
+                return
             candidate_image_urls.append((cu, referer))
 
     target_msgs = [message]
@@ -1202,7 +1235,7 @@ async def collect_embedded_images_and_metadata(
                 all_urls.append(cu)
 
     # First resolve all direct social/image APIs (instant — zero Discord embed sleep!)
-    for url in all_urls[:4]:
+    for url in all_urls[:6]:
         tw_m = TWITTER_STATUS_URL_REGEX.search(url)
         if tw_m:
             handled_urls.add(url)
@@ -1269,9 +1302,18 @@ async def collect_embedded_images_and_metadata(
             for e_img in emb_img_urls:
                 _queue_img(e_img)
 
+    if skipped_over_cap > 0:
+        metadata_sections.append(f"[Image Limit Notice: Found {effective_cap + skipped_over_cap} unique image(s) across link(s); processing first {effective_cap} image(s).]")
+
     if candidate_image_urls:
+        dl_sem = asyncio.Semaphore(6)
+
+        async def _bounded_dl(img_u: str, ref: str):
+            async with dl_sem:
+                return await _download_remote_image_safe(img_u, referer=ref)
+
         tasks = [
-            _download_remote_image_safe(img_u, referer=ref)
+            _bounded_dl(img_u, ref)
             for img_u, ref in candidate_image_urls[:effective_cap]
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -1834,12 +1876,15 @@ async def _call_gemini_multi_image_batch(
     max_output_tokens: int = 4096,
     triage_header: str = "",
     thinking_level: str = "LOW",
+    page_offset: int = 0,
+    total_all_pages: int = 0,
 ) -> str:
     if not GEMINI_API_KEY:
         return ""
+    total_disp = total_all_pages or len(encoded_images)
     parts = [{"text": batch_prompt}]
     for idx, (b64_img, mime_type, fname) in enumerate(encoded_images, 1):
-        parts.append({"text": f"=== Image {idx}/{len(encoded_images)} (`{fname}`) ==="})
+        parts.append({"text": f"=== Image {page_offset + idx}/{total_disp} (`{fname}`) ==="})
         parts.append({"inlineData": {"mimeType": mime_type, "data": b64_img}})
 
     safe_max_tokens = max(4096, int(max_output_tokens))
@@ -1897,6 +1942,8 @@ async def _call_cf_multi_image_batch(
     timeout_sec: int = 50,
     max_tokens: int = 3072,
     triage_header: str = "",
+    page_offset: int = 0,
+    total_all_pages: int = 0,
 ) -> str:
     if not CF_ACCOUNT_ID or not CF_API_TOKEN:
         return ""
@@ -1910,7 +1957,7 @@ async def _call_cf_multi_image_batch(
     user_content: list[dict] = []
     for idx, (b64_img, mime_type, fname) in enumerate(encoded_images, 1):
         user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_img}"}})
-        user_content.append({"type": "text", "text": f"[Above: Image {idx}/{len(encoded_images)} (`{fname}`)]"})
+        user_content.append({"type": "text", "text": f"[Above: Image {page_offset + idx}/{total_all_pages or len(encoded_images)} (`{fname}`)]"})
     user_content.append({"type": "text", "text": batch_prompt})
 
     cf_payload = {
@@ -1951,15 +1998,17 @@ async def _call_cf_multi_image_batch(
     return ""
 
 
-async def extract_multi_images_batch_ocr(
+async def _extract_multi_images_single_vision_batch(
     images_list: list[tuple[bytes, str, str]],
     post_meta_hint: str = "",
     pre_triage: dict | None = None,
     preencoded_first: tuple[str, str, bool, int, int] | None = None,
-) -> str:
-    target_list = images_list[:MAX_BATCH_IMAGES]
+    page_offset: int = 0,
+    total_all_pages: int = 0,
+) -> tuple[str, dict | None]:
+    target_list = images_list[:MAX_VISION_OCR_BATCH_SIZE]
     if len(target_list) < 2:
-        return ""
+        return "", pre_triage
 
     target_dim, target_q, out_tokens = get_batch_ocr_encode_params(len(target_list))
 
@@ -1982,7 +2031,7 @@ async def extract_multi_images_batch_ocr(
             continue
 
     if len(encoded_images) < 2:
-        return ""
+        return "", pre_triage
 
     # Bundle 2: Reuse PreRoute's merged multimodal ImageTriage when available (eliminates redundant Decision-1 call!)
     if isinstance(pre_triage, dict) and pre_triage.get("image_type"):
@@ -2038,7 +2087,7 @@ async def extract_multi_images_batch_ocr(
         )
     else:
         batch_prompt = (
-            f"You are analyzing a sequential multi-image post/comic (Pages 1 to {len(encoded_images)}) for Yukino Yukinoshita.\n"
+            f"You are analyzing a sequential multi-image post/comic (Pages {page_offset + 1} to {page_offset + len(encoded_images)}" + (f" of {total_all_pages}" if total_all_pages > len(encoded_images) else "") + ") for Yukino Yukinoshita.\n"
             + (f"Post Metadata / Caption Context:\n{post_meta_hint[:1400]}\n\n" if post_meta_hint else "")
             + "Examine ALL pages together in sequence so you maintain strict character & franchise consistency across every page:\n"
             "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
@@ -2143,20 +2192,20 @@ async def extract_multi_images_batch_ocr(
     try:
         if (not has_gemini or _is_google_ai_studio_congested()) and has_cf:
             res = await _call_cf_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
+                encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header, page_offset=page_offset, total_all_pages=total_all_pages
             )
-            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks())
+            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks()), triage
         if has_gemini and not has_cf:
             res = await _call_gemini_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level
+                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages
             )
-            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks())
+            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks()), triage
         if not has_gemini and not has_cf:
-            return await _finalize_multi_ocr(await _run_multi_vision_fallbacks())
+            return await _finalize_multi_ocr(await _run_multi_vision_fallbacks()), triage
 
         gemini_task = asyncio.create_task(
             _call_gemini_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level
+                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages
             )
         )
         done, _ = await asyncio.wait({gemini_task}, timeout=ocr_hedge_delay)
@@ -2164,18 +2213,18 @@ async def extract_multi_images_batch_ocr(
             try:
                 res = gemini_task.result()
                 if res:
-                    return await _finalize_multi_ocr(res)
+                    return await _finalize_multi_ocr(res), triage
             except Exception:
                 pass
             res_cf = await _call_cf_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
+                encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header, page_offset=page_offset, total_all_pages=total_all_pages
             )
-            return await _finalize_multi_ocr(res_cf or await _run_multi_vision_fallbacks())
+            return await _finalize_multi_ocr(res_cf or await _run_multi_vision_fallbacks()), triage
 
         api_log(f"Hedge (MultiImageOCR {len(encoded_images)}p) -> Gemini >{ocr_hedge_delay:.0f}s; racing Cloudflare batch in parallel")
         cf_task = asyncio.create_task(
             _call_cf_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header
+                encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header, page_offset=page_offset, total_all_pages=total_all_pages
             )
         )
         tasks = {gemini_task, cf_task}
@@ -2193,7 +2242,7 @@ async def extract_multi_images_batch_ocr(
                             p.cancel()
                         if pending_set:
                             await asyncio.gather(*pending_set, return_exceptions=True)
-                        return await _finalize_multi_ocr(out)
+                        return await _finalize_multi_ocr(out), triage
         finally:
             for t in tasks:
                 if not t.done():
@@ -2201,9 +2250,90 @@ async def extract_multi_images_batch_ocr(
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        return await _finalize_multi_ocr(await _run_multi_vision_fallbacks())
+        return await _finalize_multi_ocr(await _run_multi_vision_fallbacks()), triage
     finally:
         encoded_images.clear()
+
+
+def _extract_ocr_carryover_roster(ocr_block: str) -> str:
+    """Extracts Series/Franchise & Canonical Character Names from Batch 1 OCR for Batch 2+ continuity."""
+    if not ocr_block:
+        return ""
+    m_id = re.search(
+        r"(1\.\s*\[(?:Series\s*/\s*Franchise|Subject\s*/\s*Franchise)[^\]]*\][\s\S]{0,700}?)(?=\n2\.\s*\[|\n===|\Z)",
+        ocr_block,
+        re.IGNORECASE,
+    )
+    return m_id.group(1).strip()[:700] if m_id else ""
+
+
+async def extract_multi_images_batch_ocr(
+    images_list: list[tuple[bytes, str, str]],
+    post_meta_hint: str = "",
+    pre_triage: dict | None = None,
+    preencoded_first: tuple[str, str, bool, int, int] | None = None,
+) -> str:
+    target_list = images_list[:MAX_BATCH_IMAGES]
+    total_imgs = len(target_list)
+    if total_imgs < 2:
+        return ""
+
+    # Fast path: <= 12 images runs in 1 single Vision call (0 overhead vs previous behavior)
+    if total_imgs <= MAX_VISION_OCR_BATCH_SIZE:
+        out_txt, _ = await _extract_multi_images_single_vision_batch(
+            target_list,
+            post_meta_hint=post_meta_hint,
+            pre_triage=pre_triage,
+            preencoded_first=preencoded_first,
+            page_offset=0,
+            total_all_pages=total_imgs,
+        )
+        return out_txt
+
+    # Auto Multi-Batch path (>12 images, e.g. 20-image X post -> balanced 10 + 10)
+    chunks = _split_items_into_balanced_batches(target_list, MAX_VISION_OCR_BATCH_SIZE)
+    api_log(
+        f"MultiImageOCR (Auto Multi-Batch) -> splitting {total_imgs} image(s) into {len(chunks)} balanced batch(es): {[len(c) for c in chunks]}"
+    )
+    batch_outputs: list[str] = []
+    shared_triage = pre_triage
+    carryover_roster = ""
+    first_triage_line = ""
+    page_offset = 0
+    for b_idx, chunk in enumerate(chunks, 1):
+        chunk_meta = post_meta_hint
+        if carryover_roster:
+            chunk_meta = f"{post_meta_hint}\n\n[Previous Batch Character Roster (keep names 100% consistent)]:\n{carryover_roster}".strip()
+        c_out, c_triage = await _extract_multi_images_single_vision_batch(
+            chunk,
+            post_meta_hint=chunk_meta,
+            pre_triage=shared_triage,
+            preencoded_first=(preencoded_first if b_idx == 1 else None),
+            page_offset=page_offset,
+            total_all_pages=total_imgs,
+        )
+        if shared_triage is None and isinstance(c_triage, dict) and c_triage.get("image_type"):
+            shared_triage = c_triage
+        if c_out:
+            if not first_triage_line:
+                tm = re.search(r"\[ImageTriage:[^\]]+\]", c_out)
+                if tm:
+                    first_triage_line = tm.group(0)
+            if not carryover_roster:
+                carryover_roster = _extract_ocr_carryover_roster(c_out)
+            body_clean = re.sub(r"^=== Unified Multi-Image Visual & OCR Analysis[^\n]*===\n?", "", c_out).strip()
+            body_clean = re.sub(r"^\[ImageTriage:[^\]]+\]\n?", "", body_clean).strip()
+            p_start = page_offset + 1
+            p_end = page_offset + len(chunk)
+            batch_outputs.append(f"--- Batch {b_idx}/{len(chunks)} (Pages {p_start}-{p_end} of {total_imgs}) ---\n{body_clean}")
+        page_offset += len(chunk)
+        if b_idx < len(chunks):
+            release_unused_memory()
+
+    if not batch_outputs:
+        return ""
+    triage_prefix = f"{first_triage_line}\n" if first_triage_line else ""
+    return f"=== Unified Multi-Image Visual & OCR Analysis ({total_imgs} Images, {len(chunks)} Batches) ===\n{triage_prefix}" + "\n\n".join(batch_outputs)
 
 
 async def _call_gemini_single_image_vision(

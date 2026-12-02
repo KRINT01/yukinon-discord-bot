@@ -354,7 +354,8 @@ voice_scribe_sessions: dict[int, dict] = {}
 # ==============================================================================
 TEMP_IMG_CACHE_DIR = os.path.join(tempfile.gettempdir(), "yukinon_img_cache")
 TEMP_IMG_CACHE_TTL_SEC = 300
-TEMP_IMG_CACHE_MAX_BYTES = max(10, int(os.getenv("TEMP_IMG_CACHE_MAX_MB", "30") or "30")) * 1024 * 1024
+TEMP_IMG_CACHE_MAX_BYTES = max(10, int(os.getenv("TEMP_IMG_CACHE_MAX_MB", "50") or "50")) * 1024 * 1024
+MAX_TEMP_IMG_CACHE_IMAGES = 24
 
 
 def _dir_size_bytes(path: str) -> int:
@@ -418,7 +419,7 @@ def save_temp_image_cache(
         os.makedirs(tmp_dir, exist_ok=True)
 
         manifest_files = []
-        for idx, item in enumerate(images_list[:12]):
+        for idx, item in enumerate(images_list[:MAX_TEMP_IMG_CACHE_IMAGES]):
             raw_b = item[0]
             orig_fname = str(item[1] or f"img_{idx + 1}.jpg")
             if not raw_b:
@@ -448,6 +449,24 @@ def save_temp_image_cache(
         prune_temp_image_cache()
     except Exception:
         pass
+
+
+def get_temp_image_cache_count(msg_id: int, ttl_sec: int = TEMP_IMG_CACHE_TTL_SEC) -> int:
+    """Returns cached image count for `msg_id` by reading only `meta.json` (zero image RAM)."""
+    if not msg_id:
+        return 0
+    bucket_dir = os.path.join(TEMP_IMG_CACHE_DIR, str(int(msg_id)))
+    meta_path = os.path.join(bucket_dir, "meta.json")
+    if not os.path.isfile(meta_path):
+        return 0
+    try:
+        with open(meta_path, "r", encoding="utf-8") as mf:
+            manifest = json.load(mf)
+        if (time.time() - float(manifest.get("ts") or 0.0)) >= ttl_sec:
+            return 0
+        return len(manifest.get("files") or [])
+    except Exception:
+        return 0
 
 
 def load_temp_image_cache(

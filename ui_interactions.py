@@ -19,6 +19,7 @@ from config import (
     api_log,
     get_cached_channel_attachments,
     load_temp_image_cache,
+    get_temp_image_cache_count,
 )
 from persona import (
     is_owner_user,
@@ -469,6 +470,65 @@ async def _safe_send_ephemeral_error(interaction: discord.Interaction, err_msg: 
             await interaction.response.send_message(err_msg, ephemeral=True)
     except Exception:
         pass
+
+
+def _estimate_manga_page_count_for_ack(
+    source_message=None,
+    source_ctx: str = "",
+    attachments=None,
+) -> int:
+    """
+    Instantly estimates the actual manga page count (<1ms, zero network/image I/O)
+    using explicit attachments, `/tmp` cache `meta.json`, message attachments, or OCR headers.
+    """
+    if attachments:
+        att_imgs = [a for a in attachments if getattr(a, "filename", "").lower().endswith(IMAGE_EXTENSIONS)]
+        if att_imgs:
+            return len(att_imgs)
+    if source_message is not None:
+        ref_obj = getattr(source_message, "reference", None)
+        ref_id = int(getattr(ref_obj, "message_id", 0) or 0) if ref_obj is not None else 0
+        for cand_id in (int(getattr(source_message, "id", 0) or 0), ref_id):
+            if cand_id:
+                cached_n = get_temp_image_cache_count(cand_id)
+                if cached_n > 0:
+                    return cached_n
+        msg_atts = [a for a in (getattr(source_message, "attachments", None) or []) if getattr(a, "filename", "").lower().endswith(IMAGE_EXTENSIONS)]
+        if msg_atts:
+            return len(msg_atts)
+        ref_resolved = getattr(ref_obj, "resolved", None) if ref_obj is not None else None
+        if ref_resolved is not None:
+            ref_atts = [a for a in (getattr(ref_resolved, "attachments", None) or []) if getattr(a, "filename", "").lower().endswith(IMAGE_EXTENSIONS)]
+            if ref_atts:
+                return len(ref_atts)
+    if source_ctx:
+        m_multi = re.search(r"Unified Multi-Image Visual & OCR Analysis \((\d+) Images", source_ctx, re.IGNORECASE)
+        if m_multi:
+            return max(1, int(m_multi.group(1)))
+        m_thread = re.search(r"Total Collected Images Across Thread:\s*(\d+)", source_ctx, re.IGNORECASE)
+        if m_thread:
+            return max(1, int(m_thread.group(1)))
+        m_pixiv = re.search(r"Total Pages:\s*(\d+)", source_ctx, re.IGNORECASE)
+        if m_pixiv:
+            return max(1, min(24, int(m_pixiv.group(1))))
+        img_headers = re.findall(r"=== (?:Embedded )?Image #\d+ Inspection", source_ctx, re.IGNORECASE)
+        if img_headers:
+            return len(img_headers)
+    if source_message is not None:
+        emb_imgs = [e for e in (getattr(source_message, "embeds", None) or []) if getattr(getattr(e, "image", None), "url", None)]
+        if emb_imgs:
+            return len(emb_imgs)
+    return 0
+
+
+def _format_manga_ack_message(page_count: int, lang_label: str, has_link: bool = False) -> str:
+    if page_count > 1:
+        return f"เดี๋ยวฉันแปลทั้ง {page_count} หน้านี้เป็น{lang_label}ให้ รอสักครู่นะคะ"
+    if page_count == 1:
+        return f"เดี๋ยวฉันแปลหน้านี้เป็น{lang_label}ให้ รอสักครู่นะคะ"
+    if has_link:
+        return f"เดี๋ยวฉันดึงภาพจากลิงก์แล้วแปลเป็น{lang_label}ให้ รอสักครู่นะคะ"
+    return f"เดี๋ยวฉันแปลหน้านี้เป็น{lang_label}ให้ รอสักครู่นะคะ"
 
 
 class AutoDisappearingView(discord.ui.View):
@@ -926,9 +986,9 @@ class GeneralAssistantActionView(AutoDisappearingView):
 
     def _make_in_bubble_manga_callback(self):
         async def _callback(interaction: discord.Interaction):
-            await interaction.response.send_message(
-                "เดี๋ยวฉันแปลหน้านี้เป็นภาษาไทยให้ รอสักครู่นะคะ"
-            )
+            est_pages = _estimate_manga_page_count_for_ack(source_message=self.source_message, source_ctx=self.source_ctx)
+            ack_text = _format_manga_ack_message(est_pages, "ภาษาไทย", has_link=bool(URL_REGEX.search(self.user_query or "")))
+            await interaction.response.send_message(ack_text)
             target_msg = self.source_message
             if target_msg is None:
                 class _FallbackLinkMsg:
@@ -2157,7 +2217,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             interaction, answer, view, chunked_header="❄️ เช็คที่มาให้แล้วค่ะ:"
         )
 
-    @bot.tree.command(name="manga", description="แปลหน้ามังงะในช่องคำพูดพร้อมใส่คำแปลลงในภาพ (รองรับสูงสุด 12 ไฟล์แนบ หรือลิงก์ X/Pixiv)")
+    @bot.tree.command(name="manga", description="แปลหน้ามังงะในช่องคำพูดพร้อมใส่คำแปลลงในภาพ (รองรับสูงสุด 12 ไฟล์แนบ หรือสูงสุด 24 หน้าจากลิงก์ X/Pixiv)")
     @app_commands.describe(
         language="ภาษาปลายทางที่ต้องการแปล",
         link="วางลิงก์ X (Twitter), Pixiv/phixiv หรือลิงก์รูปมังงะ (รองรับหลายหน้าในโพสต์เดียว)",
@@ -2209,10 +2269,9 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             return
 
         lang_label = "ภาษาไทย" if language.lower() == "thai" else "ภาษาอังกฤษ"
-        page_note = f"ทั้ง {len(collected_attachments)} หน้านี้" if len(collected_attachments) > 1 else "หน้านี้"
-        await interaction.response.send_message(
-            f"เดี๋ยวฉันแปล{page_note}เป็น{lang_label}ให้ รอสักครู่นะคะ"
-        )
+        est_pages = _estimate_manga_page_count_for_ack(attachments=collected_attachments)
+        ack_text = _format_manga_ack_message(est_pages, lang_label, has_link=bool(link.strip()))
+        await interaction.response.send_message(ack_text)
 
         class _FakeMangaMsg:
             def __init__(self):
@@ -2400,9 +2459,9 @@ def register_app_commands(bot: discord.ext.commands.Bot):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(
-            "เดี๋ยวฉันแปลหน้านี้เป็นภาษาไทยให้ รอสักครู่นะคะ"
-        )
+        est_pages = _estimate_manga_page_count_for_ack(source_message=message)
+        ack_text = _format_manga_ack_message(est_pages, "ภาษาไทย", has_link=has_embeds_or_links)
+        await interaction.response.send_message(ack_text)
         try:
             await process_manga_translation_request(message, "แปลมังงะเป็นภาษาไทย")
         finally:
@@ -2421,9 +2480,9 @@ def register_app_commands(bot: discord.ext.commands.Bot):
                 ephemeral=True,
             )
             return
-        await interaction.response.send_message(
-            "เดี๋ยวฉันแปลหน้านี้เป็นภาษาอังกฤษให้ รอสักครู่นะคะ"
-        )
+        est_pages = _estimate_manga_page_count_for_ack(source_message=message)
+        ack_text = _format_manga_ack_message(est_pages, "ภาษาอังกฤษ", has_link=has_embeds_or_links)
+        await interaction.response.send_message(ack_text)
         try:
             await process_manga_translation_request(message, "แปลมังงะเป็นภาษาอังกฤษ")
         finally:

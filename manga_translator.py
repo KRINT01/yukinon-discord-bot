@@ -49,9 +49,10 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.22"
+MANGA_TRANSLATOR_VERSION = "v17.23"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
-MAX_MANGA_BATCH_PAGES = 12  # Supports up to 12 pages across multi-part threads (split into <=10 files per Discord message)
+MAX_MANGA_VISION_BATCH_PAGES = 12  # Max pages per single Vision API call (<=12p stays 1 batch: 0 overhead)
+MAX_MANGA_BATCH_PAGES = 24  # Total pages supported across 20-image X posts & multi-part threads (auto multi-batched)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
 MANGA_BATCH_HEDGE_DELAY_SMALL_SEC = 22.0
 MANGA_BATCH_HEDGE_DELAY_LARGE_SEC = 32.0
@@ -1258,7 +1259,7 @@ async def _polish_single_chunk_gemma_async(
     if series_context_hint:
         ctx_parts.append(f"Series context: {series_context_hint[:450]}")
     if total_chunks > 1 and story_overview:
-        ctx_parts.append(f"Full chapter scene flow (for cross-page continuity): {story_overview[:700]}")
+        ctx_parts.append(f"Full chapter scene flow (for cross-page continuity): {story_overview[:1100]}")
     ctx_block = ("\n".join(ctx_parts) + "\n\n") if ctx_parts else ""
 
     if target_lang_name.lower() == "thai":
@@ -1495,7 +1496,7 @@ async def _polish_manga_translations_gemma_async(
         extra_notes.append(name_note_prefix + ", ".join(name_pairs))
     if term_pairs:
         extra_notes.append("Consistent Katakana->English terms: " + ", ".join(term_pairs))
-    overview_base = " | ".join(overview_lines)
+    overview_base = " | ".join(overview_lines)[:550]
     if extra_notes:
         glossary_block = " | ".join(extra_notes)
         story_overview = f"{overview_base} || {glossary_block}" if overview_base else glossary_block
@@ -2140,12 +2141,129 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
     )
 
 
+def _split_pages_into_balanced_vision_batches(
+    pages_list: list,
+    max_per_batch: int = MAX_MANGA_VISION_BATCH_PAGES,
+) -> list[list]:
+    """Splits pages into balanced Vision batches (`<=12` stays 1 batch; `20` -> `[10, 10]`)."""
+    n = len(pages_list)
+    if n == 0:
+        return []
+    cap = max(1, int(max_per_batch))
+    if n <= cap:
+        return [list(pages_list)]
+    num_batches = (n + cap - 1) // cap
+    base_sz, extra = divmod(n, num_batches)
+    chunks: list[list] = []
+    idx = 0
+    for b_i in range(num_batches):
+        sz = base_sz + (1 if b_i < extra else 0)
+        chunks.append(list(pages_list[idx : idx + sz]))
+        idx += sz
+    return chunks
+
+
+def _build_cross_batch_manga_carryover_hint(
+    completed_results: list[tuple[list[dict], str]],
+    target_lang_name: str,
+) -> str:
+    """Extracts compact character-name glossary + last-2-page summaries to carry into Batch k+1."""
+    if not completed_results:
+        return ""
+    notes: list[str] = []
+    flat_b = [b for bubs, _ in completed_results for b in bubs]
+    if target_lang_name.lower() == "thai" and flat_b:
+        gloss = _build_dialogue_name_glossary_for_thai(flat_b)
+        if gloss:
+            pairs = [f"{k}={v}" for k, v in list(gloss.items())[:10]]
+            notes.append("Consistent character names from earlier pages (ALWAYS keep exact Thai spelling): " + ", ".join(pairs))
+    spk_names = sorted(_extract_speaker_romaji_names(flat_b))[:8]
+    if spk_names:
+        notes.append("Known characters so far: " + ", ".join(spk_names))
+    recent_sums = [s.strip() for _, s in completed_results[-2:] if s and s.strip()]
+    if recent_sums:
+        notes.append("Previous pages story context: " + " | ".join(recent_sums))
+    return "\n".join(notes)[:650]
+
+
 async def extract_and_translate_manga_pages_batch(
     pages_input: list[tuple[bytes | str, str]],
     target_lang_name: str,
     series_context_hint: str = "",
     req_id: str = "",
     progress_cb=None,
+) -> tuple[list[tuple[list[dict], str]], list[list[dict]], bool]:
+    """
+    Auto Multi-Batch Manga Translation Orchestrator:
+    - `1..12` pages: runs `_extract_and_translate_manga_single_batch` directly (0 overhead).
+    - `13..24` pages: splits into balanced `<=12`-page Vision chunks (e.g. 20p -> 10 + 10),
+      carrying forward character names & story summaries between batches and reclaiming RAM.
+    """
+    num_pages = len(pages_input)
+    if num_pages == 0:
+        return [], [], False
+    req_id = req_id or f"mb-{uuid.uuid4().hex[:6]}"
+    if num_pages <= MAX_MANGA_VISION_BATCH_PAGES:
+        return await _extract_and_translate_manga_single_batch(
+            pages_input,
+            target_lang_name,
+            series_context_hint=series_context_hint,
+            req_id=req_id,
+            progress_cb=progress_cb,
+        )
+
+    chunks = _split_pages_into_balanced_vision_batches(pages_input, MAX_MANGA_VISION_BATCH_PAGES)
+    total_batches = len(chunks)
+    api_log(
+        f"MangaBatch({num_pages}p/{MANGA_TRANSLATOR_VERSION}) [req={req_id}] AUTO_MULTIBATCH -> "f"splitting into {total_batches} balanced batch(es): {[len(c) for c in chunks]}"
+    )
+    all_results: list[tuple[list[dict], str]] = []
+    all_cv: list[list[dict]] = []
+    any_succeeded = False
+    page_offset = 0
+    for b_idx, chunk_pages in enumerate(chunks, 1):
+        p_start = page_offset + 1
+        p_end = page_offset + len(chunk_pages)
+        b_label = f"ชุดที่ {b_idx}/{total_batches} (หน้า {p_start}-{p_end})"
+        if progress_cb is not None:
+            try:
+                await progress_cb(f"🔍 **1/3** กำลังหาช่องคำพูด ({b_label})...")
+            except Exception:
+                pass
+        carry_hint = _build_cross_batch_manga_carryover_hint(all_results, target_lang_name)
+        chunk_ctx = (
+            f"{series_context_hint}\n\n{carry_hint}".strip()[:1600]
+            if carry_hint
+            else series_context_hint
+        )
+        async def _chunk_progress(txt: str, _lbl=b_label):
+            if progress_cb is not None:
+                await progress_cb(f"{_lbl}: {txt}")
+        c_res, c_cv, c_unavail = await _extract_and_translate_manga_single_batch(
+            chunk_pages,
+            target_lang_name,
+            series_context_hint=chunk_ctx,
+            req_id=f"{req_id}-b{b_idx}",
+            progress_cb=_chunk_progress,
+            batch_label=b_label,
+        )
+        if not c_unavail and any(b or s for b, s in c_res):
+            any_succeeded = True
+        all_results.extend(c_res)
+        all_cv.extend(c_cv)
+        page_offset += len(chunk_pages)
+        if b_idx < total_batches:
+            release_unused_memory()
+    return all_results, all_cv, (not any_succeeded)
+
+
+async def _extract_and_translate_manga_single_batch(
+    pages_input: list[tuple[bytes | str, str]],
+    target_lang_name: str,
+    series_context_hint: str = "",
+    req_id: str = "",
+    progress_cb=None,
+    batch_label: str = "",
 ) -> tuple[list[tuple[list[dict], str]], list[list[dict]], bool]:
     """
     Set-of-Mark (SoM) CV-Anchored Multi-Page Manga Batch Pipeline:
@@ -2771,7 +2889,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 
 async def process_manga_translation_request(ctx_or_message, user_prompt: str):
     """
-    Translates 1 to 12 manga pages (Color & Black-and-White, Thai & English) from direct
+    Translates 1 to 24 manga pages (auto multi-batched >12p; Color & Black-and-White, Thai & English) from direct
     Discord attachments, zero-RAM `/tmp` image cache (instant on In-Bubble follow-ups!), OR
     embedded links using:
     - `manga_semaphore` (`Semaphore(1)`) OOM guard with queue waiting notice
