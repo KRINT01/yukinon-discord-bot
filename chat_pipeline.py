@@ -502,6 +502,10 @@ async def query_ai_chat(
                 "ห้ามเขียน Unit Test/ErrorBoundary ที่ไม่ได้ขอ และห้ามสรุปขั้นตอนซ้ำท้ายข้อความ "
                 "(ขึ้นบรรทัดใหม่ก่อนเปิด ```lang และก่อนปิด ``` เสมอ)"
             )
+    if is_coding_prelim and target_language == "th":
+        volatile_ctx_lines.append(
+            "- บุคลิกโหมดโค้ด: คงหางเสียงของยูกิโนะ ('ค่ะ'/'นะคะ', คำถามใช้ 'คะ') ให้สม่ำเสมอทุกย่อหน้า ห้ามใช้ 'ครับ' เด็ดขาด"
+        )
 
     working_prompt = (
         f"{working_prompt}\n\n"

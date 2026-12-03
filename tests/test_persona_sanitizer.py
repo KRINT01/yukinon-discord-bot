@@ -31,6 +31,24 @@ class ParticleRepair(unittest.TestCase):
     def test_okay_question_is_not_rewritten(self):
         self.assertEqual(clean("โอเคคะ?"), "โอเคคะ?")
 
+    def test_krub_before_colon_comma_and_markdown_closers(self):
+        self.assertEqual(clean("จะสรุปได้ดังนี้ครับ:"), "จะสรุปได้ดังนี้ค่ะ:")
+        self.assertEqual(clean("ได้เลยนะครับ, ลองดูครับ…"), "ได้เลยนะคะ, ลองดูค่ะ…")
+        self.assertEqual(clean("**เข้าใจแล้วครับ**"), "**เข้าใจแล้วค่ะ**")
+        self.assertEqual(clean("**จริงเหรอครับ**?"), "**จริงเหรอคะ**?")
+        self.assertEqual(clean("ใช่ไหมครับผม?"), "ใช่ไหมคะ?")
+        self.assertEqual(clean("ลองดูครับนะ"), "ลองดูนะคะ")
+        self.assertEqual(clean("ได้เลยจ้า:"), "ได้เลยค่ะ:")
+
+    def test_thai_adjective_tight_is_not_corrupted(self):
+        self.assertEqual(clean("ชุดนี้ค่อนข้างคับ มาก"), "ชุดนี้ค่อนข้างคับ มาก")
+        self.assertEqual(clean("เสื้อตัวนี้คับ?"), "เสื้อตัวนี้คับ?")
+        self.assertEqual(clean("ใช่ไหมคับ"), "ใช่ไหมคะ")
+        self.assertEqual(clean("ได้เลยนะคับ"), "ได้เลยนะคะ")
+
+    def test_inline_backticks_are_preserved_verbatim(self):
+        self.assertEqual(clean("ตรวจคำว่า `ครับ` และ `อาร์ตเวิร์ก` ให้แล้วครับ:"), "ตรวจคำว่า `ครับ` และ `อาร์ตเวิร์ก` ให้แล้วค่ะ:")
+
 
 class NameRules(unittest.TestCase):
     def test_owner_name_replaced_at_end_and_before_space(self):

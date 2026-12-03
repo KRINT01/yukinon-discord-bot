@@ -51,6 +51,8 @@ _THAI_GLUED_KATAKANA_REGEX = re.compile(
 )
 _JP_KANA_CHAR_REGEX = re.compile(r"[\u3040-\u30FF]")
 _CODE_FENCE_SPLIT_REGEX = re.compile(r"(```[\s\S]*?```)")
+_INLINE_BACKTICK_SPAN_REGEX = re.compile(r"`[^`\n]+`")
+_PARTICLE_BOUNDARY = r"(?=$|[\s\n\r.,:;!?…)\]}\"'”’」』*_\-~—–|])"
 _ONLY_FENCE_LINE_REGEX = re.compile(r"^[ \t]*(`{3,})[ \t]*([A-Za-z0-9_+#.-]*)[ \t]*(.*)$")
 _TRAILING_CLOSE_FENCE_REGEX = re.compile(r"^(.+?)[ \t]*(`{3,})[ \t]*(.*)$")
 
@@ -531,6 +533,15 @@ def _sanitize_prose_segment(
     s = re.sub(r"\[MEMO:\s*[^\]]+?\]", "", s, flags=re.IGNORECASE)
     s = AGENTIC_REACT_TAG_REGEX.sub("", s)
 
+    # 1A. Shield inline single-backtick code spans (`...`) from prose sanitization
+    _inline_code_spans: list[str] = []
+    if "`" in s:
+        def _mask_inline_code(m: re.Match) -> str:
+            idx = len(_inline_code_spans)
+            _inline_code_spans.append(m.group(0))
+            return f"\x00\x01{idx}\x01\x00"
+        s = _INLINE_BACKTICK_SPAN_REGEX.sub(_mask_inline_code, s)
+
     # 1B. Heal any accidental hard newline splitting a Thai syllable cluster (e.g. 'ช\nิ้นนี้' -> 'ชิ้นนี้')
     s = _THAI_BROKEN_COMBINING_NL_REGEX.sub("", s)
     s = _THAI_BROKEN_LEADING_VOWEL_NL_REGEX.sub("", s)
@@ -566,23 +577,25 @@ def _sanitize_prose_segment(
     # 3. Fix out-of-character male particles & casual endings
     s = re.sub(r"(?:ครับ\s*/\s*ค่ะ|ค่ะ\s*/\s*ครับ)", "ค่ะ", s)
     s = re.sub(r"(?:นะครับ\s*/\s*นะคะ|นะคะ\s*/\s*นะครับ)", "นะคะ", s)
-    s = re.sub(r"นะครับ(?=$|[\s\n\r.!?) \"'|\]])", "นะคะ", s)
-    s = re.sub(r"ครับผม(?=$|[\s\n\r.!?) \"'|\]])", "ค่ะ", s)
-    # Question endings take the rising female particle 'คะ' (not 'ค่ะ'); `(?<!บัง)` keeps 'บังคับ' intact
+    s = re.sub(rf"(?:นะครับ|นะคับ|ครับนะ){_PARTICLE_BOUNDARY}", "นะคะ", s)
+    s = re.sub(r"ครับผม(?=[*_~\"'”’」』)\]]*\s*\?)", "คะ", s)
+    s = re.sub(rf"ครับผม{_PARTICLE_BOUNDARY}", "ค่ะ", s)
+    # Question endings take the rising female particle 'คะ' (not 'ค่ะ'); bare 'คับ' is preserved
+    # outside explicit particle combos so the Thai adjective 'คับ' ('tight') is never corrupted.
     s = re.sub(
-        r"(ไหม|มั้ย|หรือเปล่า|รึเปล่า|เหรอ|หรอ|หรือยัง|อะไร|ที่ไหน|ยังไง|อย่างไร|เท่าไหร่|เมื่อไหร่|ใคร)\s*(?:ครับ|คับ)(?=$|[\s\n\r.!?) \"'|\]])",
+        rf"(ไหม|มั้ย|หรือเปล่า|รึเปล่า|เหรอ|หรอ|หรือยัง|อะไร|ที่ไหน|ยังไง|อย่างไร|เท่าไหร่|เมื่อไหร่|ใคร)\s*(?:ครับ|คับ){_PARTICLE_BOUNDARY}",
         r"\1คะ",
         s,
     )
-    s = re.sub(r"(?:ครับ|(?<!บัง)คับ)(?=\s*\?)", "คะ", s)
-    s = re.sub(r"(?:ครับ|(?<!บัง)คับ)(?=$|[\s\n\r.!?) \"'|\]])", "ค่ะ", s)
+    s = re.sub(r"ครับ(?=[*_~\"'”’」』)\]]*\s*\?)", "คะ", s)
+    s = re.sub(rf"ครับ{_PARTICLE_BOUNDARY}", "ค่ะ", s)
     s = re.sub(r"โอเคคะ(?!\s*\?)", "เข้าใจแล้วค่ะ", s)
     s = re.sub(r"เบื่ออ่ะ", "รำคาญใจนะคะ", s)
     s = re.sub(r"นะคะ\s*(?:จ๊ะ|จ้า|จ้ะ)", "นะคะ", s)
     s = re.sub(r"นะ\s*(?:จ๊ะ|จ้า|จ้ะ)", "นะคะ", s)
     s = re.sub(r"เลย\s*(?:จ้า|จ๊ะ|จ้ะ)", "เลยค่ะ", s)
     # `(?<![เแ])` keeps words like 'เจ้า' intact
-    s = re.sub(r"(?<![เแ])(?:จ้า|จ๊ะ|จ้ะ)(?=$|[\s\n\r.!?) \"'|\]])", "ค่ะ", s)
+    s = re.sub(rf"(?<![เแ])(?:จ้า|จ๊ะ|จ้ะ){_PARTICLE_BOUNDARY}", "ค่ะ", s)
 
     # 4. Enforce pronoun & name rules (strip trailing vocatives cleanly BEFORE owner-name replacement!)
     if is_owner_context:
@@ -639,6 +652,8 @@ def _sanitize_prose_segment(
     s = re.sub(r"(?:^|\n)\s*\*\*\s*สรุป\s*:\*\*\s*", "\n\n", s)
     # Collapse consecutive spaces inside prose lines without touching indentation or newlines
     s = re.sub(r"(?<=[^\n ]) {2,}", " ", s)
+    if _inline_code_spans:
+        s = re.sub(r"\x00\x01(\d+)\x01\x00", lambda m: _inline_code_spans[int(m.group(1))], s)
     return s
 
 

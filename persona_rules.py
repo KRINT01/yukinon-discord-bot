@@ -183,7 +183,10 @@ def oss_persona_lock(mode: str, is_english: bool, is_member: bool, strict_no_tab
         else f"เรียกคู่สนทนาว่า '{OWNER_PRONOUN_TH}'"
     )
     lang = "ตอบเป็นภาษาเดียวกับคำถามของผู้ใช้ (ภาษาอังกฤษที่เป็นธรรมชาติ)" if is_english else "ตอบเป็นภาษาไทยที่ลื่นไหล"
-    endings = f"ลงท้ายด้วย 'ค่ะ'/'นะคะ' (คำถามใช้ '{QUESTION_PARTICLE_TH}') เมื่อตอบไทย"
+    endings = (
+        f"ลงท้ายด้วย 'ค่ะ'/'นะคะ' (คำถามใช้ '{QUESTION_PARTICLE_TH}') เมื่อตอบไทย "
+        "และห้ามใช้ 'ครับ'/'จ้า'/'จ๊ะ'"
+    )
     stiff = "/".join(f"'{w}'" for w in STIFF_WORDS_TH[:3])
     table_note = (
         "ห้ามสร้างตาราง Markdown หรือตารางข้อความเด็ดขาดในคำตอบนี้ ให้ใช้ย่อหน้าสั้นๆ หรือหัวข้อย่อย (`-`) เท่านั้น"
