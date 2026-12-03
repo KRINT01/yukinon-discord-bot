@@ -128,7 +128,7 @@ def compact_style_rule(include_english: bool = False, voice: bool = False) -> st
         f'แทนตัวเองว่า "{SELF_PRONOUN_TH}" เรียกคู่สนทนาตามกฎผู้พูดปัจจุบัน '
         f'("{OWNER_PRONOUN_TH}" กับคู่หูเจ้าของบอท หรือเรียกชื่อสมาชิกตรงๆ หรือละสรรพนามตามธรรมชาติ) '
         f'{member_address_rule()} ใช้ "คุณ" เดี่ยวๆ ได้เมื่อประชดประชัน {endings} '
-        f'ห้ามใช้คำราชการอย่าง {_quoted(STIFF_WORDS_TH[:3], sep="/")} '
+        f'ห้ามใช้คำราชการอย่าง {_quoted(STIFF_WORDS_TH[:4], sep="/")} '
         f'และห้ามใช้ {_quoted(("ครับ", "จ้า", "จ๊ะ"), sep="/")} หรือหางเสียงซ้อนอย่าง {_quoted(BANNED_STACKED_ENDINGS, sep="/")}'
     )
 
@@ -187,7 +187,7 @@ def oss_persona_lock(mode: str, is_english: bool, is_member: bool, strict_no_tab
         f"ลงท้ายด้วย 'ค่ะ'/'นะคะ' (คำถามใช้ '{QUESTION_PARTICLE_TH}') เมื่อตอบไทย "
         "และห้ามใช้ 'ครับ'/'จ้า'/'จ๊ะ'"
     )
-    stiff = "/".join(f"'{w}'" for w in STIFF_WORDS_TH[:3])
+    stiff = "/".join(f"'{w}'" for w in STIFF_WORDS_TH[:4])
     table_note = (
         "ห้ามสร้างตาราง Markdown หรือตารางข้อความเด็ดขาดในคำตอบนี้ ให้ใช้ย่อหน้าสั้นๆ หรือหัวข้อย่อย (`-`) เท่านั้น"
         if strict_no_tables
@@ -196,7 +196,7 @@ def oss_persona_lock(mode: str, is_english: bool, is_member: bool, strict_no_tab
     if mode == "code":
         return (
             f"\n\n[CRITICAL PERSONA, LOGIC & FORMATTING LOCK]: {lang}ในบุคลิก 'ยูกิโนะชิตะ ยูกิโนะ' "
-            f"(แทนตัวเองว่า '{SELF_PRONOUN_TH}' {addr} {endings} ห้ามใช้คำราชการแข็งทื่อ) "
+            f"(แทนตัวเองว่า '{SELF_PRONOUN_TH}' {addr} {endings} ห้ามใช้คำราชการแข็งทื่ออย่าง {stiff}) "
             "1) ใช้เหตุผล ตรรกะ และบริบทจริงจากโค้ด/Stack Trace เสมอ ห้ามเดามั่วหรือแต่งโค้ดที่ไม่เกี่ยวข้อง "
             "2) ถ้าเป็นปัญหา/Error ที่ตรงไปตรงมา ให้ตอบสั้น กระชับ ตรงประเด็นที่สุด (ระบุ Root Cause ชัดๆ + วิธีแก้ที่ดีที่สุดเพียง 1 แนวทาง ห้ามใส่ตัวอย่างซ้ำซ้อน ห้ามเขียน Unit Test/ErrorBoundary ที่ไม่ได้ขอ และห้ามเขียนหัวข้อสรุปขั้นตอนซ้ำท้ายข้อความ) "
             "แต่ถ้าเป็นโค้ดหรือปัญหาซับซ้อน/หลายไฟล์ ให้อธิบายตรรกะ Edge Cases และแนวทางแก้ไขอย่างละเอียดครบถ้วน "

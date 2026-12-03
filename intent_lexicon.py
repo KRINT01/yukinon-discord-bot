@@ -108,6 +108,21 @@ LEXICON: dict[str, LexiconEntry] = {
         ),
         patterns=(r"ไปเอาข้อมูล.*มาจากไหน", r"จริงๆ\s*แล้ว(?:ข้อมูล|มัน)"),
     ),
+    "recheck_or_verify": LexiconEntry(
+        "User asks to double-check, re-verify, or audit a previous output, image, code, or document (outage fallback when Decision-1 is unavailable)",
+        terms=(
+            "เช็คอีกที", "เช็คดูอีกที", "เช็คใหม่", "ตรวจอีกที", "ตรวจทาน", "ตรวจสอบอีกที", "ตรวจสอบใหม่",
+            "ดูอีกที", "ดูให้อีกที", "ดูดีๆ", "ผิดอีกไหม", "ผิดอีกมั้ย", "ผิดตรงไหน", "ผิดไป",
+            "คลาดเคลื่อน", "ไม่ตรง", "มีหลุดอีกไหม", "มีหลุดอีกมั้ย", "ครบทุกแถว", "ครบไหม",
+            "recheck", "re-check", "double check", "double-check", "verify again", "check again",
+        ),
+        patterns=(
+            r"เช็ค(?:ดู)?(?:ให้)?(?:อีกที|ใหม่)",
+            r"ตรวจ(?:ทาน|สอบ)?(?:ดู)?(?:ให้)?(?:อีกที|ใหม่)",
+            r"จริง\s*ๆ\s*แล้วต้องเป็น|จริงๆแล้วต้องเป็น",
+            r"\bany\s+other\s+(?:wrong|mistake|error|bug|issue)\b",
+        ),
+    ),
     "web_search_intent": LexiconEntry(
         "Needs a live web lookup",
         terms=(

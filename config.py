@@ -350,10 +350,10 @@ voice_wake_word_enabled = defaultdict(lambda: False)
 voice_scribe_sessions: dict[int, dict] = {}
 
 # ==============================================================================
-# ZERO-RAM /tmp IMAGE CACHE (5-min TTL, 30 MB cap — speeds up In-Bubble follow-ups)
+# ZERO-RAM /tmp IMAGE CACHE (15-min TTL, 50 MB cap — speeds up In-Bubble & OCR re-check follow-ups)
 # ==============================================================================
 TEMP_IMG_CACHE_DIR = os.path.join(tempfile.gettempdir(), "yukinon_img_cache")
-TEMP_IMG_CACHE_TTL_SEC = 300
+TEMP_IMG_CACHE_TTL_SEC = 900
 TEMP_IMG_CACHE_MAX_BYTES = max(10, int(os.getenv("TEMP_IMG_CACHE_MAX_MB", "50") or "50")) * 1024 * 1024
 MAX_TEMP_IMG_CACHE_IMAGES = 24
 
@@ -550,6 +550,27 @@ def channel_has_recent_code_attachment(channel_id: int | None, ttl_sec: int = 18
     return any(item.get("is_code") for item in channel_last_attachment.get(channel_id, ()))
 
 
+def get_latest_channel_image_attachment_meta(channel_id: int | None, ttl_sec: int = 1800) -> dict | None:
+    """Returns metadata for the most recent cached image attachment in `channel_id`."""
+    if channel_id is None:
+        return None
+    prune_stale_attachments(ttl_sec)
+    entries = list(channel_last_attachment.get(channel_id) or ())
+    for item in reversed(entries):
+        if item.get("has_image") and item.get("msg_id"):
+            return item
+    return None
+
+
+def get_latest_channel_attachment_meta(channel_id: int | None, ttl_sec: int = 1800) -> dict | None:
+    """Returns metadata for the single most recent cached attachment (image, code, or doc) in `channel_id`."""
+    if channel_id is None:
+        return None
+    prune_stale_attachments(ttl_sec)
+    entries = list(channel_last_attachment.get(channel_id) or ())
+    return entries[-1] if entries else None
+
+
 def release_unused_memory() -> tuple[float, float]:
     """
     Forces Python's full generation-2 garbage collector and Linux glibc (`mallopt` + `malloc_trim`)
@@ -695,6 +716,7 @@ GAME_QUERY_REGEX = get_pattern("game_query")
 RECENCY_INTENT_REGEX = get_pattern("recency_intent")
 
 USER_CORRECTION_PATTERN = get_pattern("user_correction")
+RECHECK_REQUEST_PATTERN = get_pattern("recheck_or_verify")
 
 WEB_SEARCH_INTENT_PATTERN = get_pattern("web_search_intent")
 PURE_DATETIME_PATTERN = re.compile(

@@ -482,8 +482,29 @@ async def query_ai_chat(
             "ห้ามสลับชุดกลับไปตามภาพจำเดิมของตัวละคร และห้ามเดาจำนวนช่องเอง (เช่น ห้ามเรียกว่าการ์ตูน 4 ช่องหากภาพมี 3 ช่อง)"
         )
 
-    is_coding_prelim = (norm_mode == "code") or (dec_route == "code" and dec_conf >= 0.70)
-    if is_coding_prelim and not is_button_followup:
+    is_image_recheck = bool(plan.get("is_image_recheck"))
+    is_artifact_recheck = bool(plan.get("is_artifact_recheck"))
+    is_document_table_ctx = bool("[ImageTriage: type=document_table" in (prompt or ""))
+    if is_image_recheck:
+        volatile_ctx_lines.append(
+            "- โหมดตรวจทานข้อมูลจากภาพซ้ำ (Image Re-Verification): ใช้ผลจาก `=== Fresh High-Res Image Re-Verification Audit ===` ที่เพิ่งตรวจจากภาพต้นฉบับจริงเป็นหลัก "
+            "ยอมรับความคลาดเคลื่อนสั้นๆ อย่างเป็นธรรมชาติในสไตล์ยูกิโนะ (ใช้ 'ขอโทษด้วยนะคะ' ห้ามใช้คำแข็งทื่ออย่าง 'ขออภัยค่ะ' หรือ 'ตามที่คุณทักท้วง') "
+            "แจ้งผลตรวจทานทุกแถวอย่างชัดเจน (ระบุแถวที่พบผิดเพิ่มเติมหากมี หรือยืนยันว่าแถวอื่นถูกต้องตรงกับภาพทั้งหมดแล้ว) "
+            "พร้อมส่งชุดข้อมูลฉบับแก้ไขที่สมบูรณ์พร้อมใช้งานทันที — ห้ามเขียนหัวข้อ 'วิธีแก้' หรือสั่งให้ผู้ใช้อัปเดตค่าเอง"
+        )
+    elif is_artifact_recheck:
+        volatile_ctx_lines.append(
+            "- โหมดตรวจทานไฟล์/ข้อมูลล่าสุดซ้ำ (Artifact Re-Verification): ตรวจสอบเนื้อหาจากไฟล์หรือบริบทที่แนบไว้ล่าสุดอย่างละเอียดทีละบรรทัด/ทีละจุด "
+            "ยอมรับความคลาดเคลื่อนสั้นๆ อย่างเป็นธรรมชาติในสไตล์ยูกิโนะ (ใช้ 'ขอโทษด้วยนะคะ' ห้ามใช้ 'ขออภัยค่ะ' หรือ 'ตามที่คุณทักท้วง') "
+            "ระบุจุดผิดพลาดเพิ่มเติมที่พบทั้งหมดให้ครบ (หรือยืนยันชัดเจนว่าส่วนที่เหลือถูกต้องแล้ว) พร้อมส่งผลลัพธ์ที่ตรวจสอบครบแล้วทันที"
+        )
+    elif is_document_table_ctx:
+        volatile_ctx_lines.append(
+            "- กฎความแม่นยำของตาราง/เอกสาร (Document Table OCR): คัดลอกตัวเลข รหัส และข้อความทุกแถวให้ตรงกับ `=== Vision Analysis & OCR ===` แบบตัวต่อตัว ห้ามสลับตัวเลขหรือเดาค่าจากแถวข้างเคียง"
+        )
+
+    is_coding_prelim = (norm_mode == "code") or (dec_route == "code" and dec_conf >= 0.70 and not is_image_recheck and not is_document_table_ctx)
+    if is_coding_prelim and not is_button_followup and not is_image_recheck and not is_document_table_ctx:
         is_complex_coding_case = bool(
             has_fresh_attachment
             or len(raw_user_query) >= 1200
@@ -535,7 +556,7 @@ async def query_ai_chat(
     is_compound = (dec_route == "compound" and dec_conf >= 0.55)
 
     # Auto-provision a lightweight ToolExecutionContext if none passed so voice/slash callers gain tools too
-    is_coding = (norm_mode == "code") or (dec_route == "code" and dec_conf >= 0.70)
+    is_coding = (norm_mode == "code") or (dec_route == "code" and dec_conf >= 0.70 and not is_image_recheck and not is_document_table_ctx)
     is_voice_mode = (
         (norm_mode == "voice")
         or ("ห้องเสียง" in system_prompt)
@@ -624,7 +645,11 @@ async def query_ai_chat(
     # Use search's OWN confidence (`dec_search_conf`) rather than `route_confidence`!
     # Bare scraped social links/images have no user question — never auto-search unless Decision-1
     # explicitly requested search with high confidence (>= 0.75).
-    if is_bare_scraped_media and not is_user_correction:
+    if is_image_recheck or is_artifact_recheck:
+        should_run_web_search = False
+    elif is_document_table_ctx and not is_user_correction:
+        should_run_web_search = bool(dec_needs_search is True and dec_search_conf >= 0.85)
+    elif is_bare_scraped_media and not is_user_correction:
         should_run_web_search = bool(dec_needs_search is True and dec_search_conf >= 0.75)
     elif dec_needs_search is not None and dec_search_conf >= 0.65:
         should_run_web_search = bool(dec_needs_search or is_user_correction)
@@ -650,7 +675,7 @@ async def query_ai_chat(
                 working_prompt = f"{working_prompt}\n\n{search_block}"
                 did_search = True
 
-    if is_user_correction:
+    if is_user_correction and not is_image_recheck and not is_artifact_recheck:
         arbitrator_verdict_note = ""
         if channel_id is not None and "<untrusted_web_search_results" in working_prompt:
             prev_assistant_turn = ""
@@ -738,6 +763,9 @@ async def query_ai_chat(
         or is_user_correction
         or is_factual_domain
         or is_japanese_or_social_media
+        or is_image_recheck
+        or is_document_table_ctx
+        or is_artifact_recheck
         or (complexity_score is not None and complexity_score >= 1.55 and complexity_conf >= 0.60)
         or (bool(active_topic) and not is_voice_mode)
     )
@@ -933,7 +961,9 @@ async def query_ai_chat(
         # PATH B: Compound Multi-Intent / Native Function-Calling / Search / Fact-Check / Manga & Social Media
         if prefer_high_knowledge_llm and not is_coding:
             target_temp = (
-                0.2
+                0.15
+                if (is_image_recheck or is_document_table_ctx or is_artifact_recheck)
+                else 0.2
                 if (did_search or is_user_correction or is_compound)
                 else (0.30 if is_japanese_or_social_media else temperature)
             )
@@ -948,6 +978,9 @@ async def query_ai_chat(
                     not is_voice_mode
                     and (
                         is_compound
+                        or is_image_recheck
+                        or is_document_table_ctx
+                        or is_artifact_recheck
                         or (complexity_score is not None and complexity_score >= 1.95 and complexity_conf >= 0.60)
                     )
                 )

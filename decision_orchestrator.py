@@ -531,6 +531,15 @@ async def orchestrate_message_with_decision_1(
                 "previous response (even politely or subtly). Answer NO for new questions, follow-ups, or normal conversation."
             ),
         },
+        "wants_recheck_or_audit": {
+            "type": "noul",
+            "instructions": (
+                "Answer YES if the user is asking the assistant to double-check, re-verify, audit, or check "
+                "whether anything else is wrong, missing, or misread in a previously provided image, table, "
+                "document, code snippet, list, or earlier answer. "
+                "Answer NO for brand-new standalone questions, greetings, or normal follow-up questions."
+            ),
+        },
         "references_prior_conversation": {
             "type": "noul",
             "instructions": (
@@ -607,6 +616,7 @@ async def orchestrate_message_with_decision_1(
         comp_ans = answers.get("complexity") or {}
         inj_ans = answers.get("is_prompt_injection") or {}
         corr_ans = answers.get("is_user_correction") or {}
+        recheck_ans = answers.get("wants_recheck_or_audit") or {}
         ref_prior_ans = answers.get("references_prior_conversation") or {}
         fact_ans = answers.get("has_durable_user_fact") or {}
         interest_ans = answers.get("has_interest_topic") or {}
@@ -653,6 +663,10 @@ async def orchestrate_message_with_decision_1(
         correction_prob = float(corr_ans.get("noul") or 0.0)
         correction_conf = float(corr_ans.get("confidence") or max(correction_prob, 1.0 - correction_prob))
         is_correction = correction_prob >= 0.72
+
+        recheck_prob = float(recheck_ans.get("noul") or 0.0)
+        recheck_conf = float(recheck_ans.get("confidence") or max(recheck_prob, 1.0 - recheck_prob))
+        wants_recheck = recheck_prob >= 0.70
 
         ref_prior_prob = float(ref_prior_ans.get("noul") or 0.0)
         references_prior = ref_prior_prob >= 0.55
@@ -722,6 +736,9 @@ async def orchestrate_message_with_decision_1(
             "is_user_correction": is_correction,
             "correction_prob": correction_prob,
             "correction_confidence": correction_conf,
+            "wants_recheck_or_audit": wants_recheck,
+            "recheck_prob": recheck_prob,
+            "recheck_confidence": recheck_conf,
             "references_prior_conversation": references_prior,
             "references_prior_prob": ref_prior_prob,
             "has_durable_user_fact": has_durable_fact,

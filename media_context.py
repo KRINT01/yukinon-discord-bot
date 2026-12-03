@@ -16,6 +16,8 @@ from config import (
     YOUTUBE_PROXY_URL,
     GROQ_API_KEY,
     GEMINI_API_KEY,
+    GEMINI_CODE_FLASH_MODEL,
+    GEMINI_SEARCH_MODEL,
     GEMINI_FALLBACK_MODEL,
     GEMINI_PREVIEW_MODEL,
     CF_ACCOUNT_ID,
@@ -30,6 +32,9 @@ from config import (
     URL_REGEX,
     STACK_TRACE_SIGNATURE_REGEX,
     channel_last_attachment,
+    USER_CORRECTION_PATTERN,
+    RECHECK_REQUEST_PATTERN,
+    get_latest_channel_attachment_meta,
     state,
     clean_url,
     api_log,
@@ -1630,11 +1635,14 @@ async def _search_tracemoe_async(raw_bytes: bytes, mime_type: str) -> str:
     return ""
 
 
-def _compress_image_for_vision_ocr_sync(raw_bytes: bytes, max_dim: int = 1280, quality: int = 90) -> tuple[str, str, bool]:
+def _compress_image_for_vision_ocr_sync(
+    raw_bytes: bytes, max_dim: int = 1280, quality: int = 90, high_sharpness: bool = False
+) -> tuple[str, str, bool]:
     from PIL import Image, ImageStat
     img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
     try:
-        img.thumbnail((max_dim, max_dim), Image.Resampling.BILINEAR)
+        resampler = Image.Resampling.LANCZOS if high_sharpness else Image.Resampling.BILINEAR
+        img.thumbnail((max_dim, max_dim), resampler)
 
         buf = io.BytesIO()
         img.save(buf, format="JPEG", quality=quality)
@@ -1708,10 +1716,13 @@ def _build_tailored_single_image_ocr_prompt(
     if triage_type == "document_table":
         return (
             f"{context_header}"
-            "Analyze this document, form, invoice, slide, or table screenshot accurately:\n"
-            "1. [Document Overview]: Identify the document type, title, dates, and issuing organization if visible.\n"
-            "2. [Verbatim Text & Structured Data]: Transcribe ALL visible headings, body text, form fields, key-value pairs, "
-            "and table rows/numbers verbatim (pay close attention to Thai tone marks, vowels, and exact digits).\n"
+            "Analyze this document, form, invoice, spreadsheet, slide, or table screenshot with extreme digit & text precision:\n"
+            "1. [Document Overview]: Identify the document/table type, column headers, dates, and issuing organization if visible.\n"
+            "2. [Row-by-Row Verbatim Data & Exact Digits]: Transcribe ALL visible table rows in exact top-to-bottom order, numbering every row explicitly (`Row 1:`, `Row 2:`, ...).\n"
+            "   - [CRITICAL DIGIT ACCURACY]: Read EVERY digit of numeric IDs, account/registration codes, amounts, and dates independently character-by-character from the pixels — "
+            "NEVER assume neighboring rows share the same leading digits/prefix (carefully distinguish `5` vs `6` vs `7` vs `8` vs `9` vs `0` vs `3`).\n"
+            "   - If the Context Note above requests a specific column (e.g. registration/account/ID column), list EVERY row of that requested column cleanly and verbatim first, then include remaining visible columns.\n"
+            "   - Pay close attention to Thai tone marks, vowels, and exact decimal points.\n"
             "Do NOT fabricate unreadable fields and do NOT output any `[WEB_VERIFY_QUERY]` tag."
         )
 
@@ -2536,6 +2547,103 @@ async def inspect_image_details_deep_async(
     return (vis_out or "").strip()
 
 
+def resolve_recent_artifact_recheck_target(
+    clean_prompt: str,
+    decision_plan: dict | None,
+    channel_id: int | None,
+    ttl_sec: int = 1800,
+) -> tuple[str, dict | None]:
+    """
+    Decision-1-first, artifact-aware re-check/audit resolver:
+      - Primary signal: `gemini-decision-1`'s `wants_recheck_or_audit` / `is_user_correction`.
+      - Outage-only fallback: shared `RECHECK_REQUEST_PATTERN` / `USER_CORRECTION_PATTERN`
+        from `intent_lexicon.py` (live-editable via `!lexicon`).
+      - Dispatches strictly on the channel's newest cached attachment:
+        * `("image", meta)`      -> newest upload is an image (triggers Vision pixel audit)
+        * `("attachment", meta)` -> newest upload is code/PDF/doc (skips Vision OCR)
+        * `("", None)`           -> no audit requested or no recent attachment
+    """
+    if not clean_prompt or channel_id is None:
+        return "", None
+    plan = decision_plan if isinstance(decision_plan, dict) else None
+    if plan is not None and "wants_recheck_or_audit" in plan:
+        wants_audit = bool(plan.get("wants_recheck_or_audit") and float(plan.get("recheck_prob") or 0.0) >= 0.70)
+        is_corr = bool(plan.get("is_user_correction") and float(plan.get("correction_prob") or 0.0) >= 0.70)
+        is_recheck_cue = wants_audit or is_corr
+        if (
+            is_recheck_cue
+            and not is_corr
+            and plan.get("references_prior_conversation") is False
+            and float(plan.get("references_prior_prob") or 0.0) <= 0.20
+        ):
+            is_recheck_cue = False
+    else:
+        is_recheck_cue = bool(
+            RECHECK_REQUEST_PATTERN.search(clean_prompt)
+            or USER_CORRECTION_PATTERN.search(clean_prompt)
+        )
+    if not is_recheck_cue:
+        return "", None
+    recent_meta = get_latest_channel_attachment_meta(channel_id, ttl_sec=ttl_sec)
+    if not recent_meta:
+        return "", None
+    if recent_meta.get("has_image") and recent_meta.get("msg_id"):
+        return "image", recent_meta
+    return "attachment", recent_meta
+
+
+async def recheck_image_ocr_verification_async(
+    images_list: list[tuple[bytes, str]],
+    user_query: str,
+    prev_reply: str = "",
+    prev_ocr_ctx: str = "",
+) -> str:
+    """
+    High-sharpness (`2048px`, LANCZOS, `LOW` thinking) Vision re-audit triggered when
+    the user points out a misread value or asks to double-check a recently uploaded image.
+    """
+    if not images_list:
+        return ""
+    audit_prompt = (
+        "Perform a strict, pixel-level VERIFICATION AUDIT of this image because the user reported a possible OCR error or asked to double-check every extracted value.\n"
+        f"User Feedback / Request: {(user_query or '')[:500]}\n\n"
+        + (f"Previous Bot Output to Audit Against the Image Pixels:\n{prev_reply[:2400]}\n\n" if prev_reply else "")        + (f"Earlier OCR Context:\n{prev_ocr_ctx[:1500]}\n\n" if prev_ocr_ctx else "")        + "AUDIT INSTRUCTIONS (CRITICAL):\n"        "1. Re-read EVERY SINGLE row/entry directly from the image pixels from Row 1 to the final row, independently digit-by-digit and character-by-character.\n"        "   - NEVER copy values blindly from the Previous Bot Output and NEVER assume adjacent rows share the same leading digits/prefix (double-check `5` vs `6` vs `7` vs `8` vs `3` vs `0`).\n"        "2. Compare EVERY verified row against the Previous Bot Output:\n"        "   - List EVERY discrepancy found (both any item the user pointed out AND any OTHER row that differs from the pixels, formatted as `Row N: previous=<old> -> actual=<verified>`).\n"        "   - If no additional errors exist beyond what is already fixed, explicitly state `No other discrepancies found across all N rows.`\n"        "3. Output the complete, 100% verified row-by-row list (`Row 1: ...`, `Row 2: ...`) directly from the image pixels."    )
+    preferred_audit_models = [m for m in (GEMINI_CODE_FLASH_MODEL, GEMINI_PREVIEW_MODEL, GEMINI_SEARCH_MODEL) if m] or None
+    raw_b, fname = images_list[0]
+    try:
+        b64_img, mime_type, _ = await asyncio.to_thread(
+            _compress_image_for_vision_ocr_sync, raw_b, 2048, 94, True
+        )
+    except Exception:
+        return ""
+    vis_out = ""
+    if GEMINI_API_KEY:
+        vis_out = await _call_gemini_single_image_vision(
+            audit_prompt,
+            mime_type,
+            b64_img,
+            purpose="Image OCR Re-Check Audit",
+            thinking_level="LOW",
+            preferred_models=preferred_audit_models,
+            max_models=3,
+        )
+    if not vis_out and GEMINI_API_KEY and not _is_google_ai_studio_congested():
+        vis_out = await call_gemma_ai_studio_vision(
+            audit_prompt, mime_type, b64_img, timeout_sec=14, purpose="Image OCR Re-Check AI Studio"
+        )
+    if not vis_out:
+        vis_out = await call_cloudflare_vision_chat(
+            audit_prompt, mime_type, b64_img, max_tokens=3072, purpose="Image OCR Re-Check CF", enable_thinking=True
+        )
+    if not vis_out and GROQ_API_KEY:
+        vis_out = await call_groq_vision_chat(
+            audit_prompt, mime_type, b64_img, max_tokens=3072, timeout_sec=22, purpose="Image OCR Re-Check Groq"
+        )
+    b64_img = ""
+    release_unused_memory()
+    return (vis_out or "").strip()
+
+
 async def extract_image_via_transient_ocr(
     raw_bytes: bytes,
     filename: str,
@@ -2637,10 +2745,29 @@ async def extract_image_via_transient_ocr(
 
     # Tier 1: Google AI Studio Gemini Flash-Lite (`gemini-3.5-flash-lite` -> `3.1-flash-lite` -> `3-flash-preview`)
     # Fastest (~1.5-2.5s) and strongest Google Lens–grade real-world/model-kit/anime entity recognition!
+    # High-sharpness 2048px LANCZOS re-encode for wide spreadsheets/tables so small digits stay crisp
+    if triage_type == "document_table" and raw_bytes:
+        try:
+            b64_img, mime_type, _ = await asyncio.to_thread(
+                _compress_image_for_vision_ocr_sync, raw_bytes, 2048, 94, True
+            )
+        except Exception:
+            pass
+
     if GEMINI_API_KEY:
-        single_thinking_level = "LOW" if (not skip_triage and triage_type in ("manga_comic", "anime_fanart", "")) else "MINIMAL"
+        single_thinking_level = "LOW" if (not skip_triage and triage_type in ("manga_comic", "anime_fanart", "document_table", "")) else "MINIMAL"
+        tier1_preferred_models = (
+            [m for m in (GEMINI_CODE_FLASH_MODEL, GEMINI_PREVIEW_MODEL, GEMINI_SEARCH_MODEL) if m] or None
+            if triage_type == "document_table"
+            else None
+        )
         vision_result = await _call_gemini_single_image_vision(
-            ocr_prompt, mime_type, b64_img, purpose="Image OCR Tier 1 Gemini", thinking_level=single_thinking_level
+            ocr_prompt,
+            mime_type,
+            b64_img,
+            purpose="Image OCR Tier 1 Gemini",
+            thinking_level=single_thinking_level,
+            preferred_models=tier1_preferred_models,
         )
         if vision_result:
             used_gemini_tier1 = True
@@ -3115,10 +3242,14 @@ async def extract_all_context(
             if target_attachments
             else (embed_filenames or ["embed_context"])
         )
+        _m_triage_type = re.search(r"\[ImageTriage:\s*type=([a-z_]+)", joined_context, re.IGNORECASE)
         channel_last_attachment[message.channel.id].append({
             "filenames": att_names,
             "content": joined_context[:50000],
             "is_code": has_code_file,
+            "has_image": bool(processed_image_count > 0),
+            "image_type": (_m_triage_type.group(1).lower() if _m_triage_type else ""),
+            "msg_id": int(getattr(message, "id", 0) or 0),
             "timestamp": time.time(),
         })
     return joined_context, " ".join(voice_clip_transcripts).strip()

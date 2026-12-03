@@ -76,6 +76,8 @@ from config import (
     api_log,
     get_http_session,
     release_unused_memory,
+    load_temp_image_cache,
+    save_temp_image_cache,
     prune_stale_attachments,
     close_http_session,
 )
@@ -122,6 +124,8 @@ from media_context import (
     resolve_referenced_message,
     get_batch_ocr_encode_params,
     encode_ocr_and_decision_thumb_sync,
+    resolve_recent_artifact_recheck_target,
+    recheck_image_ocr_verification_async,
 )
 from image_engine import (
     _send_or_reply,
@@ -308,6 +312,66 @@ def _format_uptime(seconds: int) -> str:
     if hours > 0:
         return f"{hours}h {mins}m {secs}s"
     return f"{mins}m {secs}s"
+
+
+async def _maybe_recheck_recent_channel_artifact(
+    message: discord.Message,
+    clean_prompt: str,
+    decision_plan: dict | None,
+) -> tuple[str, str, dict | None]:
+    """
+    Delegates re-check intent & newest-artifact routing to `resolve_recent_artifact_recheck_target()`
+    (Decision-1 first, live-editable `intent_lexicon` fallback on outages).
+    Reloads original image bytes for high-res pixel audit only when the newest artifact is an image.
+    """
+    if not clean_prompt or not getattr(message, "channel", None):
+        return "", "", None
+    kind, recent_meta = resolve_recent_artifact_recheck_target(
+        clean_prompt, decision_plan, message.channel.id, ttl_sec=1800
+    )
+    if not kind or not recent_meta:
+        return "", "", None
+    if kind != "image":
+        return "attachment", "", recent_meta
+    last_msg_id = int(recent_meta.get("msg_id") or 0)
+    if not last_msg_id:
+        return "attachment", "", recent_meta
+    imgs_list: list[tuple[bytes, str]] = []
+    cached = await asyncio.to_thread(load_temp_image_cache, last_msg_id)
+    if cached and cached[0]:
+        imgs_list = list(cached[0])
+    else:
+        try:
+            src_msg = await message.channel.fetch_message(last_msg_id)
+            for att in (src_msg.attachments or []):
+                if att.filename.lower().endswith(IMAGE_EXTENSIONS) and att.size <= 10 * 1024 * 1024:
+                    raw_b = await att.read()
+                    if raw_b:
+                        imgs_list.append((raw_b, att.filename))
+                        break
+            if imgs_list:
+                await asyncio.to_thread(save_temp_image_cache, last_msg_id, [(b, fn, "") for b, fn in imgs_list], [])
+        except Exception as e:
+            api_log(f"ArtifactRecheck -> fetch_message({last_msg_id}) skipped ({type(e).__name__})")
+    if not imgs_list:
+        return "attachment", "", recent_meta
+    prev_reply = ""
+    for hist_m in reversed(list(channel_memory.get(message.channel.id) or ())):
+        if hist_m.get("role") == "assistant" and hist_m.get("content"):
+            prev_reply = str(hist_m["content"])
+            break
+    audit_out = await recheck_image_ocr_verification_async(
+        imgs_list,
+        user_query=clean_prompt,
+        prev_reply=prev_reply,
+        prev_ocr_ctx=str(recent_meta.get("content") or ""),
+    )
+    if not audit_out:
+        return "attachment", "", recent_meta
+    img_t = str(recent_meta.get("image_type") or "document_table")
+    triage_tag = f"[ImageTriage: type={img_t} | conf=0.95 | has_japanese_dialogue=False]"
+    api_log(f"ArtifactRecheck -> re-verified image msg={last_msg_id} (type={img_t}) from original pixels")
+    return "image", f"=== Fresh High-Res Image Re-Verification Audit (Ground Truth) ===\n{triage_tag}\n{audit_out}", recent_meta
 
 
 async def _preload_image_attachments_and_thumb(
@@ -1337,13 +1401,56 @@ async def on_message(message: discord.Message):
                 decision_plan["needs_tool_use"] = True
                 decision_plan["tool_confidence"] = max(float(decision_plan.get("tool_confidence") or 0.0), 0.92)
 
+        is_image_recheck_turn = False
+        is_artifact_recheck_turn = False
+        recheck_artifact_is_code = False
+        if (
+            not extracted_ctx
+            and not has_image_att
+            and not has_code_att
+            and not has_doc_att
+            and not has_embedded_media_or_link
+            and clean_prompt
+        ):
+            recheck_kind, recheck_ctx, _recheck_meta = await _maybe_recheck_recent_channel_artifact(
+                message, clean_prompt, decision_plan
+            )
+            if recheck_kind == "image" and recheck_ctx:
+                extracted_ctx = recheck_ctx
+                is_image_recheck_turn = True
+                is_artifact_recheck_turn = True
+                decision_plan = dict(decision_plan or {})
+                decision_plan["is_image_recheck"] = True
+                decision_plan["is_artifact_recheck"] = True
+                decision_plan["needs_web_search"] = False
+                decision_plan["search_confidence"] = 0.99
+                decision_plan["needs_tool_use"] = False
+                decision_plan["tool_confidence"] = 0.95
+                decision_plan["attach_buttons"] = False
+                decision_plan["buttons_confidence"] = 0.95
+            elif recheck_kind == "attachment":
+                is_artifact_recheck_turn = True
+                recheck_artifact_is_code = bool((_recheck_meta or {}).get("is_code"))
+                decision_plan = dict(decision_plan or {})
+                decision_plan["is_artifact_recheck"] = True
+                decision_plan["needs_web_search"] = False
+                decision_plan["search_confidence"] = 0.99
+                if not recheck_artifact_is_code:
+                    decision_plan["attach_buttons"] = False
+                    decision_plan["buttons_confidence"] = 0.95
+
         has_hard_code_evidence = bool(
             has_code_att
             or "```" in (clean_prompt or "")
             or STACK_TRACE_SIGNATURE_REGEX.search(clean_prompt or "")
             or STACK_TRACE_SIGNATURE_REGEX.search(extracted_ctx or "")
         )
-        if dec_route == "code" and dec_conf >= 0.72:
+        is_document_table_turn = bool("[ImageTriage: type=document_table" in (extracted_ctx or ""))
+        if (is_document_table_turn or is_image_recheck_turn or (is_artifact_recheck_turn and not recheck_artifact_is_code)) and not has_hard_code_evidence:
+            # Spreadsheet/document OCR & image re-verification stay in Yukino's natural general mode
+            # (prevents Groq Code / gpt-oss-120b 'Root Cause + วิธีแก้' bug-report templates on tables!)
+            use_coder = False
+        elif dec_route == "code" and dec_conf >= 0.72:
             use_coder = True
         elif dec_route == "compound":
             use_coder = False

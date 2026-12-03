@@ -433,9 +433,20 @@ def should_attach_interactive_view(
     if extracted_ctx and extracted_ctx.strip() and not valid_ctx and not did_search:
         return False
 
+    if decision_plan and (decision_plan.get("is_image_recheck") or (decision_plan.get("is_artifact_recheck") and not use_coder)):
+        return False
+    if (
+        decision_plan
+        and decision_plan.get("is_user_correction")
+        and float(decision_plan.get("correction_prob") or 0.0) >= 0.72
+        and not valid_ctx
+        and not use_coder
+    ):
+        return False
+
     if use_coder:
         return True
-    if valid_ctx or did_search:
+    if valid_ctx:
         return True
 
     # Gate on attach_buttons' OWN confidence (`buttons_confidence`) only when `attach_buttons` is actually present
@@ -448,7 +459,7 @@ def should_attach_interactive_view(
         if btn_conf >= 0.65:
             return bool(decision_plan.get("attach_buttons"))
 
-    if _SUBSTANTIVE_REQUEST_REGEX.search(user_request or ""):
+    if did_search or _SUBSTANTIVE_REQUEST_REGEX.search(user_request or ""):
         return True
     return False
 
@@ -1270,6 +1281,8 @@ def build_contextual_suggestion_view(
     # Physical product / scale model kit / collectible photo -> dedicated product domain (never manga buttons!)
     if triage_type == "real_world_product" and triage_conf >= 0.65:
         domain = "product"
+    elif triage_type == "document_table" and triage_conf >= 0.65:
+        domain = "document"
     elif dec_domain in ("document", "social_art", "game", "news"):
         domain = dec_domain
     elif any(
@@ -1335,6 +1348,8 @@ def build_contextual_suggestion_view(
             )
         )
     )
+    if triage_type in ("document_table", "code_or_error"):
+        has_visual_image = False
 
     # Phase 4-5: Prefer Decision-1 dynamic top-K button ranking when calibrated `button_scores` are available
     dynamic_specs = _select_dynamic_button_specs(

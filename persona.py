@@ -646,9 +646,17 @@ def _sanitize_prose_segment(
         s,
     )
     s = re.sub(r"[😊😄😁🥰🙈🙉🙊😢😭😔😞✅❌👉🔍]+", "", s)
+    # Replace stiff customer-service apologies with Yukino's natural phrasing
+    s = re.sub(r"ขออภัย(?:อย่างยิ่ง|เป็นอย่างสูง)?(?:ด้วย)?(?:นะคะ|ค่ะ)", "ขอโทษด้วยนะคะ", s)
+    s = re.sub(r"ขออภัย(ในความไม่สะดวก|ที่|ใน)", r"ขอโทษ\1", s)
     if is_owner_context:
         s = re.sub(r"ของคุณเอง", "ของนายเอง", s)
         s = re.sub(r"ถ้าคุณ(ชอบ|ต้องการ|สนใจ|อยาก)", r"ถ้านาย\1", s)
+        s = re.sub(
+            r"(ตามที่|ที่|สำหรับ|ให้|ของ)คุณ(?=(?:ทักท้วง|บอก|แจ้ง|ส่ง|ขอ|ถาม|พิมพ์|แนบ|ระบุ|ต้องการ|อยาก|ใช้|เอาไว้|เมื่อครู่|เมื่อกี้))",
+            r"\1นาย",
+            s,
+        )
     s = re.sub(r"(?:^|\n)\s*\*\*\s*สรุป\s*:\*\*\s*", "\n\n", s)
     # Collapse consecutive spaces inside prose lines without touching indentation or newlines
     s = re.sub(r"(?<=[^\n ]) {2,}", " ", s)
