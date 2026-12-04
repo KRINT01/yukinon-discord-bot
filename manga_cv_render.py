@@ -2438,24 +2438,76 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
 
     sg = base_gray[wy1:wy2, wx1:wx2]
     s_bgr = img_bgr[wy1:wy2, wx1:wx2]
+    wh_w, ww_w = sg.shape
     non_chroma = _build_true_chroma_art_shield_cv2(s_bgr, chroma_thresh=30, is_dark=False)
 
     w_seed = np.where(sg >= 228, np.uint8(255), np.uint8(0))
     w_zone = _fast_dilate_mask_cv2(w_seed, kernel_half=5)
-    ink_m = np.where(sg < 232, np.uint8(255), np.uint8(0))
-    ink_dil = _fast_dilate_mask_cv2(ink_m, kernel_half=3)
 
-    erase_bool = (ink_dil > 0) & (w_zone > 0) & (non_chroma > 0)
+    # Rim / border shield: protect curved bubble borders & panel frames from white-on-white erasure
+    rim_shield_c3 = np.zeros_like(sg)
+    glyph_only_c3 = np.zeros_like(sg)
+    max_stroke_dim_c3 = max(85, int(max(width, height) * 0.095))
+    dark_struct_c3 = np.where((sg < 180) & (non_chroma > 0), np.uint8(255), np.uint8(0))
+    rn_cc, r_lbls, r_st, _ = cv2.connectedComponentsWithStats(dark_struct_c3, connectivity=8)
+    for rk in range(1, rn_cc):
+        dgx = int(r_st[rk, cv2.CC_STAT_LEFT])
+        dgy = int(r_st[rk, cv2.CC_STAT_TOP])
+        dgw = int(r_st[rk, cv2.CC_STAT_WIDTH])
+        dgh = int(r_st[rk, cv2.CC_STAT_HEIGHT])
+        dga = int(r_st[rk, cv2.CC_STAT_AREA])
+        touches_edge = (dgx <= 1 or dgy <= 1 or (dgx + dgw) >= (ww_w - 1) or (dgy + dgh) >= (wh_w - 1))
+        fill_r = dga / float(max(1, dgw * dgh))
+        is_thin_rim = (dgw >= int(bw * 0.62) or dgh >= int(bh * 0.62)) and fill_r < 0.28
+        if touches_edge or dgw > max_stroke_dim_c3 or dgh > max_stroke_dim_c3 or is_thin_rim:
+            rim_shield_c3[r_lbls == rk] = 255
+        else:
+            gcx, gcy = dgx + dgw * 0.5, dgy + dgh * 0.5
+            comp_m = (r_lbls == rk)
+            if (
+                (raw_x1 - wx1 - 2) <= gcx <= (raw_x2 - wx1 + 2)
+                and (raw_y1 - wy1 - 2) <= gcy <= (raw_y2 - wy1 + 2)
+                and np.any(w_zone[comp_m] > 0)
+            ):
+                glyph_only_c3[comp_m] = 255
+    has_rim_c3 = bool(np.any(rim_shield_c3))
+    if has_rim_c3:
+        rim_shield_c3 = cv2.dilate(rim_shield_c3, _CV2_K5, iterations=1)
+
+    if np.any(glyph_only_c3):
+        ink_dil = _fast_dilate_mask_cv2(glyph_only_c3, kernel_half=3)
+        erase_bool = (ink_dil > 0) & (non_chroma > 0) & (rim_shield_c3 == 0)
+    else:
+        ink_m = np.where(sg < 232, np.uint8(255), np.uint8(0))
+        ink_dil = _fast_dilate_mask_cv2(ink_m, kernel_half=3)
+        erase_bool = (ink_dil > 0) & (w_zone > 0) & (non_chroma > 0) & (rim_shield_c3 == 0)
     if not np.any(erase_bool):
         return _fallback_case4()
 
     bg_bgr = _sample_light_bg_bgr_cv2(img_bgr, base_gray, raw_x1, raw_y1, raw_x2, raw_y2)
     s_bgr[erase_bool] = bg_bgr
     stroke_rgb = (bg_bgr[2], bg_bgr[1], bg_bgr[0])
-    # v25: If LLM box_2d spilled past the rim of a small/medium white oval (white_ratio < 0.72),
-    # snap text placement to the largest inscribed rect of the actual cleaned white oval!
+    # Snap text placement strictly inside the rim-bounded cleaned interior cavity (even if box_2d drifted!)
     tx1, ty1, tx2, ty2 = raw_x1, raw_y1, raw_x2, raw_y2
-    if white_ratio < 0.72:
+    if has_rim_c3:
+        w_clean = np.where(((w_seed > 0) | erase_bool) & (rim_shield_c3 == 0), np.uint8(255), np.uint8(0))
+        n_wl, w_lbls, _, _ = cv2.connectedComponentsWithStats(w_clean, connectivity=4)
+        best_wl, best_ov = 0, 0
+        for wl in range(1, n_wl):
+            ov_wl = int(np.count_nonzero((w_lbls == wl) & erase_bool))
+            if ov_wl > best_ov:
+                best_ov = ov_wl
+                best_wl = wl
+        if best_wl > 0:
+            cav = np.where(w_lbls == best_wl, np.uint8(255), np.uint8(0))
+            cav_in = cv2.erode(cav, _CV2_K3, iterations=1)
+            inscribed_c3 = _largest_inscribed_rect_in_mask_cv2(cav_in if np.any(cav_in) else cav)
+            if inscribed_c3 is not None:
+                ix1, iy1, ix2, iy2 = inscribed_c3
+                if (ix2 - ix1) >= max(16, int(bw * 0.42)) and (iy2 - iy1) >= max(16, int(bh * 0.42)):
+                    tx1, ty1 = wx1 + ix1 + 2, wy1 + iy1 + 2
+                    tx2, ty2 = wx1 + ix2 - 2, wy1 + iy2 - 2
+    elif white_ratio < 0.72:
         w_clean = np.where((w_seed > 0) | erase_bool, np.uint8(255), np.uint8(0))
         w_filled = _fill_mask_holes_cv2(w_clean)
         w_in = cv2.erode(w_filled, _CV2_K3, iterations=1)
@@ -2524,6 +2576,7 @@ def _render_translated_manga_image_cv2_sync(
 
     prepared_renders: list[list] = []
     used_cv_ids: set[int] = set()
+    used_cv_styles: dict[int, tuple[tuple[int, int, int], tuple[int, int, int]]] = {}
     rendered_rects: list[tuple[int, int, int, int]] = []
     rendered_bubble_count = 0
 
@@ -2546,6 +2599,7 @@ def _render_translated_manga_image_cv2_sync(
         if not slots:
             continue
         used_cv_ids.add(bid)
+        used_cv_styles[bid] = (slots[0][4], slots[0][5])
         rendered_bubble_count += 1
         for slot in slots:
             prepared_renders.append(slot)
@@ -2599,6 +2653,7 @@ def _render_translated_manga_image_cv2_sync(
             )
             if slots:
                 used_cv_ids.add(snapped_cv_id)
+                used_cv_styles[snapped_cv_id] = (slots[0][4], slots[0][5])
                 rendered_bubble_count += 1
                 for slot in slots:
                     prepared_renders.append(slot)
@@ -2613,6 +2668,56 @@ def _render_translated_manga_image_cv2_sync(
                 is_dup = True
                 break
         if is_dup:
+            continue
+
+        # Split-lobe safety: if an unanchored box_2d falls inside an already-cleaned CV bubble
+        # (e.g. Gemma split a figure-8 double bubble into 2 entries), Pass 1 already erased its
+        # ink cleanly with 100% border preservation — place text inside the unused lobe directly!
+        split_lobe_placed = False
+        for cid in used_cv_ids:
+            c_obj_u = cv_map.get(cid)
+            if not c_obj_u or c_obj_u.get("is_outlined_text") or c_obj_u.get("is_ui_banner") or c_obj_u.get("is_pastel_label"):
+                continue
+            cx1_u, cy1_u, cx2_u, cy2_u = cv_boxes_px[cid]
+            ov_x_u = max(0, min(rx2, cx2_u) - max(rx1, cx1_u))
+            ov_y_u = max(0, min(ry2, cy2_u) - max(ry1, cy1_u))
+            if (ov_x_u * ov_y_u) / float(area_new) < 0.45:
+                continue
+            m_src_u = c_obj_u.get("mask_np")
+            if m_src_u is None and c_obj_u.get("mask_small") is not None:
+                m_src_u = np.array(c_obj_u["mask_small"], dtype=np.uint8)
+            cw_u, ch_u = cx2_u - cx1_u, cy2_u - cy1_u
+            if m_src_u is None or cw_u < 24 or ch_u < 24:
+                continue
+            m_full_u = np.where(cv2.resize(m_src_u, (cw_u, ch_u), interpolation=cv2.INTER_LINEAR) >= 128, np.uint8(255), np.uint8(0))
+            core_u = cv2.erode(m_full_u, _CV2_K5, iterations=1)
+            if not np.any(core_u):
+                core_u = m_full_u
+            # Subtract already-rendered sibling lobe rects (+4px gap) and intersect with the target lobe box
+            for ex1_r, ey1_r, ex2_r, ey2_r in rendered_rects:
+                sx1 = max(0, ex1_r - cx1_u - 4)
+                sy1 = max(0, ey1_r - cy1_u - 4)
+                sx2 = min(cw_u, ex2_r - cx1_u + 4)
+                sy2 = min(ch_u, ey2_r - cy1_u + 4)
+                if sx2 > sx1 and sy2 > sy1:
+                    core_u[sy1:sy2, sx1:sx2] = 0
+            lobe_mask = np.zeros_like(core_u)
+            bx1_l = max(0, rx1 - cx1_u - 12)
+            by1_l = max(0, ry1 - cy1_u - 12)
+            bx2_l = min(cw_u, rx2 - cx1_u + 12)
+            by2_l = min(ch_u, ry2 - cy1_u + 12)
+            if bx2_l > bx1_l and by2_l > by1_l:
+                lobe_mask[by1_l:by2_l, bx1_l:bx2_l] = core_u[by1_l:by2_l, bx1_l:bx2_l]
+                ins_u = _largest_inscribed_rect_in_mask_cv2(lobe_mask)
+                if ins_u is not None and (ins_u[2] - ins_u[0]) >= 24 and (ins_u[3] - ins_u[1]) >= 18:
+                    hb_u = (cx1_u + ins_u[0] + 2, cy1_u + ins_u[1] + 2, cx1_u + ins_u[2] - 2, cy1_u + ins_u[3] - 2)
+                    fg_u, stroke_u = used_cv_styles.get(cid, ((15, 15, 15), (255, 255, 255)))
+                    rendered_bubble_count += 1
+                    prepared_renders.append([hb_u[0], hb_u[1], hb_u[2], hb_u[3], fg_u, stroke_u, tr_txt, hb_u])
+                    rendered_rects.append(hb_u)
+                    split_lobe_placed = True
+                    break
+        if split_lobe_placed:
             continue
 
         cleaned_open = _clean_unmarked_open_bubble_and_measure_box_cv2(

@@ -181,5 +181,61 @@ class MangaCvExclamationAndThoughtCloudV33Tests(unittest.TestCase):
         self.assertGreaterEqual(detected[0]["glyph_count"], 5)
 
 
+@unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+class MangaCvCase3RimShieldAndSplitLobeTests(unittest.TestCase):
+    def test_case3_preserves_black_bubble_border_on_white_page_and_snaps_inside_cavity(self):
+        # Pure white page with a black-bordered oval speech bubble + interior glyphs
+        img_bgr = np.full((888, 1024, 3), 255, dtype=np.uint8)
+        cv2.ellipse(img_bgr, (88, 780), (60, 95), 0, 0, 360, (15, 15, 15), 3)
+        for gy in range(725, 835, 24):
+            cv2.rectangle(img_bgr, (68, gy), (82, gy + 14), (15, 15, 15), -1)
+            cv2.rectangle(img_bgr, (94, gy), (108, gy + 14), (15, 15, 15), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        # Simulate a left-drifted LLM box_2d covering the oval + its outer black border
+        res = mcr._clean_unmarked_open_bubble_and_measure_box_cv2(
+            img_bgr, base_gray, 10, 675, 155, 882, has_cv_bubbles=True
+        )
+        self.assertIsNotNone(res)
+        tx1, ty1, tx2, ty2, _, _, _ = res
+        # 1) Interior glyphs are erased to pure white
+        self.assertGreater(int(img_bgr[755, 75].mean()), 245)
+        # 2) Left & bottom black bubble border pixels remain completely intact!
+        self.assertLess(int(cv2.cvtColor(img_bgr[770:790, 22:36], cv2.COLOR_BGR2GRAY).min()), 60)
+        self.assertLess(int(cv2.cvtColor(img_bgr[868:882, 78:98], cv2.COLOR_BGR2GRAY).min()), 60)
+        # 3) Text box snapped inside the oval rim (tx1 > 30, not drifted to 10)
+        self.assertGreater(tx1, 30)
+        self.assertLess(tx2, 148)
+
+    def test_pass2_split_lobe_reuses_already_cleaned_cv_bubble_without_erasing_border(self):
+        # Connected figure-8 bubble on pure white page: upper-right lobe + lower-left lobe
+        img_bgr = np.full((888, 1024, 3), 255, dtype=np.uint8)
+        # Draw connected outer border & white interior
+        cv2.ellipse(img_bgr, (180, 670), (72, 130), 0, 0, 360, (15, 15, 15), -1)
+        cv2.ellipse(img_bgr, (88, 780), (60, 95), 0, 0, 360, (15, 15, 15), -1)
+        cv2.ellipse(img_bgr, (180, 670), (68, 126), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(img_bgr, (88, 780), (56, 91), 0, 0, 360, (255, 255, 255), -1)
+        for gy in range(600, 740, 26):
+            cv2.rectangle(img_bgr, (165, gy), (195, gy + 14), (15, 15, 15), -1)
+        for gy in range(730, 830, 26):
+            cv2.rectangle(img_bgr, (74, gy), (102, gy + 14), (15, 15, 15), -1)
+        ok, enc = cv2.imencode(".jpg", img_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        self.assertTrue(ok)
+        _, cv_bubbles = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), 1280, 90)
+        self.assertEqual(len(cv_bubbles), 1)
+        cv_bubbles[0]["bubble_id"] = 1
+        # Simulate Gemma splitting the 1 CV figure-8 bubble into 2 entries (#1 anchored + #2 via box_2d)
+        bubbles = [
+            {"bubble_id": 1, "translated_text": "เข้าใจแล้วสินะดีจังเลย"},
+            {"bubble_id": None, "box_2d": [765, 12, 992, 150], "translated_text": "เดี๋ยวไปซื้อกันนะ"},
+        ]
+        stats = {}
+        out_bytes = mcr._render_translated_manga_image_cv2_sync(enc.tobytes(), bubbles, cv_bubbles, render_stats=stats)
+        self.assertIsNotNone(out_bytes)
+        self.assertEqual(stats["rendered_bubbles"], 2)
+        out_bgr = cv2.imdecode(np.frombuffer(out_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+        # Lower-left lobe outer black border at x=24..38, y=770..790 must remain crisp & intact!
+        self.assertLess(int(cv2.cvtColor(out_bgr[770:790, 24:38], cv2.COLOR_BGR2GRAY).min()), 70)
+
+
 if __name__ == "__main__":
     unittest.main()
