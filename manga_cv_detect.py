@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v32"
+MANGA_CV_RENDER_VERSION = "v33"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -30,6 +30,7 @@ _CV2_K3 = np.ones((3, 3), np.uint8) if HAS_CV2 else None
 _CV2_K5 = np.ones((5, 5), np.uint8) if HAS_CV2 else None
 _CV2_K7 = np.ones((7, 7), np.uint8) if HAS_CV2 else None
 _CV2_K9 = np.ones((9, 9), np.uint8) if HAS_CV2 else None
+_CV2_K15 = np.ones((15, 15), np.uint8) if HAS_CV2 else None
 _CV2_ELLIPSE_7 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)) if HAS_CV2 else None
 _CV2_ELLIPSE_11 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)) if HAS_CV2 else None
 _CV2_ELLIPSE_13 = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (13, 13)) if HAS_CV2 else None
@@ -261,6 +262,48 @@ def _collect_margin_labels_cv2(
     return margin_lbls
 
 
+def _compute_vis_boundary_enclosure_cv2(
+    filled_crop: "np.ndarray",
+    cx1: int,
+    cy1: int,
+    cx2: int,
+    cy2: int,
+    sw: int,
+    sh: int,
+    vis_gray: "np.ndarray",
+    vis_chroma: "np.ndarray",
+) -> float:
+    """
+    Measures the fraction of full-res (`vis_gray`) perimeter pixels of `filled_crop`
+    that lie within 7px of a true dark achromatic bubble outline (`gray < 155 & chroma < 45`).
+    Used by v33 to verify compact 1-2 char exclamation ovals & scalloped thought clouds
+    without admitting unbordered character faces or background gaps.
+    """
+    vh_v, vw_v = vis_gray.shape[:2]
+    vy1 = max(0, int(round((cy1 / float(sh)) * vh_v)))
+    vx1 = max(0, int(round((cx1 / float(sw)) * vw_v)))
+    vy2 = min(vh_v, int(round((cy2 / float(sh)) * vh_v)))
+    vx2 = min(vw_v, int(round((cx2 / float(sw)) * vw_v)))
+    if (vx2 - vx1) < 8 or (vy2 - vy1) < 8:
+        return 0.0
+    vm = cv2.resize(filled_crop, (vx2 - vx1, vy2 - vy1), interpolation=cv2.INTER_NEAREST)
+    py1, px1 = max(0, vy1 - 10), max(0, vx1 - 10)
+    py2, px2 = min(vh_v, vy2 + 10), min(vw_v, vx2 + 10)
+    vfm = np.zeros((py2 - py1, px2 - px1), dtype=np.uint8)
+    vfm[vy1 - py1 : vy2 - py1, vx1 - px1 : vx2 - px1] = vm
+    bdr = cv2.subtract(vfm, cv2.erode(vfm, _CV2_K3, borderType=cv2.BORDER_CONSTANT, borderValue=0))
+    bdr_cnt = int(np.count_nonzero(bdr))
+    if bdr_cnt <= 0:
+        return 0.0
+    dark_rim = np.where(
+        (vis_gray[py1:py2, px1:px2] < 155) & (vis_chroma[py1:py2, px1:px2] < 45),
+        np.uint8(255),
+        np.uint8(0),
+    )
+    dark_near = cv2.dilate(dark_rim, _CV2_K15, iterations=1)
+    return float(np.count_nonzero((bdr > 0) & (dark_near > 0))) / float(bdr_cnt)
+
+
 def _extract_and_filter_white_components_cv2(
     bin_mask: "np.ndarray",
     small_bgr: "np.ndarray",
@@ -356,7 +399,15 @@ def _extract_and_filter_white_components_cv2(
             main_cnt = max(cnts, key=cv2.contourArea)
             hull_area = cv2.contourArea(cv2.convexHull(main_cnt))
             solidity = cv2.contourArea(main_cnt) / max(1.0, hull_area)
-        if solidity < 0.79:
+        # v33: Permit scalloped thought clouds (`0.73 <= sol < 0.79`) into full-res rim + glyph verification
+        is_thought_cloud_cand = (
+            (not is_pastel_pass)
+            and (vis_gray is not None and vis_chroma is not None)
+            and (0.73 <= solidity < 0.79)
+            and rect_fill >= 0.55
+            and filled_area <= int(sw * sh * 0.04)
+        )
+        if solidity < 0.79 and not is_thought_cloud_cand:
             continue
 
         if is_pastel_pass:
@@ -419,14 +470,14 @@ def _extract_and_filter_white_components_cv2(
             continue
         # Anti-Anime-Face Guard: irregular low-rect_fill/low-solidity white character faces have
         # sparser ink than real speech bubbles (e.g. P2/5 & P4/5 faces: rf=0.60-0.62, sol=0.81-0.82, dens<=0.035)
-        if (not is_pastel_pass) and rect_fill < 0.65 and solidity < 0.86 and ink_density < 0.038:
+        if (not is_pastel_pass) and (not is_thought_cloud_cand) and rect_fill < 0.65 and solidity < 0.86 and ink_density < 0.038:
             continue
         if (not is_pastel_pass) and filled_area > int(sw * sh * 0.035) and (rect_fill < 0.70 or solidity < 0.88) and ink_density < 0.045:
             continue
 
         ink_bin = np.where((inner_core > 0) & (g_sub < 145) & (c_sub < (45 if is_pastel_pass else 35)), np.uint8(255), np.uint8(0))
         num_ink_cc, _ = cv2.connectedComponents(ink_bin, connectivity=8)
-        min_ink_cc = 2 if ((not is_pastel_pass) and rect_fill >= 0.68 and solidity >= 0.82 and ink_density >= 0.045) else 3
+        min_ink_cc = (1 if ((not is_pastel_pass) and (vis_gray is not None) and filled_area < 750 and rect_fill >= 0.68 and solidity >= 0.88 and ink_density >= 0.065) else (2 if ((not is_pastel_pass) and rect_fill >= 0.68 and solidity >= 0.82 and ink_density >= 0.045) else 3))
         if (num_ink_cc - 1) < min_ink_cc:
             continue
 
@@ -495,19 +546,36 @@ def _extract_and_filter_white_components_cv2(
                     and solidity >= 0.86
                     and max_ink_span_v <= 75
                 )
-                min_glyphs = 2 if is_bold_display_oval else (6 if (rect_fill < 0.62 or solidity < 0.86) else 3)
+                # v33: Compact enclosed 1-2 char exclamation oval (`あ`, `みっ`, `えっ`, `は？`) verified by >=90% dark rim
+                is_compact_excl_oval = False
+                if (
+                    (not is_pastel_pass)
+                    and filled_area < 750
+                    and rect_fill >= 0.68
+                    and solidity >= 0.88
+                    and ink_density >= 0.075
+                    and 1 <= glyph_count <= 2
+                    and 8 <= max_ink_span_v <= 36
+                ):
+                    if _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma) >= 0.90:
+                        is_compact_excl_oval = True
+                gly_per_k = glyph_count / float(max(1, filled_area)) * 1000.0
+                # v33: Scalloped thought-cloud verification (`(すいちゃん…)`) — requires >=88% dark outline + crisp compact glyphs
+                if is_thought_cloud_cand:
+                    enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
+                    if not (enc_ratio >= 0.88 and glyph_count >= 5 and max_ink_span_v <= 30 and gly_per_k >= 6.0):
+                        continue
+                min_glyphs = 1 if is_compact_excl_oval else (2 if is_bold_display_oval else (6 if (rect_fill < 0.62 or solidity < 0.86) else 3))
                 if glyph_count < min_glyphs:
                     continue
-                gly_per_k = glyph_count / float(max(1, filled_area)) * 1000.0
                 # Anti-Face / Anti-Hair-Gap Guard for irregular low-rect_fill (< 0.65) white shapes:
-                # Rejects character faces (`gly/k ~ 4.0`) and hair/earring gaps (`gly/k ~ 7.4`, `max_span=135`)
-                # across ALL resolutions (1.0x/1.5x/2.0x), while keeping bold-font & standard low-rf bubbles!
-                if (not is_pastel_pass) and (not is_dense_bold_bubble) and rect_fill < 0.65 and (gly_per_k < 8.5 or max_ink_span_v > 75):
+                if (not is_pastel_pass) and (not is_dense_bold_bubble) and (not is_thought_cloud_cand) and rect_fill < 0.65 and (gly_per_k < 8.5 or max_ink_span_v > 75):
                     continue
                 if (
                     (not is_pastel_pass)
                     and (not is_dense_bold_bubble)
                     and (not is_bold_display_oval)
+                    and (not is_compact_excl_oval)
                     and filled_area > int(sw * sh * 0.035)
                     and (rect_fill < 0.70 or solidity < 0.88)
                     and gly_per_k < 8.0

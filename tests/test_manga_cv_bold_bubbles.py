@@ -140,5 +140,46 @@ class MangaCvPanelAndRimV32Tests(unittest.TestCase):
         self.assertLess(int(cv2.cvtColor(img_bgr[424:438, 630:690], cv2.COLOR_BGR2GRAY).min()), 80)
 
 
+class MangaCvV33VersionPurePythonTests(unittest.TestCase):
+    def test_version_at_least_v33(self):
+        ver_num = int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v"))
+        self.assertGreaterEqual(ver_num, 33)
+
+
+@unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+class MangaCvExclamationAndThoughtCloudV33Tests(unittest.TestCase):
+    def test_detects_compact_one_char_and_two_char_enclosed_ovals(self):
+        vis_bgr = np.full((1024, 678, 3), 240, dtype=np.uint8)
+        # 1) Compact 1-char exclamation oval (~74x74px) with dark black outline and 1 crisp 24px char
+        cv2.ellipse(vis_bgr, (455, 475), (38, 38), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(vis_bgr, (455, 475), (38, 38), 0, 0, 360, (15, 15, 15), 4)
+        cv2.rectangle(vis_bgr, (443, 463), (467, 487), (15, 15, 15), -1)
+        # 2) Compact 2-char exclamation oval (~58x70px) with dark outline and 2 crisp 15px chars
+        cv2.ellipse(vis_bgr, (280, 810), (30, 36), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(vis_bgr, (280, 810), (30, 36), 0, 0, 360, (15, 15, 15), 4)
+        cv2.rectangle(vis_bgr, (272, 790), (288, 805), (15, 15, 15), -1)
+        cv2.rectangle(vis_bgr, (273, 814), (287, 827), (15, 15, 15), -1)
+        ok, enc = cv2.imencode(".jpg", vis_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        self.assertTrue(ok)
+        _, detected = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), 1280, 90)
+        self.assertEqual(len(detected), 2)
+
+    def test_detects_enclosed_scalloped_thought_cloud_with_crisp_glyphs(self):
+        vis_bgr = np.full((1024, 678, 3), 210, dtype=np.uint8)
+        # Scalloped multi-lobe vertical thought cloud (sol ~ 0.76) with solid dark border + 6 glyphs
+        lobes = [(52, 295, 36, 36), (62, 345, 42, 36), (48, 395, 38, 36), (34, 345, 28, 40)]
+        for cx, cy, rx, ry in lobes:
+            cv2.ellipse(vis_bgr, (cx, cy), (rx + 4, ry + 4), 0, 0, 360, (15, 15, 15), -1)
+        for cx, cy, rx, ry in lobes:
+            cv2.ellipse(vis_bgr, (cx, cy), (rx, ry), 0, 0, 360, (255, 255, 255), -1)
+        for gy in range(285, 405, 19):
+            cv2.rectangle(vis_bgr, (44, gy), (58, gy + 11), (15, 15, 15), -1)
+        ok, enc = cv2.imencode(".jpg", vis_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        self.assertTrue(ok)
+        _, detected = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), 1280, 90)
+        self.assertEqual(len(detected), 1)
+        self.assertGreaterEqual(detected[0]["glyph_count"], 5)
+
+
 if __name__ == "__main__":
     unittest.main()

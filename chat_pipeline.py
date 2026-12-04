@@ -935,13 +935,20 @@ async def query_ai_chat(
             if ans:
                 return ans
 
-        # HEAVY DOCUMENT / DEEP SYNTHESIS SPECIALIST (>12.5K chars OR complexity >= 2.55)
+        # HEAVY DOCUMENT / DEEP SYNTHESIS SPECIALIST (>12.5K chars for docs/PDFs OR complexity >= 2.55)
+        # Keep X/Pixiv/manga multi-image summaries on fast Path B (MangaSocialChat, 1M ctx) unless
+        # Decision-1 complexity genuinely warrants Hydrogen (>= 2.55).
+        is_heavy_doc_len = (
+            len(user_content) > 12500
+            and not is_fresh_social_embed
+            and not is_japanese_or_social_media
+        )
         use_hydrogen_heavy = (
             not is_coding
             and not is_voice_mode
             and not is_button_followup
             and (
-                len(user_content) > 12500
+                is_heavy_doc_len
                 or (complexity_score is not None and complexity_score >= 2.55 and complexity_conf >= 0.65)
             )
         )
@@ -981,6 +988,7 @@ async def query_ai_chat(
                         or is_image_recheck
                         or is_document_table_ctx
                         or is_artifact_recheck
+                        or (is_japanese_or_social_media and len(user_content) > 18000)
                         or (complexity_score is not None and complexity_score >= 1.95 and complexity_conf >= 0.60)
                     )
                 )

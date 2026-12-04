@@ -2116,9 +2116,10 @@ async def _extract_multi_images_single_vision_batch(
             " - For each page (Page 1, Page 2, ...), state the exact panel count and summarize only what is literally drawn inside the frame "
             "(note if a face/head is cropped out; on outfit-swap or role-reversal scenes, explicitly bind each character by hair/face & Left/Right position to whose outfit they are currently wearing and cross-check possessives against the dialogue), "
             "and list all dialogue, thoughts, and key SFX in Japanese reading order tagged with the speaker.\n"
-            "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if a Japanese character name, surname kanji reading, or series/franchise title needs verification "
-            "(NEVER pure comic SFX, NEVER a raw Twitter @handle, URL, or numeric status ID!), output:\n"
-            " `[WEB_VERIFY_QUERY: <exact Japanese character name / series title to verify>]`"
+            "3. [WEB_VERIFY_QUERY]: On the very last line, ONLY if a character/series identity or Japanese surname kanji reading is STILL UNCERTAIN "
+            "(OMIT this tag completely if the character(s), their official readings, and the series are already confirmed from the artwork or post caption/hashtags! "
+            "NEVER output generic scene/costume phrases, spoken dialogue/exclamations, pure comic SFX, a bare @handle, URL, or numeric status ID!), output:\n"
+            "   `[WEB_VERIFY_QUERY: <uncertain kanji surname/character name OR artist + distinctive visual cues>]`"
         )
 
     has_gemini = bool(GEMINI_API_KEY)
@@ -2129,24 +2130,37 @@ async def _extract_multi_images_single_vision_batch(
     multi_thinking_level = "MINIMAL" if triage_type in ("code_or_error", "document_table") else "LOW"
     triage_needs_lookup = bool((triage or {}).get("needs_source_lookup"))
 
-    async def _finalize_multi_ocr(raw_out: str) -> str:
+    is_authoritative_social_meta = bool(post_meta_hint and ("=== Embedded " in post_meta_hint or "Platform: X (Twitter)" in post_meta_hint or "Platform: Pixiv" in post_meta_hint))
+
+    async def _finalize_multi_ocr(raw_out: str, used_gemini_tier1: bool = True) -> str:
         if not raw_out:
             return ""
         q_match = re.search(r"\[WEB_VERIFY_QUERY:\s*([^\]]+?)\s*\]", raw_out, re.IGNORECASE)
         cleaned_out = re.sub(r"\[WEB_VERIFY_QUERY:\s*[^\]]+?\]", "", raw_out, flags=re.IGNORECASE).strip()
         if triage_needs_lookup and triage_type not in ("code_or_error", "document_table") and q_match:
             verify_q = q_match.group(1).strip()[:120]
+            has_unconfirmed_entity = _needs_character_id_escalation(cleaned_out)
+            # Skip redundant web search when Gemini Tier 1 already confirmed the characters/series on a social embed
+            # (still runs if identity is unconfirmed, Vision fell back off Gemini, or it's a real-world product/direct upload).
+            allow_multi_verify = (
+                has_unconfirmed_entity
+                or (not used_gemini_tier1)
+                or (not is_authoritative_social_meta)
+                or triage_type == "real_world_product"
+            )
             if (
-                verify_q
+                allow_multi_verify
+                and verify_q
                 and verify_q.lower() not in ("none", "n/a")
                 and not _is_pure_sfx_query(verify_q)
                 and not _is_blind_handle_or_id_query(verify_q)
                 and not _is_generic_dialogue_or_exclamation_query(verify_q)
+                and _should_run_embed_web_verify(verify_q, not is_authoritative_social_meta, triage_type, used_gemini_tier1, "")
             ):
                 try:
                     web_verify = await run_safe_web_search_async(verify_q, max_results=3)
                     if web_verify:
-                        cleaned_out = f"{cleaned_out}\n\n=== Web Verification for Multi-Image Post (`{verify_q}`) ===\n{web_verify}"
+                        cleaned_out = f"{cleaned_out}\n\n=== Web Verification for Multi-Image Post (`{verify_q}`) ===\n{web_verify[:2200]}"
                 except Exception:
                     pass
         return cleaned_out
@@ -2205,14 +2219,14 @@ async def _extract_multi_images_single_vision_batch(
             res = await _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header, page_offset=page_offset, total_all_pages=total_all_pages
             )
-            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks()), triage
+            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks(), used_gemini_tier1=bool(res and has_gemini and not _is_google_ai_studio_congested())), triage
         if has_gemini and not has_cf:
             res = await _call_gemini_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages
             )
-            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks()), triage
+            return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks(), used_gemini_tier1=bool(res and has_gemini and not _is_google_ai_studio_congested())), triage
         if not has_gemini and not has_cf:
-            return await _finalize_multi_ocr(await _run_multi_vision_fallbacks()), triage
+            return await _finalize_multi_ocr(await _run_multi_vision_fallbacks(), used_gemini_tier1=False), triage
 
         gemini_task = asyncio.create_task(
             _call_gemini_multi_image_batch(
@@ -2230,7 +2244,7 @@ async def _extract_multi_images_single_vision_batch(
             res_cf = await _call_cf_multi_image_batch(
                 encoded_images, batch_prompt, timeout_sec=cf_timeout, max_tokens=min(3072, out_tokens), triage_header=triage_header, page_offset=page_offset, total_all_pages=total_all_pages
             )
-            return await _finalize_multi_ocr(res_cf or await _run_multi_vision_fallbacks()), triage
+            return await _finalize_multi_ocr(res_cf or await _run_multi_vision_fallbacks(), used_gemini_tier1=False), triage
 
         api_log(f"Hedge (MultiImageOCR {len(encoded_images)}p) -> Gemini >{ocr_hedge_delay:.0f}s; racing Cloudflare batch in parallel")
         cf_task = asyncio.create_task(
@@ -2253,7 +2267,7 @@ async def _extract_multi_images_single_vision_batch(
                             p.cancel()
                         if pending_set:
                             await asyncio.gather(*pending_set, return_exceptions=True)
-                        return await _finalize_multi_ocr(out), triage
+                        return await _finalize_multi_ocr(out, used_gemini_tier1=(finished is gemini_task)), triage
         finally:
             for t in tasks:
                 if not t.done():
@@ -2261,7 +2275,7 @@ async def _extract_multi_images_single_vision_batch(
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
 
-        return await _finalize_multi_ocr(await _run_multi_vision_fallbacks()), triage
+        return await _finalize_multi_ocr(await _run_multi_vision_fallbacks(), used_gemini_tier1=False), triage
     finally:
         encoded_images.clear()
 

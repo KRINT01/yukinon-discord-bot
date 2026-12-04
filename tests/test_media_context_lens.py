@@ -257,5 +257,51 @@ class EmbedWebVerifyAndComicGrounding(unittest.TestCase):
         self.assertEqual(searched_queries, [])
 
 
+class MultiImageWebVerifyAndHydrogenGateTests(unittest.TestCase):
+    def test_multi_image_confirmed_social_embed_skips_redundant_web_verify(self):
+        searched = []
+
+        async def _fake_triage(*args, **kwargs):
+            return {"image_type": "manga_comic", "image_type_confidence": 0.95, "has_japanese_dialogue": True, "needs_source_lookup": True}
+
+        async def _fake_gemini_batch(encoded_images, batch_prompt, **kwargs):
+            self.assertIn("OMIT this tag completely", batch_prompt)
+            return (
+                "=== Unified Multi-Image Visual & OCR Analysis (2 Images) ===\n"
+                "[ImageTriage: type=manga_comic | conf=0.95 | has_japanese_dialogue=True]\n"
+                "1. [Series / Franchise & Character Identification]: Confirmed Character A & B\n"
+                "[WEB_VERIFY_QUERY: テストキャラ]"
+            )
+
+        async def _fake_search(q, max_results=3):
+            searched.append(q)
+            return "web-hit"
+
+        imgs = [(b"a", "p1.jpg", "https://x.com/1"), (b"b", "p2.jpg", "https://x.com/2")]
+        with (
+            patch.object(mc, "GEMINI_API_KEY", "k"),
+            patch.object(mc, "CF_ACCOUNT_ID", ""),
+            patch.object(mc, "CF_API_TOKEN", ""),
+            patch.object(mc, "_compress_image_for_vision_ocr_sync", return_value=("AAA", "image/jpeg", True)),
+            patch.object(mc, "triage_image_with_decision_1", side_effect=_fake_triage),
+            patch.object(mc, "_call_gemini_multi_image_batch", side_effect=_fake_gemini_batch),
+            patch.object(mc, "run_safe_web_search_async", side_effect=_fake_search),
+        ):
+            out = asyncio.run(
+                mc.extract_multi_images_batch_ocr(
+                    imgs, post_meta_hint="=== Embedded X (Twitter) Post Metadata & Caption ===\nPlatform: X (Twitter)"
+                )
+            )
+        self.assertEqual(searched, [])
+        self.assertNotIn("WEB_VERIFY_QUERY", out)
+
+    def test_chat_pipeline_social_embed_exempt_from_length_only_heavy_doc_hydrogen(self):
+        from pathlib import Path
+        cp_src = (Path(__file__).resolve().parent.parent / "chat_pipeline.py").read_text(encoding="utf-8")
+        self.assertIn("is_heavy_doc_len =", cp_src)
+        self.assertIn("and not is_fresh_social_embed", cp_src)
+        self.assertIn("and not is_japanese_or_social_media", cp_src)
+
+
 if __name__ == "__main__":
     unittest.main()
