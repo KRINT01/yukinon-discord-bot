@@ -85,6 +85,11 @@ _THAI_PUNCT_ATTACH = set("ๆฯ?!.,:;'\"')]-~")
 _THAI_OPEN_ENDINGS = set("าำ\u0E31\u0E34\u0E35\u0E36\u0E37\u0E38\u0E39\u0E47\u0E48\u0E49\u0E4A\u0E4Bอว")
 _THAI_CAN_TAKE_CODA_VOWEL = set("เแโา\u0E31\u0E34\u0E35\u0E36\u0E37\u0E38\u0E39\u0E47อว")
 _THAI_CODA_CONSONANTS = set("กขคฆงจชซฎฏฐฑฒณดตถทธนบปพฟภมยรลวศษสฬญ")
+_THAI_TONE_MARKS = set("\u0E48\u0E49\u0E4A\u0E4B")
+_THAI_SILENT_VOWEL_ENDINGS = frozenset({"ตุ", "ติ", "มิ", "รุ", "ธิ", "ทิ"})
+_THAI_BARE_R_CLUSTERS = frozenset({"กร", "ขร", "คร", "ตร", "ปร", "พร", "ผร", "ฟร", "ทร", "สร", "ศร"})
+_THAI_BARE_L_CLUSTER_WORDS = frozenset({"กลม", "กลบ", "กลด", "ปลด", "ปลง", "พลบ", "ขลบ", "ตลบ"})
+_THAI_LEAD_E_ONSET_C1 = set("กขคจฉตทปผพสหอ")
 
 # Strict font-safe whitelist (ASCII printable + Thai Unicode block + Latin-1 accented letters)
 # Guarantees ZERO missing-glyph `[]` tofu boxes in Garuda-Bold / NotoSans-Bold!
@@ -325,17 +330,80 @@ def _sanitize_text_for_manga_font(text: str) -> str:
     return s
 
 
+def _is_thai_bare_cons(tok: str) -> bool:
+    return len(tok) == 1 and "\u0E01" <= tok <= "\u0E2E"
+
+
+def _tok_has_thai_vowel(tok: str) -> bool:
+    return any(c in _THAI_VOWEL_SIGNALS for c in tok)
+
+
+def _is_thai_toned_bare_onset(tok: str) -> bool:
+    """True for an OPEN toned consonant/cluster with no explicit vowel (สระโอะลดรูป e.g. `ต้` in `ต้น`, `ล่` in `ถล่ม`)."""
+    return bool(tok) and (tok[-1] in _THAI_TONE_MARKS) and (not _tok_has_thai_vowel(tok)) and any("\u0E01" <= c <= "\u0E2E" for c in tok)
+
+
+def _can_attach_thai_silent_vowel_ending(prev: str, tok: str) -> bool:
+    """True for Pali/Sanskrit silent-vowel codas (`เหตุ`, `ชาติ`, `ญาติ`, `ธาตุ`, `สมบัติ`, `ประวัติ`, `ภูมิ`, `เมรุ`)."""
+    if tok not in _THAI_SILENT_VOWEL_ENDINGS or len(prev) > 5 or not prev:
+        return False
+    if tok == "ตุ":
+        return prev in ("เห", "ธา")
+    if tok == "ติ":
+        return ("\u0E31" in prev) or (prev in ("ชา", "ญา", "ศา", "สา", "ปา", "พา", "จา")) or (prev.startswith("โ") and len(prev) == 2)
+    if tok == "มิ":
+        return prev in ("ภู", "สู", "พู", "ภา")
+    if tok == "รุ":
+        return prev in ("เม", "เว", "เก")
+    if tok in ("ธิ", "ทิ"):
+        return ("\u0E31" in prev) or (prev in ("พญา", "พยา", "สมา", "สั", "อิ", "สุ", "พุ", "วิ"))
+    return False
+
+
+def _count_bare_cons_run(tokens: list[str], start: int) -> int:
+    """Counts consecutive bare Thai consonants from `start`, stopping before leading prefixes or complex karan codas."""
+    cnt = 0
+    k = len(tokens)
+    j = start
+    while j < k and _is_thai_bare_cons(tokens[j]):
+        if cnt >= 1 and tokens[j] in set("ขฉผถส") and (j + 1) < k and _tok_has_thai_vowel(tokens[j + 1]):
+            break
+        if (
+            cnt >= 1
+            and tokens[j] in set("ขฉผถสต")
+            and (j + 2) < k
+            and _is_thai_bare_cons(tokens[j + 1])
+            and _is_thai_bare_cons(tokens[j + 2])
+            and tokens[j + 2] in _THAI_CODA_CONSONANTS
+            and (tokens[j + 1] in _THAI_HO_NAM_FOLLOW or (tokens[j] == "ผ" and tokens[j + 1] == "จ"))
+            and not ((j + 3) < k and _is_thai_bare_cons(tokens[j + 3]))
+        ):
+            break
+        if cnt >= 1 and (j + 3) < k and _is_thai_bare_cons(tokens[j + 1]) and _is_thai_bare_cons(tokens[j + 2]) and ("\u0E4C" in tokens[j + 3]):
+            break
+        cnt += 1
+        j += 1
+    return cnt
+
+
 def _tokenize_thai_syllables(word: str) -> list[str]:
     raw = _THAI_CLUSTER_REGEX.findall(word)
     if len(raw) <= 1:
         return raw or [word]
 
+    # Pass 1: Merge multi-consonant onsets (ร-หัน `รร`, ห-นำ, อ-นำ-ย, `เ`+อักษรนำ, true clusters)
     merged_onsets: list[str] = []
     i = 0
     n = len(raw)
     while i < n:
         tok = raw[i]
         nxt = raw[i + 1] if (i + 1) < n else ""
+        nxt2 = raw[i + 2] if (i + 2) < n else ""
+
+        if _is_thai_bare_cons(tok) and nxt == "ร" and nxt2 == "ร":
+            merged_onsets.append(tok + "รร")
+            i += 3
+            continue
 
         if nxt:
             is_ho_nam = (
@@ -343,12 +411,11 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
                 and nxt[0] in _THAI_HO_NAM_FOLLOW
             )
             # Restrict อ-นำ-ย strictly to the 4 real Thai words (อย่า, อยู่, อย่าง, อยาก)
-            # so คอย, หน่อย, บ่อย, น้อย, อร่อย, ปล่อย are never split!
             is_o_nam = (
                 tok == "อ"
                 and (
                     nxt.startswith(("ย่า", "ยู่"))
-                    or (nxt == "ยา" and (i + 2) < n and raw[i + 2] == "ก")
+                    or (nxt == "ยา" and nxt2 == "ก")
                 )
             )
             if is_ho_nam or is_o_nam:
@@ -356,11 +423,35 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
                 i += 2
                 continue
 
+            # Leading `เ` + C1 + C2 + vowel (`เฉลียว`, `เฉลิม`, `เสงี่ยม`, `เสมือน`, `เจริญ`, `เผชิญ`, `เสด็จ`, `เขยิบ`)
+            if len(tok) == 2 and tok[0] == "เ" and tok[1] in _THAI_LEAD_E_ONSET_C1 and ("\u0E01" <= nxt[0] <= "\u0E2E"):
+                is_e_ia_onset = ("\u0E35" in nxt and nxt2.startswith("ย"))
+                is_e_uea_onset = ("\u0E37" in nxt and nxt2.startswith("อ"))
+                is_e_i_or_khu_onset = (
+                    tok[1] in set("ฉสผจขกคปต")
+                    and (("\u0E34" in nxt and _is_thai_bare_cons(nxt2)) or ("\u0E47" in nxt))
+                    and nxt[0] in set("ลรชยดงมณน")
+                )
+                if is_e_ia_onset or is_e_uea_onset or is_e_i_or_khu_onset:
+                    merged_onsets.append(tok + nxt)
+                    i += 2
+                    continue
+
             if nxt[0] in _THAI_CLUSTER_SECOND:
-                is_bare_c = (len(tok) == 1 and tok in _THAI_CLUSTER_FIRST)
+                is_bare_c = (_is_thai_bare_cons(tok) and tok in _THAI_CLUSTER_FIRST)
                 is_lv_c = (len(tok) == 2 and tok[0] in _THAI_LEADING_VOWELS and tok[1] in _THAI_CLUSTER_FIRST)
-                nxt_has_vowel = any(c in _THAI_VOWEL_SIGNALS for c in nxt) or tok.startswith("เ")
-                if is_lv_c or (is_bare_c and nxt_has_vowel):
+                nxt_has_v_or_t = _tok_has_thai_vowel(nxt) or any(c in _THAI_TONE_MARKS for c in nxt) or tok.startswith("เ")
+                is_bare_cluster_with_coda = (
+                    is_bare_c
+                    and _is_thai_bare_cons(nxt)
+                    and _is_thai_bare_cons(nxt2)
+                    and nxt2 in _THAI_CODA_CONSONANTS
+                    and (
+                        ((tok + nxt) in _THAI_BARE_R_CLUSTERS and not (i > 0 and _is_thai_bare_cons(raw[i - 1]) and (i + 3) < n and _is_thai_bare_cons(raw[i + 3])))
+                        or ((tok + nxt + nxt2) in _THAI_BARE_L_CLUSTER_WORDS)
+                    )
+                )
+                if is_lv_c or (is_bare_c and (nxt_has_v_or_t or is_bare_cluster_with_coda)):
                     merged_onsets.append(tok + nxt)
                     i += 2
                     continue
@@ -368,6 +459,7 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
         merged_onsets.append(tok)
         i += 1
 
+    # Pass 2: Merge vowel companions (`เ-อ/เ-ีย/เ-ือ`, open `สระอือ+อ`, `สระอัว`, `สระออ/อัวลดรูป`)
     merged_vowels: list[str] = []
     i = 0
     m = len(merged_onsets)
@@ -380,15 +472,19 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
                     merged_vowels.append(tok + nxt)
                     i += 2
                     continue
-            # Merge 'ว' as part of สระอัว (ไม้หันอากาศ '\u0E31' + 'ว', e.g. ตัว/หัว/กลัว/ด้วย/ช่วย)
+            # Merge 'อ' in open สระอือ (`\u0E37` + `อ`: ซื้อ, หรือ, คือ, มือ, ถือ, ชื่อ, ดื้อ)
+            if nxt == "อ" and "\u0E37" in tok and any("\u0E01" <= c <= "\u0E2E" for c in tok):
+                merged_vowels.append(tok + nxt)
+                i += 2
+                continue
+            # Merge 'ว' as part of สระอัว (`\u0E31` + `ว`: ตัว, หัว, กลัว, ด้วย, ช่วย)
             if nxt == "ว" and "\u0E31" in tok and any("\u0E01" <= c <= "\u0E2E" for c in tok):
                 merged_vowels.append(tok + nxt)
                 i += 2
                 continue
-            # Merge bare 'อ' (including after '\u0E47' as in ช็อก/ล็อก) or 'ว' (สระอัวลดรูป like พวก/สวย)
             tok_other_v = any(c in _THAI_VOWEL_SIGNALS and c != "\u0E47" for c in tok)
             if (nxt == "อ" and not tok_other_v and any("\u0E01" <= c <= "\u0E2E" for c in tok)) or (
-                nxt == "ว" and not any(c in _THAI_VOWEL_SIGNALS for c in tok) and any("\u0E01" <= c <= "\u0E2E" for c in tok)
+                nxt == "ว" and not _tok_has_thai_vowel(tok) and any("\u0E01" <= c <= "\u0E2E" for c in tok)
             ):
                 merged_vowels.append(tok + nxt)
                 i += 2
@@ -396,20 +492,77 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
         merged_vowels.append(tok)
         i += 1
 
+    # Pass 3: Assemble syllables with coda parity, toned-bare/3-char prefix words, silent vowels & karan codas
     syllables: list[str] = []
     i = 0
     k = len(merged_vowels)
     while i < k:
         tok = merged_vowels[i]
         nxt = merged_vowels[i + 1] if (i + 1) < k else ""
+        nxt2 = merged_vowels[i + 2] if (i + 2) < k else ""
+
+        if syllables and (all(c in _THAI_PUNCT_ATTACH for c in tok) or ("\u0E4C" in tok)):
+            syllables[-1] += tok
+            i += 1
+            continue
+
+        # Complex multi-consonant การันต์ codas (`ศาสตร์`, `จันทร์`, `มนตร์`, `ยนต์`, `พักตร์`, `อินทร์`)
+        if (
+            syllables
+            and _is_thai_bare_cons(tok)
+            and _is_thai_bare_cons(nxt)
+            and ("\u0E4C" in nxt2)
+            and len(syllables[-1]) <= 4
+        ):
+            syllables[-1] += tok + nxt + nxt2
+            i += 3
+            continue
+        if (
+            syllables
+            and _is_thai_bare_cons(tok)
+            and ("\u0E4C" in nxt)
+            and len(syllables[-1]) <= 4
+            and (any(c in _THAI_CAN_TAKE_CODA_VOWEL for c in syllables[-1]) or _is_thai_bare_cons(syllables[-1]))
+        ):
+            syllables[-1] += tok + nxt
+            i += 2
+            continue
+
+        if syllables and _can_attach_thai_silent_vowel_ending(syllables[-1], tok):
+            syllables[-1] += tok
+            i += 1
+            continue
+
+        # Toned bare onset + coda (`ต้น`, `ล่ม`, `ส้ม`, `ร่ม`, `หล่น`, `บ่น`, `ก้ม`, `ส่ง`)
+        if _is_thai_toned_bare_onset(tok) and _is_thai_bare_cons(nxt) and nxt in _THAI_CODA_CONSONANTS:
+            syllables.append(tok + nxt)
+            i += 2
+            continue
+
+        # 3-consonant `อักษรนำ` / implicit-vowel words (`ผจญ`, `ตลก`, `สลบ`, `ขนม`, `ถนน`, `สงบ`, `ถล่ม`)
+        if (
+            _is_thai_bare_cons(tok)
+            and tok in _THAI_PREFIX_LEAD
+            and (
+                (_is_thai_toned_bare_onset(nxt) and _is_thai_bare_cons(nxt2) and nxt2 in _THAI_CODA_CONSONANTS)
+                or (
+                    _is_thai_bare_cons(nxt)
+                    and _is_thai_bare_cons(nxt2)
+                    and nxt2 in _THAI_CODA_CONSONANTS
+                    and not (i + 3 < k and _is_thai_bare_cons(merged_vowels[i + 3]))
+                    and not (syllables and _count_bare_cons_run(merged_vowels, i) == 3 and (
+                        syllables[-1][-1] in ("\u0E31", "\u0E47") or _is_thai_toned_bare_onset(syllables[-1])
+                        or (len(syllables[-1]) <= 4 and any(c in _THAI_CAN_TAKE_CODA_VOWEL for c in syllables[-1]) and tok in set("กขคดตบปมลรนงว"))
+                    ))
+                )
+            )
+        ):
+            syllables.append(tok + nxt + nxt2)
+            i += 3
+            continue
 
         if not syllables:
-            if (
-                nxt
-                and len(tok) == 1
-                and tok in _THAI_PREFIX_LEAD
-                and any(c in _THAI_VOWEL_SIGNALS for c in nxt)
-            ):
+            if nxt and _is_thai_bare_cons(tok) and tok in _THAI_PREFIX_LEAD and (_tok_has_thai_vowel(nxt) or nxt.endswith("รร")):
                 syllables.append(tok + nxt)
                 i += 2
                 continue
@@ -417,28 +570,51 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
             i += 1
             continue
 
-        if all(c in _THAI_PUNCT_ATTACH for c in tok) or ("\u0E4C" in tok):
-            syllables[-1] += tok
-            i += 1
-            continue
-
-        is_bare_single = (len(tok) == 1 and "\u0E01" <= tok <= "\u0E2E")
+        is_bare_single = _is_thai_bare_cons(tok)
         prev = syllables[-1]
-        # Attach coda consonant to an open previous syllable BEFORE considering prefix merge
-        prev_closed_vowel = prev.endswith(("ะ", "ำ")) or (prev[0] in ("ใ", "ไ"))
+
+        prev_closed_vowel = (
+            prev.endswith(("ะ", "ำ"))
+            or (prev[0] in ("ใ", "ไ"))
+            or (prev.endswith("อ") and "\u0E37" in prev and not prev.startswith("เ"))
+        )
         prev_is_ia_vowel = (prev.startswith("เ") and "\u0E35" in prev and prev.endswith("ย"))
         prev_is_ua_vowel = ("\u0E31" in prev and prev.endswith("ว"))
-        prev_is_ho_nam_bare = (len(prev) == 2 and prev[0] == "ห" and prev[1] in _THAI_HO_NAM_FOLLOW)
-        if prev_is_ua_vowel:
+        prev_is_ro_han = prev.endswith("รร")
+        prev_is_bare_cluster = (
+            len(prev) == 2
+            and (
+                prev in _THAI_BARE_R_CLUSTERS
+                or prev in ("กล", "ปล", "พล", "ขล", "ตล")
+                or (prev[0] == "ห" and prev[1] in _THAI_HO_NAM_FOLLOW)
+            )
+        )
+        prev_is_bare_single = _is_thai_bare_cons(prev)
+        prev_needs_coda = (
+            prev_is_bare_single
+            or prev_is_bare_cluster
+            or _is_thai_toned_bare_onset(prev)
+            or (prev[-1] in ("\u0E31", "\u0E47") and not prev_is_ua_vowel)
+            or (prev.startswith("เ") and "\u0E34" in prev)
+        )
+
+        bare_run = _count_bare_cons_run(merged_vowels, i) if is_bare_single else 0
+        starts_even_bare_run = (bare_run >= 2 and (bare_run % 2 == 0))
+
+        if prev_is_ro_han:
+            prev_open_for_coda = is_bare_single and (tok in _THAI_CODA_CONSONANTS) and not starts_even_bare_run
+        elif prev_is_ua_vowel:
             prev_open_for_coda = (tok == "ย")
+        elif prev_is_bare_single or prev_is_bare_cluster or _is_thai_toned_bare_onset(prev):
+            prev_open_for_coda = is_bare_single and (tok in _THAI_CODA_CONSONANTS)
         else:
             prev_open_for_coda = (
                 not prev_closed_vowel
                 and len(prev) <= 6
+                and (not starts_even_bare_run or prev_needs_coda)
                 and (
                     prev_is_ia_vowel
-                    or prev_is_ho_nam_bare
-                    or (len(prev) >= 2 and prev[-1] in ("อ", "ว"))
+                    or (len(prev) >= 2 and prev[-1] in ("อ", "ว") and not ("\u0E37" in prev and not prev.startswith("เ")))
                     or (
                         any(c in _THAI_CAN_TAKE_CODA_VOWEL for c in prev)
                         and (
@@ -448,18 +624,18 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
                     )
                 )
             )
+
         if is_bare_single and tok in _THAI_CODA_CONSONANTS and prev_open_for_coda:
             syllables[-1] += tok
             i += 1
             continue
 
-        if (
-            nxt
-            and len(tok) == 1
-            and tok in _THAI_PREFIX_LEAD
-            and any(c in _THAI_VOWEL_SIGNALS for c in nxt)
-            and len(prev) >= 3
-        ):
+        if is_bare_single and starts_even_bare_run and nxt in _THAI_CODA_CONSONANTS:
+            syllables.append(tok + nxt)
+            i += 2
+            continue
+
+        if nxt and is_bare_single and tok in _THAI_PREFIX_LEAD and _tok_has_thai_vowel(nxt) and len(prev) >= 2:
             syllables.append(tok + nxt)
             i += 2
             continue
@@ -467,12 +643,13 @@ def _tokenize_thai_syllables(word: str) -> list[str]:
         syllables.append(tok)
         i += 1
 
+    # Pass 4: Merge any leftover stray single consonant cleanly
     final_syls: list[str] = []
     i = 0
     fs_len = len(syllables)
     while i < fs_len:
         tok = syllables[i]
-        if len(tok) == 1 and "\u0E01" <= tok <= "\u0E2E":
+        if _is_thai_bare_cons(tok):
             if (i + 1) < fs_len:
                 final_syls.append(tok + syllables[i + 1])
                 i += 2
@@ -492,6 +669,7 @@ def _split_thai_word_cleanly(
     word: str,
     font: ImageFont.ImageFont,
     max_width: int,
+    allow_midword_split: bool = False,
 ) -> list[str]:
     syllables = _tokenize_thai_syllables(word)
     out_lines: list[str] = []
@@ -508,6 +686,11 @@ def _split_thai_word_cleanly(
     if current:
         out_lines.append(current)
 
+    # Keep whole Thai syllables intact while binary-searching font sizes (`allow_midword_split=False`)
+    # so `_fit_text_binary_search` shrinks the font cleanly instead of splitting `ฉัน...` -> `ฉั/น...`!
+    if not allow_midword_split:
+        return out_lines
+
     final_lines: list[str] = []
     for ln in out_lines:
         if _measure_text_width(draw, ln, font) <= max_width or len(ln) <= 3:
@@ -517,7 +700,12 @@ def _split_thai_word_cleanly(
             for ch in ln:
                 t_ch = chunk + ch
                 is_comb = ("\u0E31" <= ch <= "\u0E3A") or ("\u0E47" <= ch <= "\u0E4E") or (ch in _THAI_PUNCT_ATTACH)
-                if _measure_text_width(draw, t_ch, font) > max_width and chunk and not is_comb:
+                # Never split open `สระอือ+อ` (`ซื้อ`, `หรือ`) or `ไม้หันอากาศ+coda` (`ฉัน`, `รัก`) even in 9px emergency split
+                prev_binds_next = bool(chunk) and (
+                    (ch == "อ" and ("\u0E37" in chunk[-2:]))
+                    or (chunk[-1] == "\u0E31" and "\u0E01" <= ch <= "\u0E2E")
+                )
+                if _measure_text_width(draw, t_ch, font) > max_width and chunk and not is_comb and not prev_binds_next:
                     if len(chunk) > 2 and chunk[-1] in _THAI_LEADING_VOWELS:
                         final_lines.append(chunk[:-1])
                         chunk = chunk[-1] + ch
@@ -559,7 +747,7 @@ def _wrap_text_to_pixel_width(
             if _measure_text_width(draw, word, font) <= max_width or (not is_thai and not allow_midword_split):
                 current = word
             elif is_thai:
-                thai_parts = _split_thai_word_cleanly(draw, word, font, max_width)
+                thai_parts = _split_thai_word_cleanly(draw, word, font, max_width, allow_midword_split=allow_midword_split)
                 lines.extend(thai_parts[:-1])
                 current = thai_parts[-1] if thai_parts else ""
             else:

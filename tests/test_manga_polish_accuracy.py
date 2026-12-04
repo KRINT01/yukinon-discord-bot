@@ -91,10 +91,13 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         # Verify LOW thinkingLevel + 8192 maxOutputTokens + visual-action & no-Romaji rules in prompt
         self.assertEqual(captured_payloads[0]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "LOW")
         self.assertGreaterEqual(captured_payloads[0]["generationConfig"]["maxOutputTokens"], 8192)
-        prompt_sent = captured_payloads[0]["contents"][0]["parts"][0]["text"]
-        self.assertIn("การกระทำทางกายภาพ", prompt_sent)
-        self.assertIn("มาลาของกริยา", prompt_sent)
-        self.assertIn("Romaji", prompt_sent)
+        sys_sent = captured_payloads[0]["systemInstruction"]["parts"][0]["text"]
+        user_sent = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+        self.assertIn("การกระทำทางกายภาพ", sys_sent)
+        self.assertIn("มาลาของกริยา", sys_sent)
+        self.assertIn("Romaji", sys_sent)
+        self.assertNotIn("มาลาของกริยา", user_sent)
+        self.assertIn("INPUT:", user_sent)
 
     def test_stage2_falls_back_to_cloudflare_when_google_ai_studio_is_down(self):
         call_order = []
@@ -136,6 +139,60 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(call_order, ["ai:gemma-4-26b-a4b-it", "gemini:flash-lite", "cf:gemma-4-26b"])
         self.assertEqual(model_used, "cf-gemma-4-26b")
         self.assertEqual(b_m[0], "แปลแล้ว")
+
+
+class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
+    def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
+        # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!
+        self.assertEqual(
+            mt._strip_stray_post_ellipsis_artifact("…母さん やっぱりブラジャー 買って…", "...แม่คะ ช่วยซื้อยกทรงให้หน่อย...", "...แม่คะ ช่วยซื้อยกทรงให้หน่อย...รูป", "Thai"),
+            "...แม่คะ ช่วยซื้อยกทรงให้หน่อย...",
+        )
+        # Valid trailing Thai conversational particle is preserved
+        self.assertEqual(
+            mt._strip_stray_post_ellipsis_artifact("買って…", "ซื้อให้หน่อย...", "ซื้อให้หน่อย...นะ", "Thai"),
+            "ซื้อให้หน่อย...นะ",
+        )
+        # Legitimate sentences not ending in ellipsis stay untouched
+        self.assertEqual(
+            mt._strip_stray_post_ellipsis_artifact("写真を撮って", "ช่วยถ่ายรูป", "ช่วยถ่าย...รูป", "Thai"),
+            "ช่วยถ่าย...รูป",
+        )
+
+    def test_thai_syllable_tokenizer_prevents_bad_mid_syllable_splits(self):
+        import manga_cv_render as mcr
+        cases = [
+            ("เดี๋ยวแม่ซื้อแบบน่ารักๆ", ["เดี๋ยว", "แม่", "ซื้อ", "แบบ", "น่า", "รักๆ"]),
+            ("หรือเปล่า", ["หรือ", "เปล่า"]),
+            ("อย่าตกใจ", ["อย่า", "ตก", "ใจ"]),
+            ("น่าตกใจ", ["น่า", "ตก", "ใจ"]),
+            ("มาตกลงกัน", ["มา", "ตก", "ลง", "กัน"]),
+            ("บรรยาย", ["บรร", "ยาย"]),
+            ("ธรรมชาติ", ["ธรรม", "ชาติ"]),
+            ("ฉันเอง", ["ฉัน", "เอง"]),
+            ("ต้นไม้", ["ต้น", "ไม้"]),
+            ("ถล่มลงมา", ["ถล่ม", "ลง", "มา"]),
+            ("ผจญภัย", ["ผจญ", "ภัย"]),
+            ("เฉลียวฉลาด", ["เฉลียว", "ฉลาด"]),
+            ("สาเหตุ", ["สา", "เหตุ"]),
+            ("อยู่ตรงนี้", ["อยู่", "ตรง", "นี้"]),
+            ("กินขนม", ["กิน", "ขนม"]),
+            ("ประวัติศาสตร์", ["ประ", "วัติ", "ศาสตร์"]),
+            ("ทั้งที่ก่อนหน้านี้ยังโกรธขนาดนั้นแท้ๆ", ["ทั้ง", "ที่", "ก่อน", "หน้า", "นี้", "ยัง", "โกรธ", "ขนาด", "นั้น", "แท้ๆ"]),
+        ]
+        for word, expected in cases:
+            self.assertEqual(mcr._tokenize_thai_syllables(word), expected, f'Mismatch for {word}')
+
+    def test_split_thai_word_keeps_syllables_whole_until_emergency_floor(self):
+        import manga_cv_render as mcr
+        # Mock narrow max_width (30px) where 1 char = 10px: `ฉัน...` (6 chars = 60px) stays intact when allow_midword_split=False!
+        with patch.object(mcr, "_measure_text_width", side_effect=lambda d, t, f: len(t) * 10):
+            lines_strict = mcr._split_thai_word_cleanly(None, "ฉัน...", None, 30, allow_midword_split=False)
+            self.assertEqual(lines_strict, ["ฉัน..."])
+            lines_phrase = mcr._split_thai_word_cleanly(None, "สาเหตุ", None, 40, allow_midword_split=False)
+            self.assertEqual(lines_phrase, ["สา", "เหตุ"])
+            lines_rohan = mcr._split_thai_word_cleanly(None, "บรรยาย", None, 40, allow_midword_split=False)
+            self.assertEqual(lines_rohan, ["บรร", "ยาย"])
 
 
 if __name__ == "__main__":

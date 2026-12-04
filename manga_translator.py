@@ -49,7 +49,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.24"
+MANGA_TRANSLATOR_VERSION = "v17.25"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 12  # Max pages per single Vision API call (<=12p stays 1 batch: 0 overhead)
 MAX_MANGA_BATCH_PAGES = 24  # Total pages supported across 20-image X posts & multi-part threads (auto multi-batched)
@@ -1273,7 +1273,7 @@ async def _polish_single_chunk_gemma_async(
             "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษแท้เท่านั้น (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า ห้ามถอดเสียงคำภาษาญี่ปุ่น คำประสมคันจิ+คาตาคานะ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
-            "- รักษาความหมายของการกระทำทางกายภาพและมาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ และคงรูปคำสั่ง/วิงวอน/ลุ้น (เช่น รูปคำสั่ง `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดรูปเป็นประโยคบอกเล่าธรรมดา\n"
+            "- รักษาความหมายของการกระทำทางกายภาพและน้ำเสียง/มาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ คงน้ำเสียงคำสั่ง/วิงวอน/ลุ้น (เช่น `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดทอนเป็นประโยคบอกเล่าธรรมดา และห้ามเติมคำเกินหรือหมายเหตุไวยากรณ์ต่อท้ายประโยคเด็ดขาด\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
             "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละครอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม` เด็ดขาด; `Store Owner (male)` ใช้ `ครับ`/กันเอง) และห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ที่มีอยู่ใน `draft` ให้กลายเป็นเพศชาย (`ครับ`/`ผม`) เพราะต้นฉบับ `draft` เห็นเพศตัวละครจากภาพโดยตรง\n"
             "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครภาษาญี่ปุ่นทุกคนให้เขียนเป็นอักษรไทยตามเสียงอ่านคานะที่ถูกต้องให้สม่ำเสมอทุกหน้า (ห้ามสลับไปใช้ Romaji/อังกฤษในบางหน้าและภาษาไทยในบางหน้า และห้ามแต่งชื่อตัวละครที่ไม่ได้อยู่ในหน้าเรื่องขึ้นมาเอง)\n"
@@ -1328,7 +1328,8 @@ async def _polish_single_chunk_gemma_async(
     if GEMINI_API_KEY:
         t_fb = time.monotonic()
         fb_payload = {
-            "contents": [{"parts": [{"text": combined_prompt}]}],
+            "systemInstruction": {"parts": [{"text": system_rules}]},
+            "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
             "generationConfig": {
                 "temperature": 0.0,
                 "maxOutputTokens": 8192,
@@ -1397,6 +1398,42 @@ async def _polish_single_chunk_gemma_async(
             return s_m, b_m, "gemma-4-31b-it", el_31
 
     return {}, {}, "", 0.0
+
+
+_SAFE_THAI_POST_ELLIPSIS_PARTICLES = frozenset({
+    "นะ", "สิ", "ล่ะ", "ละ", "ค่ะ", "คะ", "นะคะ", "ครับ", "นะครับ",
+    "จัง", "เลย", "ด้วย", "เถอะ", "นี่", "หรอก", "มั้ย", "ไหม", "เนอะ",
+    "เหรอ", "หรอ", "จ๊ะ", "จ้ะ", "จ้า", "อ่ะ", "อะ", "น่ะ", "หน่า", "น่า", "ค่า",
+})
+
+
+def _strip_stray_post_ellipsis_artifact(src_txt: str, draft_txt: str, polished_txt: str, target_lang_name: str) -> str:
+    """
+    Guards against Stage 2 prompt-bleed suffixes glued right after a trailing ellipsis
+    (e.g. `src` ends with `…`, Stage 1 `draft` ends with `...`, and Stage 2 appends a
+    non-particle stray token like `...รูป`). Preserves valid Thai trailing particles.
+    """
+    if target_lang_name.lower() != "thai" or not polished_txt:
+        return polished_txt
+    s_src = (src_txt or "").rstrip()
+    if not s_src.endswith(("…", "⋯", "...")):
+        return polished_txt
+    s_draft = _sanitize_text_for_manga_font(draft_txt or "").rstrip()
+    if not s_draft.endswith("..."):
+        return polished_txt
+    s_pol = polished_txt.rstrip()
+    if s_pol.endswith(("...", "!", "?", "~", '"', "'", ")")):
+        return polished_txt
+    # Case 1: Stage 2 kept Stage 1's entire draft verbatim through `...` and glued a stray token after it
+    if s_pol.startswith(s_draft):
+        tail = s_pol[len(s_draft):].strip()
+        if tail and len(tail) <= 12 and tail not in _SAFE_THAI_POST_ELLIPSIS_PARTICLES:
+            return s_draft
+    # Case 2: Stage 2 reworded slightly before `...` and glued a non-particle word directly with zero space
+    m_glued = re.search(r"\.\.\.([\u0E00-\u0E5B]{1,8})$", s_pol)
+    if m_glued and m_glued.group(1) not in _SAFE_THAI_POST_ELLIPSIS_PARTICLES:
+        return s_pol[: m_glued.start() + 3]
+    return polished_txt
 
 
 async def _polish_manga_translations_gemma_async(
@@ -1568,6 +1605,7 @@ async def _polish_manga_translations_gemma_async(
         cand_raw = bubble_map.get(g_idx)
         if cand_raw and _is_valid_target_script(cand_raw, src_txt, target_lang_name):
             polished_txt = _sanitize_text_for_manga_font(cand_raw)
+            polished_txt = _strip_stray_post_ellipsis_artifact(src_txt, draft_vis, polished_txt, target_lang_name)
             # v17.18: Deterministic Thai gender-particle guardrail!
             # Prevents text-only Stage 2 proofreader from flipping a visually female speaker's
             # ending (`ค่ะ`/`คะ`/`นะคะ`) into male `ครับ` (e.g. Page 6 `#3 Clerk: คะ... ค่ะ -> คะ... ครับ`)!
