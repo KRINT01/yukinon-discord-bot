@@ -41,6 +41,7 @@ from media_context import (
     parse_docx_bytes,
     parse_xlsx_bytes_to_markdown,
     inspect_image_details_deep_async,
+    _download_remote_image_safe,
 )
 from image_engine import (
     send_chunked_response,
@@ -250,6 +251,19 @@ def _extract_clean_artist_or_topic_hint(
         m_at_all = re.findall(r"@([A-Za-z0-9_]{3,30})", fallback_cached_ctx)
         if m_at_all:
             return f"{m_at_all[-1]} Pixiv X".strip()
+
+    # 4. Manga/web-portal fallback (e.g. YanMaga Web): search author & works by title
+    for _src_txt in (primary_ctx, fallback_cached_ctx):
+        if not _src_txt:
+            continue
+        m_title = re.search(r"(?:Embed Title|Page Title):\s*([^\n]+)", _src_txt, re.IGNORECASE)
+        if m_title:
+            _clean_t = re.sub(r"【[^】]{1,24}】|\[[^\]]{1,24}\]", " ", m_title.group(1))
+            _clean_t = re.split(r"[|｜]", _clean_t)[0]
+            _clean_t = re.sub(r"[『』「」]", " ", _clean_t)
+            _clean_t = re.sub(r"\s+", " ", _clean_t).strip()
+            if len(_clean_t) >= 2:
+                return f"{_clean_t} manga author works"
 
     return ""
 
@@ -1106,6 +1120,38 @@ class GeneralAssistantActionView(AutoDisappearingView):
                                 "timestamp": time.time(),
                             })
                     break
+            # On-the-fly image recovery if /tmp cache missed (e.g. cold embed or TTL expired)
+            if not deep_visual_block and self.source_message is not None:
+                recovered_imgs: list[tuple[bytes, str]] = []
+                for att in (getattr(self.source_message, "attachments", None) or []):
+                    if getattr(att, "filename", "").lower().endswith(IMAGE_EXTENSIONS) and getattr(att, "size", 0) <= 10 * 1024 * 1024:
+                        try:
+                            raw_b = await att.read()
+                            if raw_b:
+                                recovered_imgs.append((raw_b, att.filename))
+                                break
+                        except Exception:
+                            pass
+                if not recovered_imgs:
+                    for emb in (getattr(self.source_message, "embeds", None) or []):
+                        img_u = getattr(getattr(emb, "image", None), "url", None) or getattr(getattr(emb, "thumbnail", None), "url", None)
+                        if img_u and isinstance(img_u, str):
+                            dl_res = await _download_remote_image_safe(img_u)
+                            if dl_res:
+                                recovered_imgs.append(dl_res)
+                                break
+                if recovered_imgs:
+                    deep_vis = await inspect_image_details_deep_async(recovered_imgs, prev_reply=self.bot_reply, post_meta_hint=self.source_ctx[:600])
+                    if deep_vis:
+                        deep_visual_block = f"\n\n=== Fresh Deep Visual Inspection (Ground Truth) ===\n{deep_vis}"
+            # Guard: NEVER run a blind visual-critique LLM call when no image pixels AND no Vision OCR exist!
+            if not deep_visual_block and "=== Vision Analysis & OCR ===" not in (self.source_ctx or "") and "=== Unified Multi-Image" not in (self.source_ctx or ""):
+                debug_log("ui", "ButtonClickBlocked", f"label='{btn_label}' reason=no_visual_image_or_ocr")
+                await _deliver_button_followup_cleanly(
+                    interaction,
+                    "ฉันไม่พบไฟล์ภาพต้นฉบับสำหรับข้อความนี้ในแคชแล้วค่ะ ถ้าอยากให้ช่วยเจาะลึกรายละเอียดภาพ ลองส่งภาพหรือลิงก์นั้นมาใหม่อีกครั้งนะคะ",
+                )
+                return
 
         search_hint_tag = ""
         verified_x_handles: list[str] = []
@@ -1464,7 +1510,7 @@ def build_contextual_suggestion_view(
                     False,
                 )
             )
-        else:
+        elif has_visual_image:
             specs.append(
                 (
                     "ดูรายละเอียดภาพเพิ่ม",
@@ -1472,6 +1518,16 @@ def build_contextual_suggestion_view(
                     discord.ButtonStyle.primary,
                     "__DEEP_IMAGE_INSPECT__",
                     False,
+                )
+            )
+        else:
+            specs.append(
+                (
+                    "เจาะลึกเนื้อเรื่อง & ตัวละคร",
+                    "📖",
+                    discord.ButtonStyle.primary,
+                    "ช่วยค้นหาข้อมูลและอธิบายเจาะลึกเรื่องย่อ ตัวละครหลัก และข้อมูลผู้แต่งของเรื่องนี้เพิ่มเติม โดยอ้างอิงเฉพาะข้อเท็จจริงที่มีหลักฐานยืนยัน (ห้ามแต่งข้อมูลเองและห้ามสร้างตาราง) ค่ะ",
+                    True,
                 )
             )
 

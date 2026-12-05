@@ -162,6 +162,7 @@ from ui_interactions import (
     get_previous_month_info,
     register_app_commands,
     should_attach_interactive_view,
+    has_valid_extracted_context,
     is_failure_or_refusal_reply,
 )
 from tools import ToolExecutionContext, TOOL_SPECS
@@ -1473,12 +1474,28 @@ async def on_message(message: discord.Message):
                 decision_plan["suppress_social_embeds"] = True
             else:
                 decision_plan = {"no_tables": True, "suppress_social_embeds": True}
-            user_request = (
-                f"{clean_prompt}\n"
-                "(ผู้ใช้ส่งลิงก์นี้มาให้ เล่าเหตุการณ์และบริบทของโพสต์โดยเชื่อมโยงแคปชัน ชื่อผู้วาด และบทสนทนาในภาพเป็นย่อหน้าสนทนาต่อเนื่อง "
-                "แปลบทพูดสำคัญให้เป็นธรรมชาติ คงชื่อผู้วาด/ศิลปินตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย (เช่น `<Original Artist Name> (@<handle>)`) "
-                "ใช้ชื่อตัวละครตาม Canonical Names ไม่ต้องวางลิงก์โพสต์ซ้ำ แล้วแทรกความเห็นส่วนตัวสั้นๆ ลงไปอย่างเป็นธรรมชาติโดยไม่ตั้งหัวข้อและไม่จบด้วยคำถามชวนคุย)"
-            )
+            is_social_post_link = bool(re.search(r"=== Embedded (?:X \(Twitter\)|Pixiv|Bluesky)", extracted_ctx or ""))
+            has_valid_link_ctx = has_valid_extracted_context(extracted_ctx)
+            if is_social_post_link:
+                user_request = (
+                    f"{clean_prompt}\n"
+                    "(ผู้ใช้ส่งลิงก์นี้มาให้ เล่าเหตุการณ์และบริบทของโพสต์โดยเชื่อมโยงแคปชัน ชื่อผู้วาด และบทสนทนาในภาพเป็นย่อหน้าสนทนาต่อเนื่อง "
+                    "แปลบทพูดสำคัญให้เป็นธรรมชาติ คงชื่อผู้วาด/ศิลปินตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย (เช่น `<Original Artist Name> (@<handle>)`) "
+                    "ใช้ชื่อตัวละครตาม Canonical Names ไม่ต้องวางลิงก์โพสต์ซ้ำ แล้วแทรกความเห็นส่วนตัวสั้นๆ ลงไปอย่างเป็นธรรมชาติโดยไม่ตั้งหัวข้อและไม่จบด้วยคำถามชวนคุย)"
+                )
+            elif has_valid_link_ctx:
+                user_request = (
+                    f"{clean_prompt}\n"
+                    "(ผู้ใช้ส่งลิงก์เว็บนี้มาให้ สรุปเนื้อหา เรื่องย่อ ข้อมูลผู้เขียน/ค่าย (เฉพาะที่ปรากฏจริงในข้อมูลหน้าเว็บ ผลวิเคราะห์ภาพปก หรือผลการค้นหาเท่านั้น) "
+                    "เป็นย่อหน้าสนทนาต่อเนื่องอย่างเป็นธรรมชาติ ไม่ต้องวางลิงก์ซ้ำ ห้ามเดาหรือแต่งชื่อผู้แต่งหรือเนื้อเรื่องที่ไม่ได้ปรากฏในข้อมูลขึ้นมาเองเด็ดขาด "
+                    "และแทรกความเห็นส่วนตัวสั้นๆ ลงไปโดยไม่ตั้งหัวข้อและไม่จบด้วยคำถามชวนคุย)"
+                )
+            else:
+                user_request = (
+                    f"{clean_prompt}\n"
+                    "(ผู้ใช้ส่งลิงก์เว็บนี้มาให้ แต่ระบบดึงเนื้อหาจากหน้าเว็บโดยตรงไม่สำเร็จ — หากมีข้อมูลจากผลการค้นหาเว็บให้สรุปเฉพาะข้อเท็จจริงที่มีหลักฐานยืนยันเท่านั้น "
+                    "หากไม่มีข้อมูลเพียงพอให้บอกตามตรงว่าไม่สามารถดึงรายละเอียดจากหน้าเว็บนี้ได้ ห้ามเดาชื่อผู้แต่งหรือแต่งเนื้อเรื่องจากชื่อ URL ขึ้นมาเองเด็ดขาด)"
+                )
         elif clean_prompt or spoken_clip_text:
             user_request = clean_prompt or spoken_clip_text
         elif message.stickers:

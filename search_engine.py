@@ -7,7 +7,8 @@ import ipaddress
 import xml.etree.ElementTree as ET
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from urllib.parse import urlparse, quote_plus, urljoin
+from html.parser import HTMLParser
+from urllib.parse import urlparse, quote_plus, urljoin, unquote
 
 import aiohttp
 import trafilatura
@@ -385,7 +386,7 @@ def update_and_get_channel_topic(user_text: str, channel_id: int = None) -> str:
     return ""
 
 
-def build_contextual_search_query(user_text: str, channel_id: int = None) -> str:
+def build_contextual_search_query(user_text: str, channel_id: int = None, fallback_context: str = "") -> str:
     hint_m = re.search(r"\[SEARCH_HINT:\s*([^\]]+?)\s*\]", user_text or "", re.IGNORECASE)
     if hint_m:
         clean_hint = re.sub(r"\s+", " ", hint_m.group(1)).strip()
@@ -445,7 +446,27 @@ def build_contextual_search_query(user_text: str, channel_id: int = None) -> str
 
     if subject_prefix and subject_prefix.lower() not in stripped.lower():
         return f"{subject_prefix} {stripped}".strip()[:140]
-    return (stripped or subject_prefix or raw)[:140]
+    candidate_q = (stripped or subject_prefix or raw).strip()
+    if candidate_q:
+        return candidate_q[:140]
+    # Bare-URL fallback: extract clean Page/Embed Title or percent-decoded URL slug + host
+    _fallback_q = ""
+    if fallback_context:
+        m_pt = re.search(r"(?:Page Title|Embed Title|Artwork Title / Caption):\s*([^\n]+)", fallback_context, re.IGNORECASE)
+        if m_pt:
+            _t = re.sub(r"【[^】]{1,24}】|\[[^\]]{1,24}\]", " ", m_pt.group(1))
+            _t = re.sub(r"[『』「」|｜]", " ", _t)
+            _fallback_q = re.sub(r"\s+", " ", _t).strip()
+    if not _fallback_q:
+        m_url = URL_REGEX.search(user_text or "")
+        if m_url:
+            parsed_u = urlparse(clean_url(m_url.group(0)))
+            host_u = (parsed_u.hostname or "").lower().removeprefix("www.")
+            segs = [unquote(s).replace("_", " ").replace("-", " ").strip() for s in parsed_u.path.split("/") if s.strip()]
+            segs = [s for s in segs if s.lower() not in ("comics", "comic", "manga", "anime", "title", "titles", "episode", "chapter", "wiki", "article", "articles", "news", "p", "view", "detail") and not s.isdigit()]
+            if segs:
+                _fallback_q = f"{segs[-1]} {host_u}".strip()
+    return _fallback_q[:140]
 
 
 _WEATHER_CONTEXT_FOR_EN_RAIN_REGEX = re.compile(
@@ -683,11 +704,156 @@ async def open_safe_public_url_async(
     raise ValueError(f"Too many redirects (> {max_redirects}).")
 
 
-async def fetch_webpage_async(url: str, max_chars: int = 14000, timeout_sec: float = 6.0) -> str:
-    """Async SSRF-validated webpage fetcher using pooled aiohttp + trafilatura HTML extraction."""
+class _HtmlHeadMetaParser(HTMLParser):
+    """Lightweight stdlib HTML `<head>` + JSON-LD metadata extractor for JS/SPA webpages."""
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.in_title = False
+        self.in_jsonld = False
+        self.title_parts: list[str] = []
+        self.meta: dict[str, str] = {}
+        self.jsonld_chunks: list[str] = []
+        self._cur_jsonld: list[str] = []
+
+    def handle_starttag(self, tag, attrs):
+        t = (tag or "").lower()
+        attr_map = {(k or "").lower(): (v or "") for k, v in (attrs or ())}
+        if t == "title":
+            self.in_title = True
+        elif t == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").strip().lower()
+            val = (attr_map.get("content") or "").strip()
+            if key and val and key not in self.meta:
+                self.meta[key] = val
+        elif t == "script" and "ld+json" in (attr_map.get("type") or "").lower():
+            self.in_jsonld = True
+            self._cur_jsonld = []
+
+    def handle_endtag(self, tag):
+        t = (tag or "").lower()
+        if t == "title":
+            self.in_title = False
+        elif t == "script" and self.in_jsonld:
+            self.in_jsonld = False
+            joined = "".join(self._cur_jsonld).strip()
+            if joined:
+                self.jsonld_chunks.append(joined)
+            self._cur_jsonld = []
+
+    def handle_data(self, data):
+        if self.in_title:
+            self.title_parts.append(data)
+        elif self.in_jsonld:
+            self._cur_jsonld.append(data)
+
+
+def _extract_html_head_metadata_sync(html_text: str, base_url: str = "") -> dict[str, str]:
+    """Extracts `<title>`, OpenGraph/Twitter meta tags, and JSON-LD fields (`author`, `description`, `image`)."""
+    if not html_text:
+        return {}
+    parser = _HtmlHeadMetaParser()
+    try:
+        parser.feed(html_text[:300000])
+        parser.close()
+    except Exception:
+        pass
+    m = parser.meta
+    title = m.get("og:title") or m.get("twitter:title") or re.sub(r"\s+", " ", "".join(parser.title_parts)).strip()
+    desc = m.get("og:description") or m.get("description") or m.get("twitter:description") or ""
+    author = m.get("author") or m.get("article:author") or ""
+    site_name = m.get("og:site_name") or ""
+    img_url = m.get("og:image") or m.get("twitter:image") or m.get("twitter:image:src") or ""
+    if img_url and base_url:
+        img_url = urljoin(base_url, img_url)
+
+    jsonld_genres: list[str] = []
+    for raw_j in parser.jsonld_chunks[:4]:
+        try:
+            obj = json.loads(raw_j)
+        except Exception:
+            continue
+        nodes = (
+            obj
+            if isinstance(obj, list)
+            else (obj.get("@graph") if isinstance(obj, dict) and isinstance(obj.get("@graph"), list) else [obj])
+        )
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            if not title and isinstance(node.get("name"), str):
+                title = node["name"].strip()
+            if not desc and isinstance(node.get("description"), str):
+                desc = node["description"].strip()
+            if not author:
+                auth_v = node.get("author") or node.get("creator")
+                if isinstance(auth_v, str):
+                    author = auth_v.strip()
+                elif isinstance(auth_v, dict) and isinstance(auth_v.get("name"), str):
+                    author = auth_v["name"].strip()
+                elif isinstance(auth_v, list):
+                    names = [
+                        (a.get("name") if isinstance(a, dict) else str(a)).strip()
+                        for a in auth_v if a
+                    ]
+                    author = ", ".join(n for n in names if n)
+            if not img_url:
+                im_v = node.get("image")
+                if isinstance(im_v, str):
+                    img_url = urljoin(base_url, im_v.strip()) if base_url else im_v.strip()
+                elif isinstance(im_v, dict) and isinstance(im_v.get("url"), str):
+                    img_url = urljoin(base_url, im_v["url"].strip()) if base_url else im_v["url"].strip()
+            g_v = node.get("genre")
+            if isinstance(g_v, str) and g_v.strip():
+                jsonld_genres.append(g_v.strip())
+            elif isinstance(g_v, list):
+                jsonld_genres.extend(str(x).strip() for x in g_v if str(x).strip())
+
+    out: dict[str, str] = {}
+    if title:
+        out["title"] = re.sub(r"\s+", " ", title).strip()[:300]
+    if site_name:
+        out["site_name"] = re.sub(r"\s+", " ", site_name).strip()[:120]
+    if author:
+        out["author"] = re.sub(r"\s+", " ", author).strip()[:160]
+    if desc:
+        out["description"] = re.sub(r"\s+", " ", desc).strip()[:2000]
+    if jsonld_genres:
+        out["genre"] = ", ".join(dict.fromkeys(jsonld_genres))[:160]
+    if img_url and img_url.startswith(("http://", "https://")):
+        out["image"] = img_url[:600]
+    return out
+
+
+def _format_html_head_metadata(meta: dict[str, str]) -> str:
+    if not meta:
+        return ""
+    lines: list[str] = []
+    if meta.get("title"):
+        lines.append(f"Page Title: {meta['title']}")
+    if meta.get("site_name"):
+        lines.append(f"Site: {meta['site_name']}")
+    if meta.get("author"):
+        lines.append(f"Author / Artist: {meta['author']}")
+    if meta.get("genre"):
+        lines.append(f"Genre / Tags: {meta['genre']}")
+    if meta.get("description"):
+        lines.append(f"Page Synopsis / Description:\n{meta['description']}")
+    return "\n".join(lines)
+
+
+async def fetch_webpage_with_metadata_async(
+    url: str, max_chars: int = 14000, timeout_sec: float = 6.0
+) -> tuple[str, dict[str, str]]:
+    """
+    Async SSRF-validated webpage fetcher combining stdlib `<head>` OpenGraph/JSON-LD
+    metadata extraction with `trafilatura` body extraction so JS/SPA pages (like manga
+    portals) still return their real title, full synopsis, author, and `og:image`.
+    """
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "ja,th;q=0.9,en-US;q=0.8,en;q=0.7",
     }
     session = get_http_session()
     async with await open_safe_public_url_async(
@@ -698,14 +864,15 @@ async def fetch_webpage_async(url: str, max_chars: int = 14000, timeout_sec: flo
         ctype = (resp.headers.get("Content-Type") or "").lower()
         if ctype and not any(k in ctype for k in ("text/", "xml", "json", "xhtml")):
             raise RuntimeError(f"Non-text content type `{ctype}`.")
-        # Cap downloaded HTML at 1.5 MB to protect 512MB RAM
         raw_chunks = bytearray()
         async for chunk in resp.content.iter_chunked(65536):
             raw_chunks.extend(chunk)
             if len(raw_chunks) >= 1536 * 1024:
                 break
         html_text = raw_chunks.decode("utf-8", errors="replace")
+        final_url = str(getattr(resp, "url", None) or url)
 
+    meta = await asyncio.to_thread(_extract_html_head_metadata_sync, html_text, final_url)
     extracted = await asyncio.to_thread(
         trafilatura.extract,
         html_text,
@@ -713,11 +880,30 @@ async def fetch_webpage_async(url: str, max_chars: int = 14000, timeout_sec: flo
         include_comments=False,
         favor_precision=True,
     )
-    if not extracted:
-        debug_log("web", "FetchWebpageEmpty", f"url={url[:90]} status={resp.status} html={len(html_text)}c")
+    body_text = (extracted or "").strip()
+    meta_header = _format_html_head_metadata(meta)
+    parts: list[str] = []
+    if meta_header:
+        parts.append(f"=== Webpage Metadata ===\n{meta_header}")
+    if body_text:
+        parts.append(body_text)
+    combined = "\n\n".join(parts).strip()
+    if not combined:
+        debug_log("web", "FetchWebpageEmpty", f"url={url[:90]} status={resp.status} html={len(html_text)}c meta_keys={list(meta.keys())}")
         raise RuntimeError("No readable article text found on page.")
-    debug_log("web", "FetchWebpage", f"url={url[:90]} status={resp.status} html={len(html_text)}c extracted={len(extracted)}c", preview=extracted)
-    return extracted[:max_chars]
+    debug_log(
+        "web",
+        "FetchWebpage",
+        f"url={url[:90]} status={resp.status} html={len(html_text)}c meta={list(meta.keys())} body={len(body_text)}c out={len(combined)}c",
+        preview=combined,
+    )
+    return combined[:max_chars], meta
+
+
+async def fetch_webpage_async(url: str, max_chars: int = 14000, timeout_sec: float = 6.0) -> str:
+    """Async SSRF-validated webpage fetcher returning metadata + extracted article text."""
+    combined, _ = await fetch_webpage_with_metadata_async(url, max_chars=max_chars, timeout_sec=timeout_sec)
+    return combined
 
 
 # ==============================================================================

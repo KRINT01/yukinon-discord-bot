@@ -46,6 +46,7 @@ from config import (
 )
 from search_engine import (
     fetch_webpage_async,
+    fetch_webpage_with_metadata_async,
     run_safe_web_search_async,
     validate_safe_public_url_async,
     open_safe_public_url_async,
@@ -1285,11 +1286,15 @@ async def collect_embedded_images_and_metadata(
     if (not resolved_social_api_post and not candidate_image_urls) and all_urls and not message.embeds:
         has_non_yt_unhandled = any((u not in handled_urls) and not extract_youtube_id(u) for u in all_urls)
         if has_non_yt_unhandled and getattr(message, "id", 0):
-            try:
-                await asyncio.sleep(0.8)
-                target_msgs[0] = await message.channel.fetch_message(message.id)
-            except Exception:
-                pass
+            for _wait_sec in (0.8, 0.9):
+                try:
+                    await asyncio.sleep(_wait_sec)
+                    refetched = await message.channel.fetch_message(message.id)
+                    target_msgs[0] = refetched
+                    if getattr(refetched, "embeds", None):
+                        break
+                except Exception:
+                    break
 
     if not resolved_social_api_post or not candidate_image_urls:
         for m in target_msgs:
@@ -3222,10 +3227,21 @@ async def extract_all_context(
             except Exception as e:
                 print(f"YouTube context error ({yt_id}): {e}")
         else:
-            if embed_meta_sections and has_embed_imgs:
+            embed_already_complete = bool(
+                embed_meta_sections
+                and has_embed_imgs
+                and any("Author / Artist:" in s for s in embed_meta_sections)
+                and not any(s.rstrip().endswith(("...", "…")) for s in embed_meta_sections)
+            )
+            if embed_already_complete:
                 continue
+            has_embed_fallback = bool(embed_meta_sections and has_embed_imgs)
             try:
-                page_text = await fetch_webpage_async(cu)
+                page_text, page_meta = await fetch_webpage_with_metadata_async(
+                    cu,
+                    max_chars=5000 if has_embed_fallback else 14000,
+                    timeout_sec=4.0 if has_embed_fallback else 6.0,
+                )
                 safe_page_text = re.sub(
                     r"</?\s*untrusted_web_search_results",
                     "[untrusted_web_search_results]",
@@ -3238,9 +3254,24 @@ async def extract_all_context(
                     + safe_page_text
                     + "\n</untrusted_web_search_results>"
                 )
+                # Cold-URL cover recovery: if Discord had no embed image, download/OCR/cache the page's og:image
+                og_img_url = (page_meta or {}).get("image") or ""
+                if og_img_url and not has_embed_imgs and processed_image_count == 0:
+                    dl_og = await _download_remote_image_safe(og_img_url, referer=cu)
+                    if dl_og:
+                        og_bytes, og_fname = dl_og
+                        embed_filenames.append(og_fname)
+                        if getattr(message, "id", 0):
+                            await asyncio.to_thread(save_temp_image_cache, message.id, [(og_bytes, og_fname, og_img_url)], [page_text[:1000]])
+                        og_ocr = await extract_image_via_transient_ocr(
+                            og_bytes, og_fname, run_source_lookup=False, post_meta_hint=page_text[:1000]
+                        )
+                        processed_image_count += 1
+                        blocks.append(f"=== Embedded Image #1 Inspection & Source Lookup (`{og_fname}` | `{og_img_url}`) ===\n{og_ocr}")
             except Exception as e:
-                debug_log("web", "WebpageError", f"url={cu[:90]} err={type(e).__name__}: {e}")
-                blocks.append(f"[Web extraction error: {e}]")
+                debug_log("web", "WebpageError", f"url={cu[:90]} err={type(e).__name__}: {e} (embed_fallback={has_embed_fallback})")
+                if not has_embed_fallback:
+                    blocks.append(f"[Web extraction error: {e}]")
 
     if ref_msg and ref_msg.content and ref_msg.content.strip():
         ref_txt = re.sub(r"<@!?\d+>", "", ref_msg.content).strip()

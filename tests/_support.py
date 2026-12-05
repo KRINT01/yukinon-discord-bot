@@ -43,6 +43,20 @@ class _MissingPackageStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Load
         mod = MagicMock(name=spec.name)
         mod.__path__ = []
         mod.__spec__ = spec
+        if spec.name == "discord":
+            class _StubDiscordUiBase:
+                def __init_subclass__(cls, **kwargs):
+                    super().__init_subclass__()
+
+                def __init__(self, *args, **kwargs):
+                    pass
+
+                def add_item(self, *args, **kwargs):
+                    pass
+
+            mod.ui.View = _StubDiscordUiBase
+            mod.ui.Modal = _StubDiscordUiBase
+            mod.ui.Button = _StubDiscordUiBase
         return mod
 
     def exec_module(self, module):

@@ -334,7 +334,7 @@ async def query_ai_chat(
                 channel_memory[channel_id].append({"role": "assistant", "content": instant_reply})
             return instant_reply, False
 
-    did_search = "<untrusted_web_search_results" in prompt
+    did_search = "<untrusted_web_search_results query=" in prompt
     working_prompt = prompt
 
     dec_route = plan.get("route")
@@ -662,7 +662,7 @@ async def query_ai_chat(
     debug_log(
         "web",
         "SearchGate",
-        f"should_search={should_run_web_search} did_search={did_search} has_tag={'<untrusted_web_search_results' in working_prompt} "
+        f"should_search={should_run_web_search} did_search={did_search} has_search_tag={'<untrusted_web_search_results query=' in working_prompt} has_url_tag={'<untrusted_web_search_results url=' in working_prompt} "
         f"bare_media={is_bare_scraped_media} dec_search={dec_needs_search}({dec_search_conf:.2f}) dom={effective_search_domain or 'auto'} recheck={is_image_recheck or is_artifact_recheck}",
     )
     # Pre-fetch web search for direct search/correction queries (skip pre-fetch on compound prompts so native tools fan out cleanly!)
@@ -670,10 +670,10 @@ async def query_ai_chat(
         allow_agentic_search
         and not is_weather_query
         and not is_compound
-        and "<untrusted_web_search_results" not in working_prompt
+        and "<untrusted_web_search_results query=" not in working_prompt
         and should_run_web_search
     ):
-        contextual_q = build_contextual_search_query(raw_user_query, channel_id=channel_id)
+        contextual_q = build_contextual_search_query(raw_user_query, channel_id=channel_id, fallback_context=working_prompt)
         debug_log("web", "SearchQuery", f"q='{contextual_q}' active_topic='{active_topic}'")
         if contextual_q and re.search(r"[A-Za-z0-9\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF]{2,}", contextual_q):
             search_block = await run_safe_web_search_async(
@@ -685,7 +685,7 @@ async def query_ai_chat(
 
     if is_user_correction and not is_image_recheck and not is_artifact_recheck:
         arbitrator_verdict_note = ""
-        if channel_id is not None and "<untrusted_web_search_results" in working_prompt:
+        if channel_id is not None and "<untrusted_web_search_results query=" in working_prompt:
             prev_assistant_turn = ""
             for hist_m in reversed(list(channel_memory.get(channel_id) or ())):
                 if hist_m.get("role") == "assistant" and hist_m.get("content"):
@@ -726,7 +726,7 @@ async def query_ai_chat(
                             "บอกตามตรงว่าข้อมูลจากการค้นหายังไม่เพียงพอจะฟันธง และหลีกเลี่ยงการแต่งข้อมูลเพิ่ม"
                         )
 
-        if "<untrusted_web_search_results" in working_prompt:
+        if "<untrusted_web_search_results query=" in working_prompt:
             fact_check_evidence_line = "ตรวจสอบกับหลักฐานใน `<untrusted_web_search_results>` ด้านบนอย่างตรงไปตรงมา (หรือเรียก `web_search` เพิ่มได้หากจำเป็น):"
         elif active_tool_ctx:
             fact_check_evidence_line = "ยังไม่มีผลการค้นหาในบริบท ให้เรียก `web_search` ตรวจสอบก่อนตอบอย่างตรงไปตรงมา:"
