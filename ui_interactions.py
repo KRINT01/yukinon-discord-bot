@@ -17,6 +17,8 @@ from config import (
     PURE_DATETIME_PATTERN,
     channel_last_attachment,
     api_log,
+    begin_turn_trace,
+    debug_log,
     get_cached_channel_attachments,
     load_temp_image_cache,
     get_temp_image_cache_count,
@@ -1041,6 +1043,7 @@ class GeneralAssistantActionView(AutoDisappearingView):
         use_search: bool = True,
     ):
         await interaction.response.defer(thinking=True)
+        begin_turn_trace(self.channel_id, f"[Button:{btn_label}] {self.user_query}", kind="button")
 
         is_deep_img = (instruction == "__DEEP_IMAGE_INSPECT__")
         is_artist_btn = ("ศิลปิน" in btn_label) or ("ผลงาน" in btn_label)
@@ -1135,6 +1138,11 @@ class GeneralAssistantActionView(AutoDisappearingView):
                 if topic_hint:
                     search_hint_tag = f"\n[SEARCH_HINT: {topic_hint}]"
 
+        debug_log(
+            "ui",
+            "ButtonClick",
+            f"label='{btn_label}' deep_img={is_deep_img} use_search={use_search} src_ctx={len(self.source_ctx)}c deep_vis={len(deep_visual_block)}c cache_hit={bool(deep_visual_block)} hint='{search_hint_tag.strip()}'",
+        )
         forbid_tables_here = bool(is_artist_btn or is_lore_btn or is_deep_img)
 
         btn_search_domain = (
@@ -1359,6 +1367,11 @@ def build_contextual_suggestion_view(
         has_artist_or_social=has_artist_or_social,
         triage_type=triage_type,
         has_visual_image=has_visual_image,
+    )
+    debug_log(
+        "ui",
+        "BuildButtons",
+        f"domain={domain} dec_dom={dec_domain or 'none'} triage={triage_type or 'none'} has_img={has_visual_image} foreign_dlg={has_foreign_dialogue} mode={'dynamic' if dynamic_specs else 'static'} dyn_labels={[s[0] for s in (dynamic_specs or [])]}",
     )
     if dynamic_specs:
         return GeneralAssistantActionView(

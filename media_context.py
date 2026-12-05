@@ -38,6 +38,7 @@ from config import (
     state,
     clean_url,
     api_log,
+    debug_log,
     get_http_session,
     prune_stale_attachments,
     release_unused_memory,
@@ -1327,6 +1328,7 @@ async def collect_embedded_images_and_metadata(
                 raw_b, fname = res
                 downloaded_images.append((raw_b, fname, img_u))
 
+    debug_log("web", "EmbedCollect", f"urls={len(all_urls)} social_api={resolved_social_api_post} embeds={len(getattr(target_msgs[0], 'embeds', None) or [])} meta={len(metadata_sections)} imgs={len(downloaded_images)} handled={len(handled_urls)}", preview="\n".join(metadata_sections))
     return downloaded_images, metadata_sections, handled_urls
 
 
@@ -2163,6 +2165,7 @@ async def _extract_multi_images_single_vision_batch(
                         cleaned_out = f"{cleaned_out}\n\n=== Web Verification for Multi-Image Post (`{verify_q}`) ===\n{web_verify[:2200]}"
                 except Exception:
                     pass
+        debug_log("ocr", "MultiImageOCR", f"pages={len(encoded_images)} triage={triage_type or 'none'} gemini_t1={used_gemini_tier1} out_len={len(cleaned_out)} web_q={q_match.group(1)[:60] if q_match else 'none'}", preview=cleaned_out)
         return cleaned_out
 
     async def _run_multi_vision_fallbacks() -> str:
@@ -2653,6 +2656,7 @@ async def recheck_image_ocr_verification_async(
         vis_out = await call_groq_vision_chat(
             audit_prompt, mime_type, b64_img, max_tokens=3072, timeout_sec=22, purpose="Image OCR Re-Check Groq"
         )
+    debug_log("ocr", "ImageRecheckAudit", f"file={fname} out_len={len(vis_out or '')}", preview=vis_out or "")
     b64_img = ""
     release_unused_memory()
     return (vis_out or "").strip()
@@ -2947,6 +2951,7 @@ async def extract_image_via_transient_ocr(
             except Exception:
                 pass
 
+    debug_log("ocr", "SingleImageOCR", f"file={filename} triage={triage_type or 'none'}({triage_conf:.2f}) gemini_t1={used_gemini_tier1} vis_len={len(vision_result)} web_q={q_match.group(1)[:60] if q_match else 'none'}", preview=vision_result)
     return "\n\n".join(out_parts) if out_parts else "[OCR could not extract text from image]"
 
 
@@ -3234,6 +3239,7 @@ async def extract_all_context(
                     + "\n</untrusted_web_search_results>"
                 )
             except Exception as e:
+                debug_log("web", "WebpageError", f"url={cu[:90]} err={type(e).__name__}: {e}")
                 blocks.append(f"[Web extraction error: {e}]")
 
     if ref_msg and ref_msg.content and ref_msg.content.strip():
@@ -3266,4 +3272,5 @@ async def extract_all_context(
             "msg_id": int(getattr(message, "id", 0) or 0),
             "timestamp": time.time(),
         })
+    debug_log("web", "ExtractAllContext", f"blocks={len(blocks)} chars={len(joined_context)} imgs={processed_image_count} is_code={has_code_file}", preview=joined_context)
     return joined_context, " ".join(voice_clip_transcripts).strip()

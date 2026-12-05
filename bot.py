@@ -1,3 +1,4 @@
+import io
 import os
 import re
 import math
@@ -74,6 +75,9 @@ from config import (
     state,
     davey,
     api_log,
+    begin_turn_trace,
+    debug_log,
+    handle_debug_command_args,
     get_http_session,
     release_unused_memory,
     load_temp_image_cache,
@@ -1029,6 +1033,7 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
         await process_manga_translation_request(msg, clean_q)
         return
 
+    begin_turn_trace(getattr(channel, "id", None), clean_q or raw_prompt, kind="yukipedia")
     async with channel.typing():
         extracted_ctx, spoken_clip_text = await extract_all_context(msg)
         effective_query = clean_q or spoken_clip_text
@@ -1264,6 +1269,7 @@ async def on_message(message: discord.Message):
                 await send_generated_image_to_channel(message.channel, clean_prompt, reply_to=message)
             return
 
+    begin_turn_trace(message.channel.id, clean_prompt, kind="chat")
     # 1. Single-Pass vs PreRoute Decision-1 Orchestration (context-aware with last 2 turns of channel_memory!)
     # Bundle 2: When an image is uploaded, PreRoute also evaluates ImageTriage in the SAME pass AND
     # decodes the first image ONCE to produce both the 512px PreRoute thumb & OCR JPEG!
@@ -1493,6 +1499,13 @@ async def on_message(message: discord.Message):
         full_prompt = f"{user_request}\n\n{extra_blocks}" if extra_blocks else user_request
         chat_mode = "code" if use_coder else "general"
         sys_prompt = CODE_SYSTEM_PROMPT if use_coder else FAST_SYSTEM_PROMPT
+        debug_log(
+            "route",
+            "OnMessageDispatch",
+            f"mode={chat_mode} use_coder={use_coder} dec={dec_route}({dec_conf:.2f}) bare_link={is_bare_link_only} "
+            f"recheck_img={is_image_recheck_turn} recheck_art={is_artifact_recheck_turn} ctx_len={len(extracted_ctx or '')}",
+            preview=extracted_ctx or "",
+        )
 
         tool_ctx = ToolExecutionContext(
             channel_id=message.channel.id,
@@ -1855,6 +1868,7 @@ async def yukipedia_command(ctx, *, query: str = ""):
 
 @bot.command(name="ask")
 async def ask_fast(ctx, *, prompt: str = ""):
+    begin_turn_trace(ctx.channel.id, prompt, kind="ask")
     async with ctx.typing():
         ctx_text, _ = await extract_all_context(ctx.message)
         effective_prompt = prompt.strip() or (
@@ -1924,6 +1938,7 @@ async def ask_fast(ctx, *, prompt: str = ""):
 
 @bot.command(name="code", aliases=["review", "diff", "trace"])
 async def ask_code(ctx, *, prompt: str = "วิเคราะห์โค้ดหรือ Stack Trace ที่แนบมาและระบุ Root Cause พร้อมวิธีแก้ไข"):
+    begin_turn_trace(ctx.channel.id, prompt, kind="code")
     async with ctx.typing():
         ctx_text, _ = await extract_all_context(ctx.message)
         tool_ctx = ToolExecutionContext(
@@ -1966,6 +1981,7 @@ async def ask_code(ctx, *, prompt: str = "วิเคราะห์โค้�
 
 @bot.command(name="source", aliases=["sauce", "whatis", "วาร์ป"])
 async def source_command(ctx, *, question: str = ""):
+    begin_turn_trace(ctx.channel.id, question or ctx.message.content, kind="source")
     async with ctx.typing():
         ctx_text, _ = await extract_all_context(ctx.message)
         if not ctx_text:
@@ -2147,6 +2163,22 @@ async def remind_command(ctx, *, args: str = ""):
     """`!remind <when> <message>` | `!remind list` | `!remind cancel <id|all>`"""
     reply, rem_id = await process_reminder_request(ctx.message, args.strip(), strict=True)
     await _send_reminder_reply(ctx.channel, ctx.message, ctx.author.id, reply, rem_id)
+
+
+@bot.command(name="debug", aliases=["dbg"])
+async def debug_command(ctx, *, args: str = ""):
+    """Owner-only live debug logger & per-channel turn trace inspector."""
+    if not is_owner_user(ctx.author):
+        await ctx.send("คำสั่งนี้ให้เฉพาะเจ้าของบอทใช้เท่านั้นนะคะ")
+        return
+    reply_msg, file_text, fname = handle_debug_command_args(args, ctx.channel.id)
+    if file_text:
+        await ctx.send(
+            content=reply_msg,
+            file=discord.File(io.StringIO(file_text), filename=fname or "debug_trace.txt"),
+        )
+        return
+    await ctx.send(reply_msg)
 
 
 _LEXICON_HELP = (

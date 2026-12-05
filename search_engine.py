@@ -46,6 +46,7 @@ from config import (
     state,
     clean_url,
     api_log,
+    debug_log,
     get_http_session,
     channel_has_recent_code_attachment,
 )
@@ -713,7 +714,9 @@ async def fetch_webpage_async(url: str, max_chars: int = 14000, timeout_sec: flo
         favor_precision=True,
     )
     if not extracted:
+        debug_log("web", "FetchWebpageEmpty", f"url={url[:90]} status={resp.status} html={len(html_text)}c")
         raise RuntimeError("No readable article text found on page.")
+    debug_log("web", "FetchWebpage", f"url={url[:90]} status={resp.status} html={len(html_text)}c extracted={len(extracted)}c", preview=extracted)
     return extracted[:max_chars]
 
 
@@ -1329,6 +1332,12 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
         f"จงใช้เฉพาะข้อเท็จจริงที่มีอยู่ในข้อมูลนี้เท่านั้น ห้ามแต่งชื่ออาวุธ ชื่อคลาส ชื่อบริษัท หรือเนื้อเรื่องที่ไม่มีในข้อมูลนี้ขึ้นมาเองเด็ดขาด!]\n"
         f"{joined_results}\n"
         f"</untrusted_web_search_results>"
+    )
+    debug_log(
+        "web",
+        "WebSearchDone",
+        f"q='{clean_q[:70]}' dom={dom or 'auto'} raw_hits={len(hits)} kept={len(selected_items)} scraped={len(scraped_excerpts)} out={len(output_block)}c titles={[(x.get('title') or '')[:32] for x in selected_items[:4]]}",
+        preview=joined_results,
     )
     _store_cached_search(cache_key, output_block)
     return output_block

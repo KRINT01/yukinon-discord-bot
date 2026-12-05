@@ -7,8 +7,10 @@ import time
 import shutil
 import ctypes
 import asyncio
+import uuid
 import tempfile
 import ipaddress
+import contextvars
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from collections import defaultdict, deque
@@ -348,6 +350,338 @@ channel_last_weather = BoundedChannelDict(maxsize=MAX_CACHED_CHANNELS)
 voice_wake_word_enabled = defaultdict(lambda: False)
 # Active in-RAM passive Voice Scribe sessions keyed by guild_id (cleared on stop/leave/disconnect)
 voice_scribe_sessions: dict[int, dict] = {}
+
+# ==============================================================================
+# OWNER-ONLY RUNTIME DEBUG LOGGER & PER-CHANNEL TURN TRACE RING BUFFER (`!debug`)
+# ==============================================================================
+DEBUG_DEFAULT_TTL_MINUTES = 60
+DEBUG_VALID_LEVELS = ("summary", "verbose")
+DEBUG_VALID_FILTERS = ("all", "web", "ocr", "route", "llm", "ui", "manga")
+DEBUG_MAX_TRACES_PER_CHANNEL = 5
+DEBUG_MAX_EVENTS_PER_TRACE = 32
+
+_DEBUG_TRACE_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "yukinon_debug_trace", default=None
+)
+channel_debug_traces: BoundedChannelDefaultDict = BoundedChannelDefaultDict(
+    lambda: deque(maxlen=DEBUG_MAX_TRACES_PER_CHANNEL), maxsize=MAX_CACHED_CHANNELS
+)
+_debug_runtime_cfg: dict = {
+    "enabled": False,
+    "level": "summary",
+    "filter": "all",
+    "expires_at": 0.0,  # 0.0 = no auto-off timer when enabled
+    "enabled_at": 0.0,
+}
+
+_DEBUG_B64_DATA_URI_RE = re.compile(r"data:image/[a-z0-9.+-]+;base64,[A-Za-z0-9+/=]{24,}", re.IGNORECASE)
+_DEBUG_B64_BLOB_RE = re.compile(r"(?<![A-Za-z0-9_])(?=[A-Za-z0-9+/]*[0-9+/])[A-Za-z0-9+/]{160,}={0,2}(?![A-Za-z0-9_])")
+_DEBUG_SECRET_KV_RE = re.compile(
+    r"(\b(?:api[_-]?key|token|authorization|key)\s*[=:]\s*(?:Bearer\s+)?)([A-Za-z0-9._\-]{12,})",
+    re.IGNORECASE,
+)
+
+
+def _scrub_debug_text(text: str) -> str:
+    """Strips configured API secrets, bearer tokens, and raw base64 blobs from debug output."""
+    if not text:
+        return ""
+    s = str(text)
+    for secret in (
+        DISCORD_TOKEN,
+        GEMINI_API_KEY,
+        GROQ_API_KEY,
+        CF_API_TOKEN,
+        OPENROUTER_API_KEY,
+        TAVILY_API_KEY,
+        SAUCENAO_API_KEY,
+    ):
+        if secret and len(secret) >= 8 and secret in s:
+            s = s.replace(secret, "[REDACTED]")
+    s = _DEBUG_SECRET_KV_RE.sub(r"\1[REDACTED]", s)
+    s = _DEBUG_B64_DATA_URI_RE.sub("<data-uri-base64-omitted>", s)
+    s = _DEBUG_B64_BLOB_RE.sub("<base64-omitted>", s)
+    return s
+
+
+def _compact_debug_preview(text: str, max_len: int) -> str:
+    cleaned = re.sub(r"\s+", " ", _scrub_debug_text(text or "")).strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[: max(16, max_len - 3)].rstrip() + "..."
+
+
+def _refresh_debug_expiry() -> None:
+    if _debug_runtime_cfg["enabled"]:
+        exp = float(_debug_runtime_cfg.get("expires_at") or 0.0)
+        if exp > 0.0 and time.time() >= exp:
+            _debug_runtime_cfg["enabled"] = False
+            _debug_runtime_cfg["expires_at"] = 0.0
+            api_log("DebugMode -> auto-disabled (TTL expired)")
+
+
+def is_debug_enabled(category: str = "all") -> bool:
+    _refresh_debug_expiry()
+    if not _debug_runtime_cfg["enabled"]:
+        return False
+    flt = _debug_runtime_cfg.get("filter", "all")
+    if flt == "all" or category in ("all", "turn"):
+        return True
+    return str(category or "").strip().lower() == flt
+
+
+def set_debug_mode(
+    enabled: bool | None = None,
+    minutes: int | None = None,
+    level: str | None = None,
+    cat_filter: str | None = None,
+) -> dict:
+    _refresh_debug_expiry()
+    now = time.time()
+    if level is not None:
+        lv = str(level).strip().lower()
+        if lv in ("sum", "short", "brief"):
+            lv = "summary"
+        elif lv in ("v", "full", "detail", "detailed"):
+            lv = "verbose"
+        if lv not in DEBUG_VALID_LEVELS:
+            raise ValueError(f"invalid_level:{level}")
+        _debug_runtime_cfg["level"] = lv
+    if cat_filter is not None:
+        cf = str(cat_filter).strip().lower()
+        if cf not in DEBUG_VALID_FILTERS:
+            raise ValueError(f"invalid_filter:{cat_filter}")
+        _debug_runtime_cfg["filter"] = cf
+    if enabled is not None:
+        _debug_runtime_cfg["enabled"] = bool(enabled)
+        if enabled:
+            ttl_m = DEBUG_DEFAULT_TTL_MINUTES if minutes is None else max(0, min(1440, int(minutes)))
+            _debug_runtime_cfg["enabled_at"] = now
+            _debug_runtime_cfg["expires_at"] = (now + ttl_m * 60.0) if ttl_m > 0 else 0.0
+        else:
+            _debug_runtime_cfg["expires_at"] = 0.0
+    return get_debug_status()
+
+
+def get_debug_status(channel_id: int | None = None) -> dict:
+    _refresh_debug_expiry()
+    now = time.time()
+    exp = float(_debug_runtime_cfg.get("expires_at") or 0.0)
+    rem_min = max(0, int((exp - now + 59) // 60)) if (_debug_runtime_cfg["enabled"] and exp > now) else 0
+    ch_traces = len(channel_debug_traces.get(channel_id) or ()) if channel_id is not None else 0
+    return {
+        "enabled": bool(_debug_runtime_cfg["enabled"]),
+        "level": str(_debug_runtime_cfg["level"]),
+        "filter": str(_debug_runtime_cfg["filter"]),
+        "remaining_minutes": rem_min,
+        "unlimited": bool(_debug_runtime_cfg["enabled"] and exp == 0.0),
+        "channel_traces": ch_traces,
+    }
+
+
+def begin_turn_trace(channel_id: int | None, user_preview: str = "", kind: str = "chat") -> str:
+    """Starts a per-turn trace context (always recorded in the tiny 5-turn ring buffer)."""
+    trace_id = f"t-{uuid.uuid4().hex[:4]}"
+    ts_str = datetime.now(ZoneInfo("Asia/Bangkok")).strftime("%H:%M:%S")
+    rec = {
+        "id": trace_id,
+        "ts": ts_str,
+        "started_at": time.monotonic(),
+        "channel_id": channel_id,
+        "kind": str(kind or "chat"),
+        "input": _compact_debug_preview(user_preview, 240),
+        "events": [],
+    }
+    _DEBUG_TRACE_CTX.set(rec)
+    if channel_id is not None:
+        channel_debug_traces[channel_id].append(rec)
+    if is_debug_enabled("turn"):
+        sys.stderr.write(
+            f"[{ts_str}] [DBG][{trace_id}] [turn] START kind={rec['kind']} ch={channel_id} "
+            f"input='{rec['input']}'\n"
+        )
+        sys.stderr.flush()
+    return trace_id
+
+
+def debug_log(category: str, event: str, detail: str = "", *, preview: str = "") -> None:
+    """
+    Records a structured stage event to the active turn's ring buffer (for `!debug last`)
+    and streams `[DBG]` lines to Render stderr when `!debug` is enabled. Zero overhead when idle.
+    """
+    cat = str(category or "general").strip().lower()
+    live_on = is_debug_enabled(cat)
+    trace = _DEBUG_TRACE_CTX.get()
+    if not live_on and trace is None:
+        return
+
+    ts_str = datetime.now(ZoneInfo("Asia/Bangkok")).strftime("%H:%M:%S")
+    clean_detail = _compact_debug_preview(detail, 320) if detail else ""
+    prev_summary = _compact_debug_preview(preview, 260) if preview else ""
+    prev_verbose = _compact_debug_preview(preview, 1100) if preview else ""
+
+    if trace is not None and len(trace["events"]) < DEBUG_MAX_EVENTS_PER_TRACE:
+        trace["events"].append({
+            "ts": ts_str,
+            "cat": cat,
+            "event": str(event),
+            "detail": clean_detail,
+            "preview_summary": prev_summary,
+            "preview_verbose": prev_verbose,
+        })
+
+    if live_on:
+        tid = trace["id"] if trace else "no-turn"
+        is_verbose = (_debug_runtime_cfg.get("level") == "verbose")
+        prev_out = prev_verbose if is_verbose else prev_summary
+        parts = [p for p in (clean_detail, f"preview='{prev_out}'" if prev_out else "") if p]
+        body = " | ".join(parts)
+        sys.stderr.write(f"[{ts_str}] [DBG][{tid}] [{cat}] {event}" + (f" -> {body}\n" if body else "\n"))
+        sys.stderr.flush()
+
+
+def format_channel_trace(
+    channel_id: int | None,
+    index_from_last: int = 1,
+    verbose: bool = False,
+) -> tuple[str, str]:
+    """Formats a recorded turn trace from `channel_debug_traces`. Returns `(trace_id, formatted_text)`."""
+    if channel_id is None:
+        return "", ""
+    traces = list(channel_debug_traces.get(channel_id) or ())
+    if not traces:
+        return "", ""
+    idx = max(1, min(len(traces), int(index_from_last)))
+    rec = traces[-idx]
+    lines = [
+        f"=== Debug Trace {rec['id']} ({rec['ts']} | kind={rec['kind']} | #{idx} from latest of {len(traces)}) ===",
+        f"Input: {rec.get('input') or '(empty)'}",
+        "",
+    ]
+    for ev in rec.get("events") or ():
+        prev = ev.get("preview_verbose") if verbose else ev.get("preview_summary")
+        parts = [p for p in (ev.get("detail"), f"preview='{prev}'" if prev else "") if p]
+        suffix = f" -> {' | '.join(parts)}" if parts else ""
+        lines.append(f"[{ev['ts']}] [{ev['cat']}] {ev['event']}{suffix}")
+    if not rec.get("events"):
+        lines.append("(No trace events recorded for this turn)")
+    return rec["id"], "\n".join(lines)
+
+
+_DEBUG_HELP_TEXT = (
+    "**`!debug` (เฉพาะเจ้าของบอท)**\n"
+    "- `!debug` — สลับเปิด/ปิด Live `[DBG]` logs บน Render (เปิดค่าเริ่มต้นปิดอัตโนมัติใน 60 นาที)\n"
+    "- `!debug [นาที]` หรือ `!debug on [นาที]` — เปิดแบบระบุเวลาปิดอัตโนมัติ (`0` = เปิดค้างจนกว่าจะปิดเอง)\n"
+    "- `!debug off` — ปิด Live logs ทันที\n"
+    "- `!debug level <summary|verbose>` — ปรับความละเอียดของ preview (`summary` ~260 ตัวอักษร / `verbose` ~1100 ตัวอักษร)\n"
+    "- `!debug filter <all|web|ocr|route|llm|ui|manga>` — กรองดูเฉพาะหมวดที่สนใจ\n"
+    "- `!debug status` — ดูสถานะปัจจุบัน\n"
+    "- `!debug last [full|1-5]` — ดู trace ย้อนหลังของรอบล่าสุดในห้องนี้ (บันทึกย้อนหลัง 5 รอบเสมอแม้ปิด Live log)"
+)
+
+
+def handle_debug_command_args(raw_args: str, channel_id: int | None) -> tuple[str, str | None, str]:
+    """
+    Pure command dispatcher for owner-only `!debug`.
+    Returns `(reply_message, optional_txt_file_content, suggested_filename)`.
+    """
+    tokens = [t for t in (raw_args or "").strip().split() if t]
+    st_before = get_debug_status(channel_id)
+
+    # Bare `!debug` -> toggles ON (60m default) if OFF, or OFF if already ON
+    if not tokens:
+        if st_before["enabled"]:
+            set_debug_mode(enabled=False)
+            return "ปิดโหมด Debug แล้วค่ะ (ยังใช้ `!debug last` ดูย้อนหลัง 5 รอบล่าสุดได้เสมอนะคะ)", None, ""
+        st = set_debug_mode(enabled=True, minutes=DEBUG_DEFAULT_TTL_MINUTES)
+        return (
+            f"เปิดโหมด Debug แล้วค่ะ (ระดับ: `{st['level']}` | ตัวกรอง: `{st['filter']}` | "
+            f"ปิดอัตโนมัติใน `{st['remaining_minutes']}` นาที — พิมพ์ `!debug` อีกครั้งหรือ `!debug off` เพื่อปิดนะคะ)"
+        ), None, ""
+
+    cmd = tokens[0].lower()
+    rest = tokens[1:]
+
+    if cmd in ("help", "?", "-h"):
+        return _DEBUG_HELP_TEXT, None, ""
+
+    # Bare numeric `!debug 30` or `!debug 0` -> turn ON with explicit TTL
+    if cmd.isdigit():
+        mins = int(cmd)
+        st = set_debug_mode(enabled=True, minutes=mins)
+        ttl_txt = "ไม่จำกัดเวลา (จนกว่าจะปิดหรือรีสตาร์ท)" if st["unlimited"] else f"ปิดอัตโนมัติใน `{st['remaining_minutes']}` นาที"
+        return (
+            f"เปิดโหมด Debug แล้วค่ะ (ระดับ: `{st['level']}` | ตัวกรอง: `{st['filter']}` | {ttl_txt})"
+        ), None, ""
+
+    if cmd in ("on", "enable", "start", "เปิด"):
+        mins = DEBUG_DEFAULT_TTL_MINUTES
+        if rest:
+            if not rest[0].isdigit():
+                return "ระบุจำนวนนาทีเป็นตัวเลขนะคะ เช่น `!debug on 30` หรือ `!debug on 0` ค่ะ", None, ""
+            mins = int(rest[0])
+        st = set_debug_mode(enabled=True, minutes=mins)
+        ttl_txt = "ไม่จำกัดเวลา" if st["unlimited"] else f"ปิดอัตโนมัติใน `{st['remaining_minutes']}` นาที"
+        return (
+            f"เปิดโหมด Debug แล้วค่ะ (ระดับ: `{st['level']}` | ตัวกรอง: `{st['filter']}` | {ttl_txt})"
+        ), None, ""
+
+    if cmd in ("off", "disable", "stop", "ปิด"):
+        set_debug_mode(enabled=False)
+        return "ปิดโหมด Debug แล้วค่ะ (ยังใช้ `!debug last` ดูย้อนหลัง 5 รอบล่าสุดได้เสมอนะคะ)", None, ""
+
+    if cmd in ("status", "stat", "info"):
+        st = get_debug_status(channel_id)
+        state_str = (
+            ("เปิดอยู่ (ไม่จำกัดเวลา)" if st["unlimited"] else f"เปิดอยู่ (เหลืออีก `{st['remaining_minutes']}` นาที)")
+            if st["enabled"]
+            else "ปิดอยู่"
+        )
+        return (
+            f"**สถานะโหมด Debug:** {state_str}\n"
+            f"- **Level:** `{st['level']}` | **Filter:** `{st['filter']}`\n"
+            f"- **Buffered Traces (ห้องนี้):** `{st['channel_traces']}/{DEBUG_MAX_TRACES_PER_CHANNEL}` รอบ (เรียกดูด้วย `!debug last`)"
+        ), None, ""
+
+    if cmd in ("level", "lvl"):
+        if not rest:
+            return f"ระบุระดับที่ต้องการด้วยนะคะ (`summary` หรือ `verbose` — ตอนนี้คือ `{st_before['level']}`)", None, ""
+        try:
+            st = set_debug_mode(level=rest[0])
+            return f"ปรับระดับ Debug เป็น `{st['level']}` เรียบร้อยแล้วค่ะ", None, ""
+        except ValueError:
+            return "ระดับ Debug รองรับเฉพาะ `summary` หรือ `verbose` นะคะ", None, ""
+
+    if cmd in ("filter", "flt", "cat"):
+        if not rest:
+            return (
+                f"ระบุตัวกรองที่ต้องการด้วยนะคะ (`{'|'.join(DEBUG_VALID_FILTERS)}` — ตอนนี้คือ `{st_before['filter']}`)"
+            ), None, ""
+        try:
+            st = set_debug_mode(cat_filter=rest[0])
+            return f"ตั้งตัวกรอง Debug เป็น `{st['filter']}` เรียบร้อยแล้วค่ะ", None, ""
+        except ValueError:
+            return f"ตัวกรองรองรับเฉพาะ: `{'`, `'.join(DEBUG_VALID_FILTERS)}` ค่ะ", None, ""
+
+    if cmd in ("last", "trace", "tail"):
+        verbose_flag = False
+        idx = 1
+        for tok in rest:
+            tl = tok.lower()
+            if tl in ("full", "verbose", "v"):
+                verbose_flag = True
+            elif tl.isdigit():
+                idx = max(1, min(DEBUG_MAX_TRACES_PER_CHANNEL, int(tl)))
+        tid, text_out = format_channel_trace(channel_id, index_from_last=idx, verbose=verbose_flag)
+        if not text_out:
+            return "ยังไม่มีบันทึก trace ในห้องแชทนี้เลยค่ะ ลองส่งข้อความให้ฉันตอบสักรอบก่อนนะคะ", None, ""
+        if len(text_out) <= 1850:
+            return f"```text\n{text_out}\n```", None, ""
+        return (
+            f"บันทึก Debug Trace `{tid}` ยาวเกิน 1,850 ตัวอักษร ฉันแนบเป็นไฟล์ให้ด้านล่างนะคะ:"
+        ), text_out, f"debug_trace_{tid}.txt"
+
+    return _DEBUG_HELP_TEXT, None, ""
 
 # ==============================================================================
 # ZERO-RAM /tmp IMAGE CACHE (15-min TTL, 50 MB cap — speeds up In-Bubble & OCR re-check follow-ups)

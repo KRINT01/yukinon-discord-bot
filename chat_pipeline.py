@@ -26,6 +26,7 @@ from config import (
     URL_REGEX,
     channel_memory,
     api_log,
+    debug_log,
     get_cached_channel_attachments,
 )
 from persona import (
@@ -658,6 +659,12 @@ async def query_ai_chat(
             detect_web_search_intent(raw_user_query, channel_id=channel_id) or is_user_correction or is_factual_domain
         )
 
+    debug_log(
+        "web",
+        "SearchGate",
+        f"should_search={should_run_web_search} did_search={did_search} has_tag={'<untrusted_web_search_results' in working_prompt} "
+        f"bare_media={is_bare_scraped_media} dec_search={dec_needs_search}({dec_search_conf:.2f}) dom={effective_search_domain or 'auto'} recheck={is_image_recheck or is_artifact_recheck}",
+    )
     # Pre-fetch web search for direct search/correction queries (skip pre-fetch on compound prompts so native tools fan out cleanly!)
     if (
         allow_agentic_search
@@ -667,6 +674,7 @@ async def query_ai_chat(
         and should_run_web_search
     ):
         contextual_q = build_contextual_search_query(raw_user_query, channel_id=channel_id)
+        debug_log("web", "SearchQuery", f"q='{contextual_q}' active_topic='{active_topic}'")
         if contextual_q and re.search(r"[A-Za-z0-9\u0E00-\u0E7F\u3040-\u30FF\u4E00-\u9FFF]{2,}", contextual_q):
             search_block = await run_safe_web_search_async(
                 contextual_q, search_domain=effective_search_domain
@@ -804,6 +812,13 @@ async def query_ai_chat(
                 messages.extend(raw_history)
 
         messages.append({"role": "user", "content": user_content})
+        debug_log(
+            "route",
+            "InferenceRoute",
+            f"is_coding={is_coding} prefer_hk={prefer_high_knowledge_llm} tools={bool(active_tool_ctx)} "
+            f"sys={len(static_system_prompt)}c hist={max(0, len(messages) - 2)} user={len(user_content)}c "
+            f"volatile={len(volatile_ctx_lines)} think={flash_thinking_level} lang={target_language}",
+        )
 
         def _build_fallback_msgs_with_obs() -> tuple[list, bool]:
             """Carries any tool/search results already fetched by an earlier provider into fallback turns."""
@@ -1299,6 +1314,10 @@ async def query_ai_chat(
         suppress_social_embeds=suppress_social_embeds_flag,
         preserve_owner_name=is_group_transcript,
     )
+
+    if raw_answer and answer != raw_answer.strip():
+        debug_log("llm", "SanitizerDiff", f"raw={len(raw_answer)}c -> final={len(answer)}c", preview=raw_answer)
+    debug_log("llm", "FinalReply", f"chars={len(answer)}c did_search={did_search} tools={len(getattr(tool_ctx, 'tools_used', []) or [])}", preview=answer)
 
     if not answer.strip():
         retry_raw = await _run_inference_pass(

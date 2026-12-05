@@ -23,6 +23,7 @@ from config import (
     state,
     clean_url,
     api_log,
+    debug_log,
     get_http_session,
     get_cached_channel_attachments,
     load_temp_image_cache,
@@ -1594,6 +1595,7 @@ async def _polish_manga_translations_gemma_async(
     # Apply polished results with per-bubble safety validation
     updated_bubbles = 0
     still_broken: list[dict] = []
+    polish_changed_diffs: list[str] = []
 
     _TH_FEMALE_PARTICLE_RE = re.compile(r'(?:ค่ะ|นะคะ|นะค่ะ|คะ(?=[\s!?.~"\x27]|$))')
     _TH_MALE_PARTICLE_RE = re.compile(r"(?:นะครับ|ครับ|คร้าบ)")
@@ -1615,6 +1617,9 @@ async def _polish_manga_translations_gemma_async(
                 draft_was_female = bool(_TH_FEMALE_PARTICLE_RE.search(draft_vis)) and not bool(_TH_MALE_PARTICLE_RE.search(draft_vis))
                 if is_explicit_female or (draft_was_female and not is_explicit_male):
                     polished_txt = polished_txt.replace("นะครับ", "นะคะ").replace("คร้าบ", "ค่า").replace("ครับ", "ค่ะ")
+            _draft_cmp = _sanitize_text_for_manga_font(draft_vis)
+            if polished_txt != _draft_cmp and len(polish_changed_diffs) < 5:
+                polish_changed_diffs.append(f"#{g_idx + 1}: '{_draft_cmp[:36]}' -> '{polished_txt[:36]}'")
             b["translated_text"] = polished_txt
             updated_bubbles += 1
         else:
@@ -1685,6 +1690,7 @@ async def _polish_manga_translations_gemma_async(
     else:
         api_log(f"MangaPolish [req={req_id}] SKIPPED -> kept Stage 1 drafts ({len(flat_bubbles)} bubbles)")
 
+    debug_log("manga", "Stage2Polish", f"req={req_id} model={'+'.join(used_models) or 'none'} updated={updated_bubbles}/{len(flat_bubbles)} changed_shown={len(polish_changed_diffs)}", preview=" | ".join(polish_changed_diffs))
     return polished_batch
 
 

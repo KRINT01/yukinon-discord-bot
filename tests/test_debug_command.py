@@ -1,0 +1,134 @@
+import asyncio
+import io
+import time
+import unittest
+from unittest.mock import patch
+
+import _support  # noqa: F401
+
+import config
+
+
+class DebugCommandAndTraceTests(unittest.TestCase):
+    def setUp(self):
+        config.set_debug_mode(enabled=False, level="summary", cat_filter="all")
+        config.channel_debug_traces.clear()
+        config._DEBUG_TRACE_CTX.set(None)
+
+    def tearDown(self):
+        config.set_debug_mode(enabled=False, level="summary", cat_filter="all")
+        config.channel_debug_traces.clear()
+        config._DEBUG_TRACE_CTX.set(None)
+
+    def test_bare_toggle_and_numeric_ttl_and_off(self):
+        # Bare `!debug` turns ON with default 60m auto-off
+        reply_on, att, _ = config.handle_debug_command_args("", channel_id=101)
+        self.assertIsNone(att)
+        self.assertIn("เปิดโหมด Debug", reply_on)
+        st = config.get_debug_status(101)
+        self.assertTrue(st["enabled"])
+        self.assertFalse(st["unlimited"])
+        self.assertGreaterEqual(st["remaining_minutes"], 59)
+
+        # Bare `!debug` again toggles OFF
+        reply_off, _, _ = config.handle_debug_command_args("", channel_id=101)
+        self.assertIn("ปิดโหมด Debug", reply_off)
+        self.assertFalse(config.get_debug_status(101)["enabled"])
+
+        # Bare numeric `!debug 30` turns ON for 30m
+        reply_30, _, _ = config.handle_debug_command_args("30", channel_id=101)
+        self.assertIn("30", reply_30)
+        self.assertTrue(config.get_debug_status(101)["enabled"])
+
+        # `!debug 0` turns ON without auto-off timer
+        reply_0, _, _ = config.handle_debug_command_args("0", channel_id=101)
+        self.assertIn("ไม่จำกัดเวลา", reply_0)
+        self.assertTrue(config.get_debug_status(101)["unlimited"])
+
+        # `!debug off` disables
+        config.handle_debug_command_args("off", channel_id=101)
+        self.assertFalse(config.get_debug_status(101)["enabled"])
+
+    def test_auto_expiry_turns_debug_off(self):
+        config.set_debug_mode(enabled=True, minutes=1)
+        self.assertTrue(config.is_debug_enabled("web"))
+        config._debug_runtime_cfg["expires_at"] = time.time() - 5.0
+        self.assertFalse(config.is_debug_enabled("web"))
+        self.assertFalse(config.get_debug_status()["enabled"])
+
+    def test_level_and_filter_controls_live_stderr_output(self):
+        config.handle_debug_command_args("on 15", channel_id=202)
+        config.handle_debug_command_args("filter web", channel_id=202)
+        config.handle_debug_command_args("level verbose", channel_id=202)
+        st = config.get_debug_status(202)
+        self.assertEqual(st["filter"], "web")
+        self.assertEqual(st["level"], "verbose")
+
+        buf = io.StringIO()
+        with patch.object(config.sys, "stderr", buf):
+            config.begin_turn_trace(202, "https://example.com/manga", kind="chat")
+            config.debug_log("ocr", "SingleImageOCR", "ignored by web filter", preview="ocr preview")
+            config.debug_log("web", "FetchWebpage", "status=200", preview="alpha " * 90)
+
+        out = buf.getvalue()
+        self.assertIn("[web] FetchWebpage", out)
+        self.assertNotIn("[ocr] SingleImageOCR", out)
+        # Verbose level keeps >260 chars
+        self.assertIn("alpha " * 60, out)
+
+    def test_secret_and_base64_scrubbing(self):
+        with patch.object(config, "GEMINI_API_KEY", "AIzaSyFakeSecretKey987654321"):
+            raw = (
+                "url=https://api.example.com?key=AIzaSyFakeSecretKey987654321 "
+                "Authorization: Bearer super_secret_token_123456 "
+                "data:image/jpeg;base64,ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789+/== "
+                + ("Ab9+/Cd8" * 24)
+            )
+            scrubbed = config._scrub_debug_text(raw)
+        self.assertNotIn("AIzaSyFakeSecretKey987654321", scrubbed)
+        self.assertNotIn("super_secret_token_123456", scrubbed)
+        self.assertIn("[REDACTED]", scrubbed)
+        self.assertIn("<data-uri-base64-omitted>", scrubbed)
+        self.assertIn("<base64-omitted>", scrubbed)
+
+    def test_ring_buffer_records_last_5_turns_even_when_live_debug_off_and_supports_debug_last(self):
+        # Live debug is OFF, yet ring buffer still records last 5 turns for `!debug last`
+        self.assertFalse(config.is_debug_enabled("web"))
+        for i in range(1, 8):
+            config.begin_turn_trace(303, f"turn {i}", kind="chat")
+            config.debug_log("web", "Step", f"n={i}", preview=f"body-{i} " + ("detail " * 70))
+
+        self.assertEqual(len(config.channel_debug_traces[303]), config.DEBUG_MAX_TRACES_PER_CHANNEL)
+
+        # `!debug last` shows newest turn (#7) in summary mode
+        rep_last, att_last, _ = config.handle_debug_command_args("last", channel_id=303)
+        self.assertIsNone(att_last)
+        self.assertIn("turn 7", rep_last)
+        self.assertIn("n=7", rep_last)
+
+        # `!debug last 2 full` shows turn #6 with verbose preview
+        rep_prev, att_prev, _ = config.handle_debug_command_args("last 2 full", channel_id=303)
+        combined = rep_prev + (att_prev or "")
+        self.assertIn("turn 6", combined)
+        self.assertIn("detail " * 50, combined)
+
+    def test_contextvar_isolates_concurrent_async_turns(self):
+        async def _worker(ch_id: int, label: str):
+            config.begin_turn_trace(ch_id, label, kind="chat")
+            await asyncio.sleep(0.01)
+            config.debug_log("route", "Chosen", f"label={label}")
+
+        async def _run():
+            await asyncio.gather(_worker(401, "alpha"), _worker(402, "beta"))
+
+        asyncio.run(_run())
+        _, t1 = config.format_channel_trace(401)
+        _, t2 = config.format_channel_trace(402)
+        self.assertIn("label=alpha", t1)
+        self.assertNotIn("label=beta", t1)
+        self.assertIn("label=beta", t2)
+        self.assertNotIn("label=alpha", t2)
+
+
+if __name__ == "__main__":
+    unittest.main()
