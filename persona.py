@@ -1,4 +1,5 @@
 import re
+import unicodedata
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import discord
@@ -63,37 +64,208 @@ _LINE_GLITCH_BULLET_REGEX = re.compile(r"(?<=\n)[ \t]*[°º◦·▪▫‣⁃]+[ 
 # Private Use Area / Unicode Replacement tofu glyphs copied from fancy X display names (e.g. ▢MALINO▢)
 _TOFU_PUA_REGEX = re.compile(r"[\uE000-\uF8FF\uFFFD]")
 
-# Isolated Simplified-Chinese / Chinese-only function-word leak stripper (safe on Japanese Kanji!)
-_CHINESE_ONLY_LEAK_REGEX = re.compile(
-    r"(?:才行|的话|其实|但是|因为|所以|应该|觉得|而且|怎么|什么|没有|这里|那里|已经|可以|需要|虽然|不过|还有|就是|还是|这个|那个|非常|这样|那样|"
-    r"(?<=[\u0E00-\u0E7F\s])[呢吗吧哦啊啦嘛呀哇哪啥咱您们这那为从对给把被让](?=[\u0E00-\u0E7F\s.,!?\"')\]\n]|$))"
-)
-
-# Mixed-script corruption detection (Korean Hangul leaks & Thai+lowercase-Latin mid-word hybrids like 'โฮชิมachi', 'ส이เซ이')
-_HANGUL_CHAR_REGEX = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF]")
-_KOREAN_TOPIC_HINT_REGEX = re.compile(r"(เกาหลี|\bkorean\b|\bhangul\b|한국)", re.IGNORECASE)
+# ==============================================================================
+# UNIVERSAL, DYNAMIC UNICODE SCRIPT VALIDATOR (STDLIB `unicodedata` — 160+ SCRIPTS)
+# ==============================================================================
 _INLINE_CODE_OR_LINK_MASK_REGEX = re.compile(
-    r"```[\s\S]*?```|`[^`\n]+`|\[[^\]]*\]\([^)]+\)|https?://\S+|@[A-Za-z0-9_.-]+"
+    r"```[\s\S]*?```|`[^`\n]+`|\[[^\]]*\]\([^)]+\)|https?://\S+|<a?:[A-Za-z0-9_]+:\d+>|<[@#][!&]?\d+>|@[A-Za-z0-9_.-]+"
 )
 _THAI_LATIN_HYBRID_REGEX = re.compile(
     r"(?:[\u0E01-\u0E4E]+[a-z]{2,12}(?![A-Za-z0-9_./:-])|[a-z]{2,12}[\u0E01-\u0E4E]+)"
 )
-_SAFE_THAI_GLUED_LATIN_WORDS = frozenset({
-    "hololive", "pixiv", "twitter", "discord", "youtube", "steam", "github", "docker", "react", "next",
-    "java", "node", "python", "spring", "oracle", "linux", "windows", "wifi", "vpn", "pdf", "jpg", "jpeg",
-    "png", "webp", "gif", "mp4", "mp3", "wav", "json", "yaml", "yml", "xml", "tsx", "jsx", "css", "html",
-    "sql", "api", "url", "app", "bot", "id", "ok", "px", "mb", "gb", "tb", "ms", "fps", "hz", "khz",
-    "mm", "cm", "km", "kg", "ml", "cc", "vtuber", "fanbox", "skeb", "booth", "fantia", "anime", "manga",
-    "game", "code", "link", "post", "fanart", "art", "pro", "max", "mini", "plus", "lite", "studio",
-    "cloud", "server", "client", "error", "log", "bug", "fix", "file", "image", "video", "audio", "voice",
-    "chat", "text", "table", "mode", "web", "ai", "ui", "ux", "ot", "dm", "hp", "mp", "xp", "tv", "pc",
-    "vr", "rpg", "npc", "bgm", "op", "ed", "cg", "pv", "mv", "ova", "cosplay", "gacha", "meta", "build",
-    "class", "skill", "buff", "nerf", "patch", "update", "event", "stream", "live", "clip", "meme",
-    "ship", "canon", "lore", "spoiler", "trigger", "prompt", "token", "model", "cache", "ram", "cpu",
-    "gpu", "ssd", "usb", "lan", "dns", "ssl", "tls", "http", "https", "com", "org", "net", "io", "dev",
-    "co", "th", "jp", "en", "us", "render", "groq", "gemini", "gemma", "cloudflare", "unifi", "meraki",
-    "micomet", "suisei", "miko",
-})
+_TRUSTED_METADATA_LINE_REGEX = re.compile(
+    r"^(?:Author\s*/\s*Artist|Artist\s*/\s*Illustrator|Author|Embed Title|Page Title|"
+    r"Post Caption\s*/\s*Title Text|Artwork Title\s*/\s*Caption|Caption|Site|Genre\s*/\s*Tags|"
+    r"\s*-\s*\*?\*?(?:Series(?:\s*/\s*Franchise)?|Canonical Character Names))",
+    re.IGNORECASE,
+)
+_QUOTED_OR_PAREN_SPAN_REGEX = re.compile(
+    r"「[^」]{1,160}」|『[^』]{1,160}』|\([^)\n]{1,120}\)|（[^）\n]{1,120}）|\"[^\"\n]{1,120}\""
+)
+_CJK_SPAN_REGEX = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+")
+
+
+def _unicode_letter_script(ch: str) -> str:
+    """
+    Universal zero-dependency Unicode script classifier powered by stdlib `unicodedata`.
+    Covers all 160+ Unicode scripts dynamically without per-language regexes:
+      - Returns `""` for emojis, variation selectors, digits, currency (`฿`, `¥`, `€`),
+        punctuation, math operators, and whitespace.
+      - Uses NFD decomposition so standard Western accents & Romaji macrons (`é`, `ü`, `ō`)
+        classify as `"LATIN"`, while multi-diacritic or extended-Latin leaks (`ệ`, `ự`, `đ`, `ł`)
+        classify as `"LATIN_EXT"`.
+    """
+    cp = ord(ch)
+    if cp <= 0x007F:
+        return "LATIN" if (0x41 <= cp <= 0x5A or 0x61 <= cp <= 0x7A) else ""
+    if (0x0E01 <= cp <= 0x0E3A) or (0x0E40 <= cp <= 0x0E4E):
+        return "THAI"
+    if (
+        (0x3041 <= cp <= 0x3096)
+        or (0x30A1 <= cp <= 0x30FA)
+        or cp == 0x30FC
+        or (0x31F0 <= cp <= 0x31FF)
+        or (0xFF66 <= cp <= 0xFF9F)
+    ):
+        return "JAPANESE_KANA"
+    if (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF) or (0xF900 <= cp <= 0xFAFF):
+        return "CJK"
+    if (0xAC00 <= cp <= 0xD7AF) or (0x1100 <= cp <= 0x11FF) or (0x3130 <= cp <= 0x318F):
+        return "HANGUL"
+
+    cat = unicodedata.category(ch)
+    if not cat or cat[0] != "L":
+        return ""
+    name = unicodedata.name(ch, "")
+    if not name:
+        return ""
+    first = name.split(" ", 1)[0]
+    if first in ("MODIFIER", "SUPERSCRIPT", "SUBSCRIPT", "FULLWIDTH", "HALFWIDTH"):
+        return ""
+    if first == "LATIN":
+        if 0x00C0 <= cp <= 0x00FF:
+            return "LATIN"
+        nfd = unicodedata.normalize("NFD", ch)
+        if len(nfd) == 2 and nfd[0].isascii() and nfd[0].isalpha() and unicodedata.category(nfd[1]) == "Mn":
+            m_name = unicodedata.name(nfd[1], "")
+            if any(
+                k in m_name
+                for k in ("MACRON", "ACUTE", "GRAVE", "CIRCUMFLEX", "DIAERESIS", "TILDE", "CEDILLA", "RING")
+            ):
+                return "LATIN"
+        return "LATIN_EXT"
+    return first
+
+
+def _extract_trusted_source_metadata(source_context: str) -> str:
+    """
+    Extracts ONLY structured metadata lines (`Author / Artist:`, `Embed Title:`, `Page Title:`, etc.)
+    from `source_context` so real artist handles/titles pass verbatim while Vision OCR glitches cannot
+    poison the allowed script set.
+    """
+    if not source_context:
+        return ""
+    lines: list[str] = []
+    for raw_ln in source_context.splitlines():
+        ln = raw_ln.strip()
+        if ln and _TRUSTED_METADATA_LINE_REGEX.match(ln):
+            lines.append(ln[:260])
+            if len(lines) >= 12:
+                break
+    return "\n".join(lines)
+
+
+def _extract_present_scripts(text: str) -> set[str]:
+    scripts: set[str] = set()
+    if not text:
+        return scripts
+    masked = _INLINE_CODE_OR_LINK_MASK_REGEX.sub(" ", text)
+    for ch in masked:
+        if ord(ch) <= 0x007F:
+            continue
+        sc = _unicode_letter_script(ch)
+        if sc:
+            scripts.add(sc)
+    return scripts
+
+
+def _extract_compact_corrupt_window(seg: str, focus_chars_fn, radius: int = 10) -> str:
+    if len(seg) <= radius * 2 + 8:
+        return seg
+    idxs = [i for i, ch in enumerate(seg) if focus_chars_fn(ch)]
+    if not idxs:
+        return seg[:32]
+    lo = max(0, idxs[0] - radius)
+    hi = min(len(seg), idxs[-1] + radius + 1)
+    return seg[lo:hi]
+
+
+def _is_stray_bidi_control(ch: str, allowed_scripts: set[str]) -> bool:
+    if ch == "\u200D":  # Preserve ZWJ for compound emojis
+        return False
+    if unicodedata.category(ch) != "Cf":
+        return False
+    if "ARABIC" in allowed_scripts or "HEBREW" in allowed_scripts:
+        return False
+    return unicodedata.bidirectional(ch) in (
+        "R", "AL", "LRE", "RLE", "LRO", "RLO", "PDF", "LRI", "RLI", "FSI", "PDI"
+    )
+
+
+def _strip_unexpected_foreign_scripts_fallback(
+    segment: str,
+    allowed_scripts: set[str],
+    allow_foreign_output: bool = False,
+) -> str:
+    """
+    Universal last-resort prose stripper when ScriptRepair fails or is skipped (e.g. voice mode):
+    removes unexpected foreign-script letters (Arabic, Cyrillic, Hangul, Devanagari, Khmer, Lao,
+    Myanmar, Hebrew, LATIN_EXT, etc.) + attached non-Thai combining marks & stray RTL bidi marks.
+    Preserves baseline Thai/Latin, dynamically inherited scripts, 1-letter math Greek, emojis,
+    and CJK/Japanese Kana (handled separately by the Japanese-aware CJK/Katakana cleaners).
+    """
+    if not segment or allow_foreign_output:
+        return segment
+    out_chars: list[str] = []
+    drop_following_marks = False
+    n = len(segment)
+    for idx, ch in enumerate(segment):
+        cp = ord(ch)
+        if cp <= 0x007F or (0x0E00 <= cp <= 0x0E7F):
+            drop_following_marks = False
+            out_chars.append(ch)
+            continue
+        if _is_stray_bidi_control(ch, allowed_scripts):
+            continue
+        sc = _unicode_letter_script(ch)
+        if sc:
+            if sc in allowed_scripts or sc in ("THAI", "LATIN", "CJK", "JAPANESE_KANA"):
+                drop_following_marks = False
+                out_chars.append(ch)
+            elif sc == "GREEK":
+                prev_ch = segment[idx - 1] if idx > 0 else ""
+                next_ch = segment[idx + 1] if (idx + 1) < n else ""
+                prev_sc = _unicode_letter_script(prev_ch) if prev_ch else ""
+                next_sc = _unicode_letter_script(next_ch) if next_ch else ""
+                if prev_sc not in ("GREEK", "THAI") and next_sc not in ("GREEK", "THAI"):
+                    drop_following_marks = False
+                    out_chars.append(ch)
+                else:
+                    drop_following_marks = True
+            else:
+                drop_following_marks = True
+        else:
+            if drop_following_marks and unicodedata.category(ch).startswith("M"):
+                continue
+            drop_following_marks = False
+            out_chars.append(ch)
+    return "".join(out_chars)
+
+
+def _strip_ungrounded_cjk_preserving_japanese(text: str, grounded_cjk_chars: set[str]) -> str:
+    """
+    Fallback prose stripper for ungrounded Chinese leaks (e.g. `但是`, `没有`, `才行`) on Japanese
+    manga turns where CJK is allowed: preserves any CJK span adjacent to Japanese Kana, inside
+    quotes/parentheses, or composed of characters grounded in `user_prompt` / `source_context`.
+    """
+    if not text or not CJK_LEAK_REGEX.search(text):
+        return text
+    protected_spans = [m.span() for m in _QUOTED_OR_PAREN_SPAN_REGEX.finditer(text)]
+
+    def _repl(m: re.Match) -> str:
+        start, end = m.span()
+        for ps, pe in protected_spans:
+            if ps <= start and end <= pe:
+                return m.group(0)
+        prev_window = text[max(0, start - 2) : start]
+        next_window = text[end : min(len(text), end + 2)]
+        if _JP_KANA_CHAR_REGEX.search(prev_window) or _JP_KANA_CHAR_REGEX.search(next_window):
+            return m.group(0)
+        if grounded_cjk_chars and all(ch in grounded_cjk_chars for ch in m.group(0)):
+            return m.group(0)
+        return ""
+
+    return CJK_LEAK_REGEX.sub(_repl, text)
 
 # Duplicate social/post URL & broken masked-link cleanup
 _MD_LINK_REGEX = re.compile(r"\[([^\]\n]{1,180})\]\((<?https?://[^)\s>]+>?)\)")
@@ -234,39 +406,134 @@ def _clean_links_and_suppress_duplicate_previews(
     return out
 
 
-def detect_mixed_script_corruption(text: str, user_prompt: str = "") -> list[str]:
+def detect_mixed_script_corruption(
+    text: str,
+    user_prompt: str = "",
+    source_context: str = "",
+    allow_foreign_output: bool = False,
+) -> list[str]:
     """
-    Detects multilingual BPE script-bleeding tokens in Thai/English prose (strictly outside
-    fenced code blocks, inline code, URLs, and @handles):
-    - Korean Hangul characters leaking into non-Korean turns (e.g. `ส이เซ이`)
-    - Mid-word Thai+lowercase-Latin hybrids (e.g. `โฮชิมachi`, `คisaki`)
+    Universal, context-aware Unicode script validator (zero per-language word lists; covers all
+    160+ Unicode scripts via stdlib `unicodedata` strictly outside code blocks, URLs, and @handles):
+      1. Intra-word Thai + ANY foreign script (`ในยاعاتนี้`, `ส이เซ이`, `ความสвย`, `ในยệนี้`,
+         `พูด才行`, `คิสาキ`) -> ALWAYS flagged, even on foreign-language translation turns.
+      2. Standalone foreign-script tokens whose script does not appear in baseline (`THAI`, `LATIN`),
+         `user_prompt`, or trusted metadata lines of `source_context` (unless `allow_foreign_output=True`
+         from Decision-1 or a single math/science Greek symbol like `π`, `Ω`, `μs`, `Δt`).
+      3. Ungrounded standalone CJK tokens (outside quotes/parentheses, without adjacent Kana, and
+         absent from `user_prompt`/`source_context`) so Chinese BPE leaks (`但是`, `没有`, `才行`)
+         are caught even on Japanese manga turns without a hardcoded Chinese word list.
+      4. Mid-word Thai + lowercase ASCII Latin BPE hybrids (`โฮชิมachi`, `lifeผสมแฟนตาซี`),
+         inheriting valid lowercase Latin words dynamically from `user_prompt` & trusted metadata.
     Returns up to 6 unique corrupted token snippets (empty list if clean).
     """
     if not text:
         return []
-    allow_hangul = bool(
-        _HANGUL_CHAR_REGEX.search(user_prompt or "")
-        or _KOREAN_TOPIC_HINT_REGEX.search(user_prompt or "")
-    )
+
     masked = _INLINE_CODE_OR_LINK_MASK_REGEX.sub(" ", text)
+    trusted_meta = _extract_trusted_source_metadata(source_context)
+    allowed_scripts: set[str] = {"THAI", "LATIN"}
+    allowed_scripts.update(_extract_present_scripts(user_prompt))
+    if trusted_meta:
+        allowed_scripts.update(_extract_present_scripts(trusted_meta))
+    if EXPLICIT_JAPANESE_REQUEST_REGEX.search(user_prompt or ""):
+        allowed_scripts.update({"JAPANESE_KANA", "CJK"})
+
+    trusted_blob = f"{user_prompt or ''}\n{trusted_meta}"
+    source_tokens = set(re.findall(r"\S+", trusted_blob))
+    trusted_latin_words = {w.lower() for w in re.findall(r"[A-Za-z]{2,20}", trusted_blob)}
+    grounded_cjk_char_set = {
+        ch
+        for span in _CJK_SPAN_REGEX.findall(f"{user_prompt or ''}\n{source_context or ''}")
+        for ch in span
+    }
+
     corrupted: list[str] = []
     seen: set[str] = set()
 
-    if not allow_hangul:
-        for m in re.finditer(r"\S*[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF]\S*", masked):
-            tok = m.group(0).strip(".,!?()[]{}\"'`~*")
-            if tok and tok not in seen:
-                seen.add(tok)
-                corrupted.append(tok)
+    def _add(tok: str) -> None:
+        t = tok.strip(".,!?()[]{}\"'`~*—–-|:/\\")
+        if t and t not in seen:
+            seen.add(t)
+            corrupted.append(t)
 
+    # Spans inside quotes/parentheses (`(...)`, `「...」`, `『...』`) where Japanese Kanji/Kana glosses are valid
+    quoted_or_paren_spans = [qm.span() for qm in _QUOTED_OR_PAREN_SPAN_REGEX.finditer(masked)]
+
+    # Pass 1: Token-level universal Unicode script validation (all 160+ scripts)
+    for m in re.finditer(r"\S+", masked):
+        raw_tok = m.group(0)
+        tok = raw_tok.strip(".,!?()[]{}\"'`~*—–-|:/\\「」『』【】（）")
+        if not tok or tok.isascii():
+            continue
+        if raw_tok in source_tokens or tok in source_tokens:
+            continue
+
+        tok_scripts: set[str] = set()
+        greek_count = 0
+        for ch in tok:
+            sc = _unicode_letter_script(ch)
+            if sc:
+                tok_scripts.add(sc)
+                if sc == "GREEK":
+                    greek_count += 1
+
+        has_thai = "THAI" in tok_scripts
+        foreign_non_latin = tok_scripts - {"THAI", "LATIN"}
+        if not foreign_non_latin:
+            continue
+
+        # Rule A (Unconditional): Thai glued directly to ANY foreign script inside one segment
+        if has_thai:
+            for seg in re.split(r"[「」『』【】()\[\]\"'‘’“”/]", tok):
+                if not seg or seg.isascii():
+                    continue
+                seg_sc = {sc for ch in seg if (sc := _unicode_letter_script(ch))}
+                if "THAI" in seg_sc and (seg_sc - {"THAI", "LATIN"}):
+                    _add(
+                        _extract_compact_corrupt_window(
+                            seg, lambda c: (s := _unicode_letter_script(c)) not in ("", "THAI", "LATIN")
+                        )
+                    )
+            continue
+
+        # Rule B: Standalone foreign-script token (no Thai in token)
+        unexpected = foreign_non_latin - allowed_scripts
+        if unexpected:
+            if unexpected == {"GREEK"} and greek_count == 1 and len(tok) <= 6:
+                continue
+            # Allow parenthesized/quoted Japanese Kanji/Kana name glosses like `(比企谷八幡)` or `『魔女とJK』`
+            if unexpected <= {"CJK", "JAPANESE_KANA"} and any(ps <= m.start() and m.end() <= pe for ps, pe in quoted_or_paren_spans):
+                continue
+            if not allow_foreign_output:
+                _add(tok)
+            continue
+
+    # Pass 2: Ungrounded standalone CJK check (catches Chinese BPE leaks like `但是`, `没有`, `才行`
+    # even when Japanese Kanji appears in trusted metadata, without any hardcoded Chinese word list)
+    if not allow_foreign_output:
+        unquoted_masked = _QUOTED_OR_PAREN_SPAN_REGEX.sub(" ", masked)
+        for m in re.finditer(r"\S+", unquoted_masked):
+            raw_tok = m.group(0)
+            tok = raw_tok.strip(".,!?()[]{}\"'`~*—–-|:/\\「」『』【】（）")
+            if not tok or tok.isascii() or raw_tok in source_tokens or tok in source_tokens:
+                continue
+            cjk_chars = [ch for ch in tok if _unicode_letter_script(ch) == "CJK"]
+            if not cjk_chars:
+                continue
+            if any(_unicode_letter_script(ch) in ("JAPANESE_KANA", "THAI") for ch in tok):
+                continue
+            if all(ch in grounded_cjk_char_set for ch in cjk_chars):
+                continue
+            _add(tok)
+
+    # Pass 3: Mid-word Thai + lowercase ASCII Latin BPE hybrids (`โฮชิมachi`, `lifeผสมแฟนตาซี`)
     for m in _THAI_LATIN_HYBRID_REGEX.finditer(masked):
         tok = m.group(0)
         lat_part = "".join(re.findall(r"[a-z]+", tok)).lower()
-        if lat_part in _SAFE_THAI_GLUED_LATIN_WORDS:
+        if lat_part in trusted_latin_words:
             continue
-        if tok not in seen:
-            seen.add(tok)
-            corrupted.append(tok)
+        _add(_extract_compact_corrupt_window(tok, lambda c: "a" <= c <= "z"))
 
     return corrupted[:6]
 
@@ -523,8 +790,10 @@ def _sanitize_prose_segment(
     is_owner_context: bool,
     clean_other_name: str,
     user_prompt: str = "",
-    allow_hangul: bool = False,
     suppress_social_embeds: bool = False,
+    allowed_scripts: set[str] | None = None,
+    allow_foreign_output: bool = False,
+    grounded_cjk_chars: set[str] | None = None,
 ) -> str:
     """Applies Yukino persona cleanup strictly to non-code prose so code indentation & strings stay 100% untouched."""
     s = segment
@@ -556,13 +825,13 @@ def _sanitize_prose_segment(
         s, user_prompt=user_prompt, suppress_social_embeds=suppress_social_embeds
     )
 
-    # 2. Strip stray Chinese CJK leaks (preserving Japanese Kanji in Kana) and stray Hangul leaks on non-Korean turns
-    if not allow_cjk:
+    # 2. Universal unexpected-script & stray-CJK fallback cleanup (covers all 160+ Unicode scripts)
+    if not allow_cjk and not allow_foreign_output:
         s = _strip_stray_cjk_preserving_japanese(s)
-    elif not CJK_LEAK_REGEX.search(user_prompt or ""):
-        s = _CHINESE_ONLY_LEAK_REGEX.sub("", s)
-    if not allow_hangul:
-        s = _HANGUL_CHAR_REGEX.sub("", s)
+    elif (not allow_foreign_output) and grounded_cjk_chars is not None and not CJK_LEAK_REGEX.search(user_prompt or ""):
+        s = _strip_ungrounded_cjk_preserving_japanese(s, grounded_cjk_chars)
+    eff_allowed_scripts = allowed_scripts if allowed_scripts is not None else ({"THAI", "LATIN"} | _extract_present_scripts(user_prompt))
+    s = _strip_unexpected_foreign_scripts_fallback(s, eff_allowed_scripts, allow_foreign_output=allow_foreign_output)
 
     def _replace_glued_katakana(m: re.Match) -> str:
         ch = m.group(1) or m.group(2) or ""
@@ -673,23 +942,28 @@ def sanitize_yukino_output(
     allow_cjk_override: bool = False,
     suppress_social_embeds: bool = False,
     preserve_owner_name: bool = False,
+    source_context: str = "",
+    allow_foreign_output: bool = False,
 ) -> str:
     """
     Normalizes Discord Markdown code fences first (fixing inline/inverted/unclosed fences),
     then sanitizes prose segments strictly OUTSIDE fenced code blocks (```...```) so Python,
     YAML, Java, SQL, and React indentation/strings are preserved 100% verbatim while enforcing
     Yukino's persona, female particles, pronoun rules, duplicate-link preview suppression,
-    and anti-CJK/Hangul/Katakana-glue protections.
+    and universal Unicode script integrity across all 160+ scripts.
     """
     if not text:
         return ""
 
     normalized = normalize_markdown_code_fences(text)
 
-    allow_cjk = bool(allow_cjk_override or CJK_LEAK_REGEX.search(user_prompt or ""))
-    allow_hangul = bool(
-        _HANGUL_CHAR_REGEX.search(user_prompt or "")
-        or _KOREAN_TOPIC_HINT_REGEX.search(user_prompt or "")
+    allow_cjk = bool(allow_cjk_override or allow_foreign_output or CJK_LEAK_REGEX.search(user_prompt or ""))
+    trusted_meta = _extract_trusted_source_metadata(source_context)
+    allowed_scripts = {"THAI", "LATIN"} | _extract_present_scripts(user_prompt) | _extract_present_scripts(trusted_meta)
+    grounded_cjk = (
+        {ch for span in _CJK_SPAN_REGEX.findall(f"{user_prompt or ''}\n{source_context}") for ch in span}
+        if source_context
+        else None
     )
     is_owner_ctx = False if preserve_owner_name else bool(
         is_owner_user(speaker_user)
@@ -708,8 +982,10 @@ def sanitize_yukino_output(
             is_owner_ctx,
             clean_other,
             user_prompt=user_prompt,
-            allow_hangul=allow_hangul,
             suppress_social_embeds=suppress_social_embeds,
+            allowed_scripts=allowed_scripts,
+            allow_foreign_output=allow_foreign_output,
+            grounded_cjk_chars=grounded_cjk,
         ).strip()
 
     rebuilt = []
@@ -725,8 +1001,10 @@ def sanitize_yukino_output(
                     is_owner_ctx,
                     clean_other,
                     user_prompt=user_prompt,
-                    allow_hangul=allow_hangul,
                     suppress_social_embeds=suppress_social_embeds,
+                    allowed_scripts=allowed_scripts,
+                    allow_foreign_output=allow_foreign_output,
+                    grounded_cjk_chars=grounded_cjk,
                 )
             )
     return "".join(rebuilt).strip()

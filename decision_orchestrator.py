@@ -540,6 +540,16 @@ async def orchestrate_message_with_decision_1(
                 "Answer NO for brand-new standalone questions, greetings, or normal follow-up questions."
             ),
         },
+        "allows_foreign_script_output": {
+            "type": "noul",
+            "instructions": (
+                "Answer YES only if answering the user's request legitimately requires writing words or sentences "
+                "in a non-Thai, non-English foreign writing system (such as Arabic, Korean/Hangul, Cyrillic/Russian, "
+                "Chinese, Hindi/Devanagari, Greek, Hebrew, Vietnamese, Khmer, Lao, Burmese, or Japanese when "
+                "explicitly asking how to write/translate/spell in that language). "
+                "Answer NO for normal Thai/English chat, coding, or summarizing manga/anime/social posts in Thai/English."
+            ),
+        },
         "references_prior_conversation": {
             "type": "noul",
             "instructions": (
@@ -617,6 +627,7 @@ async def orchestrate_message_with_decision_1(
         inj_ans = answers.get("is_prompt_injection") or {}
         corr_ans = answers.get("is_user_correction") or {}
         recheck_ans = answers.get("wants_recheck_or_audit") or {}
+        foreign_script_ans = answers.get("allows_foreign_script_output") or {}
         ref_prior_ans = answers.get("references_prior_conversation") or {}
         fact_ans = answers.get("has_durable_user_fact") or {}
         interest_ans = answers.get("has_interest_topic") or {}
@@ -667,6 +678,9 @@ async def orchestrate_message_with_decision_1(
         recheck_prob = float(recheck_ans.get("noul") or 0.0)
         recheck_conf = float(recheck_ans.get("confidence") or max(recheck_prob, 1.0 - recheck_prob))
         wants_recheck = recheck_prob >= 0.70
+
+        foreign_script_prob = float(foreign_script_ans.get("noul") or 0.0)
+        allows_foreign_script = foreign_script_prob >= 0.65
 
         ref_prior_prob = float(ref_prior_ans.get("noul") or 0.0)
         references_prior = ref_prior_prob >= 0.55
@@ -739,6 +753,8 @@ async def orchestrate_message_with_decision_1(
             "wants_recheck_or_audit": wants_recheck,
             "recheck_prob": recheck_prob,
             "recheck_confidence": recheck_conf,
+            "allows_foreign_script_output": allows_foreign_script,
+            "foreign_script_prob": foreign_script_prob,
             "references_prior_conversation": references_prior,
             "references_prior_prob": ref_prior_prob,
             "has_durable_user_fact": has_durable_fact,

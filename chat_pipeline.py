@@ -1252,13 +1252,29 @@ async def query_ai_chat(
         ):
             raw_answer = repaired_lang
 
-    # Universal single-shot self-repair if BPE sampling produced mixed-script gibberish (e.g. 'โฮชิมachi ส이เซ이')
-    corrupted_tokens = detect_mixed_script_corruption(raw_answer, raw_user_query) if raw_answer else []
+    # Universal single-shot self-repair if BPE sampling leaked any unexpected foreign script
+    # (Arabic, Cyrillic, Hangul, Devanagari, Khmer, Lao, Hebrew, LATIN_EXT, ungrounded CJK, or Thai+Latin hybrids)
+    allow_foreign_output = bool(
+        (plan.get("allows_foreign_script_output") and float(plan.get("foreign_script_prob") or 0.0) >= 0.65)
+        or target_language == "ja"
+        or _EXPLICIT_JP_REQ_REGEX.search(raw_user_query or "")
+    )
+    corrupted_tokens = (
+        detect_mixed_script_corruption(
+            raw_answer,
+            raw_user_query,
+            source_context=working_prompt,
+            allow_foreign_output=allow_foreign_output,
+        )
+        if raw_answer
+        else []
+    )
     if corrupted_tokens and not is_voice_mode:
         api_log(f"ScriptRepair -> detected mixed-script token(s) {corrupted_tokens}; running 1-shot cleanup")
+        debug_log("llm", "ScriptRepairStart", f"tokens={corrupted_tokens} allow_foreign={allow_foreign_output}")
         repair_src_hint = _extract_script_repair_source_hint(working_prompt, raw_user_query)
         repair_src_block = (
-            f"Reference Source Context (verify Japanese names/kanji readings against this):\n{repair_src_hint}\n\n"
+            f"Reference Source Context (verify original artist handles & Japanese names/kanji readings against this):\n{repair_src_hint}\n\n"
             if repair_src_hint
             else ""
         )
@@ -1266,12 +1282,13 @@ async def query_ai_chat(
             {
                 "role": "system",
                 "content": (
-                    "You are a precision Thai/English proofreader. Fix corrupted mixed-script words "
-                    "(such as Thai fused with Romaji fragments or Korean Hangul) into natural Thai transliteration "
-                    "or clean Romaji, and remove any stray leading symbols like '°- '. "
-                    "If Reference Source Context contains Japanese kanji/kana character names, verify the official/standard "
-                    "Japanese surname or character reading from the source text instead of mechanically transliterating "
-                    "garbled Hangul syllables, and keep both Thai and Romaji spellings of that name consistent across the entire text. "
+                    "You are a precision Thai/English proofreader. Fix corrupted mixed-script words or leaked "
+                    "foreign-script characters (such as Arabic, Cyrillic, Korean/Hangul, Chinese, Devanagari, "
+                    "Lao, Khmer, extended-Latin diacritics, or Thai fused with Romaji fragments) into natural "
+                    "Thai or clean English matching the surrounding sentence context, and remove stray leading "
+                    "symbols like '°- '. Preserve original artist names/handles and verified titles from "
+                    "Reference Source Context verbatim. If a Japanese name was garbled, verify its standard "
+                    "Japanese reading from Reference Source Context and keep spellings consistent. "
                     "Preserve the exact meaning, Yukino tone, paragraph breaks, and valid links verbatim. "
                     "Return ONLY the corrected text with zero explanations."
                 ),
@@ -1296,8 +1313,16 @@ async def query_ai_chat(
                 )
         except Exception as e:
             api_log(f"ScriptRepair -> skipped ({type(e).__name__})")
-        if repaired_out and len(repaired_out.strip()) >= max(30, int(len(raw_answer) * 0.55)):
-            if len(detect_mixed_script_corruption(repaired_out, raw_user_query)) < len(corrupted_tokens):
+        min_repaired_len = min(len(raw_answer.strip()), max(12, int(len(raw_answer) * 0.55)))
+        if repaired_out and len(repaired_out.strip()) >= min_repaired_len:
+            remaining_corrupted = detect_mixed_script_corruption(
+                repaired_out,
+                raw_user_query,
+                source_context=working_prompt,
+                allow_foreign_output=allow_foreign_output,
+            )
+            if len(remaining_corrupted) < len(corrupted_tokens):
+                debug_log("llm", "ScriptRepairApplied", f"before={len(corrupted_tokens)} after={len(remaining_corrupted)}")
                 raw_answer = repaired_out
 
     if "suppress_social_embeds" in plan:
@@ -1313,6 +1338,8 @@ async def query_ai_chat(
         allow_cjk_override=is_japanese_or_social_media,
         suppress_social_embeds=suppress_social_embeds_flag,
         preserve_owner_name=is_group_transcript,
+        source_context=working_prompt,
+        allow_foreign_output=allow_foreign_output,
     )
 
     if raw_answer and answer != raw_answer.strip():
@@ -1333,6 +1360,8 @@ async def query_ai_chat(
             allow_cjk_override=is_japanese_or_social_media,
             suppress_social_embeds=suppress_social_embeds_flag,
             preserve_owner_name=is_group_transcript,
+            source_context=working_prompt,
+            allow_foreign_output=allow_foreign_output,
         )
 
     if speaker_user is not None:

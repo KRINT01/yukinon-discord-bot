@@ -94,5 +94,118 @@ class InstantDatetime(unittest.TestCase):
         self.assertIsNone(persona.try_instant_datetime_reply("ตอนนี้กี่โมงฝนจะตกไหม"))
 
 
+class UniversalUnicodeScriptValidatorTests(unittest.TestCase):
+    def test_catches_all_foreign_script_leaks_mid_word_and_standalone(self):
+        # Real-world Arabic mid-word leak (`ในยاعاتนี้`), plus Cyrillic, Hangul, Devanagari, Khmer, Lao, Hebrew, Vietnamese LATIN_EXT
+        cases = [
+            ("สภาพความกดดันของมนุษย์เงินเดือนในยاعاتนี้ช่างน่าอนาถใจ", "", ""),
+            ("ในยุค عات นี้ดูวุ่นวายมาก", "", ""),
+            ("มันดูแปลกในความสвยจริงๆ", "", ""),
+            ("วันนี้ไปเที่ยว Москва กันไหม", "", ""),
+            ("ตัวละคร ส이เซ이 น่ารัก", "", ""),
+            ("น่ารักมากเลย 정말", "", ""),
+            ("ในวันหยุดนี้ नमस्ते สบายดี", "", ""),
+            ("ความรู้สึกนี้ในยệนี้แปลกมาก", "", ""),
+            ("เรื่องนี้มีตัวละคร កា น่ารัก", "", ""),
+            ("วันนี้กินข้าว ສະບາຍດີ มาก", "", ""),
+            ("ต้องรีบกลับ שלום แล้วนะ", "", ""),
+            ("เรื่องนี้มันพูด才行จริงๆ", "", ""),
+            ("ตัวละคร คิสาキ น่ารัก", "", ""),
+            ("สะท้อนแนว slice-of-lifeผสมแฟนตาซีได้ดีค่ะ", "", ""),
+        ]
+        for txt, up, src in cases:
+            got = persona.detect_mixed_script_corruption(txt, up, src)
+            self.assertTrue(got, f"Expected corruption flag for: {txt}")
+
+    def test_catches_ungrounded_chinese_even_on_japanese_manga_turn_without_wordlist(self):
+        jp_src = "Author / Artist: KOTATSU ROOM@3日目(木)東1ウ11ab (@koyuki8612)\nEmbed Title: 『魔女とJK』"
+        # Ungrounded Chinese leak `但是` is flagged even though Japanese Kanji exists in source metadata
+        got_bad = persona.detect_mixed_script_corruption("แต่สุดท้าย 但是 เธอก็ยอม", "", jp_src)
+        self.assertIn("但是", got_bad)
+        # Verbatim Japanese artist name & corner-quoted title pass cleanly with zero false positives!
+        got_ok = persona.detect_mixed_script_corruption(
+            "ผลงานของ KOTATSU ROOM@3日目(木)東1ウ11ab (@koyuki8612) เรื่อง『魔女とJK』สนุกมากค่ะ",
+            "",
+            jp_src,
+        )
+        self.assertEqual(got_ok, [])
+
+    def test_allows_math_greek_western_accents_emojis_baht_code_and_explicit_foreign_requests(self):
+        clean_samples = [
+            ("ราคา 500฿ หรือ ¥2,000 (€12) 😊✨❄️🐾 ค่า π ≈ 3.14 และ 10Ω ใน 5μs", "", "", False),
+            ("ดื่ม café ที่ Tōkyō กับเพื่อนและเขียนโค้ด\n```python\ns = 'ในยاعاتนี้'\n```", "", "", False),
+            ("안녕하세요 แปลว่าสวัสดีค่ะ", "안녕하세요 แปลว่าอะไร", "", False),
+            ("คำว่าสวัสดีในภาษาอาหรับเขียนว่า مرحبا ค่ะ", "คำว่าสวัสดีในภาษาอาหรับเขียนยังไง", "", True),
+            ("ฮิคิกายะ ฮาจิมัง (比企谷八幡) เป็นตัวเอกค่ะ", "เรื่อง OreGairu ใครเป็นตัวเอก", "", False),
+        ]
+        for txt, up, src, allow_f in clean_samples:
+            got = persona.detect_mixed_script_corruption(txt, up, src, allow_foreign_output=allow_f)
+            self.assertEqual(got, [], f"False positive on clean sample: {txt} -> {got}")
+
+        # Even when allow_foreign_output=True, mid-word Thai+Arabic hybrids are STILL caught!
+        self.assertTrue(
+            persona.detect_mixed_script_corruption(
+                "ในภาษาอาหรับคือ مرحبا แต่ในยاعاتนี้ผิดนะ",
+                "คำว่าสวัสดีในภาษาอาหรับเขียนยังไง",
+                "",
+                allow_foreign_output=True,
+            )
+        )
+
+    def test_universal_sanitizer_fallback_strips_unexpected_scripts_and_rtl_marks_preserving_symbols(self):
+        out = persona.sanitize_yukino_output(
+            "ในย\u200fَاعَاتนี้ ราคา 500฿ ค่า π=3.14 ❄️ และ Москва ดีค่ะ",
+            "เล่าให้ฟังหน่อย",
+            OWNER,
+        )
+        self.assertNotIn("ع", out)
+        self.assertNotIn("\u200f", out)
+        self.assertNotIn("Москва", out)
+        self.assertIn("500฿", out)
+        self.assertIn("π=3.14", out)
+        self.assertIn("❄️", out)
+
+    def test_removed_hardcoded_language_lists_and_decision_1_foreign_script_signal(self):
+        import asyncio
+        from unittest.mock import patch
+        import decision_orchestrator as do
+
+        for removed_name in (
+            "_HANGUL_CHAR_REGEX",
+            "_KOREAN_TOPIC_HINT_REGEX",
+            "_SAFE_THAI_GLUED_LATIN_WORDS",
+            "_CHINESE_ONLY_LEAK_REGEX",
+        ):
+            self.assertFalse(hasattr(persona, removed_name), f"{removed_name} should be removed")
+
+        captured_q = []
+
+        async def _fake_dec(shared_input, questions, timeout_sec=4.5, purpose="Route"):
+            captured_q.append(questions)
+            return {
+                "route": {"choice": "chat", "confidence": 0.90},
+                "needs_web_search": {"noul": 0.10, "confidence": 0.90},
+                "search_domain": {"choice": "general_fact", "confidence": 0.80},
+                "needs_tool_use": {"noul": 0.05, "confidence": 0.95},
+                "complexity": {"score": 1.0, "confidence": 0.80},
+                "is_prompt_injection": {"noul": 0.01},
+                "is_user_correction": {"noul": 0.02, "confidence": 0.98},
+                "wants_recheck_or_audit": {"noul": 0.02, "confidence": 0.98},
+                "allows_foreign_script_output": {"noul": 0.93, "confidence": 0.93},
+                "references_prior_conversation": {"noul": 0.10},
+                "has_durable_user_fact": {"noul": 0.02},
+                "has_interest_topic": {"noul": 0.02},
+                "yukino_tone_cue": {"choice": "normal", "confidence": 0.90},
+                "attach_buttons": {"noul": 0.10, "confidence": 0.90},
+                "button_domain": {"choice": "general", "confidence": 0.85},
+            }
+
+        with patch.object(do, "call_gemini_decision_orchestrator", side_effect=_fake_dec):
+            plan = asyncio.run(do.orchestrate_message_with_decision_1("คำว่าสวัสดีในภาษาอาหรับเขียนยังไง"))
+        self.assertIn("allows_foreign_script_output", captured_q[0])
+        self.assertTrue(plan["allows_foreign_script_output"])
+        self.assertAlmostEqual(plan["foreign_script_prob"], 0.93)
+
+
 if __name__ == "__main__":
     unittest.main()
