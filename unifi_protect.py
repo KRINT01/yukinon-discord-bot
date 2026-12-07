@@ -39,7 +39,7 @@ GROUP_LABELS_TH = {
     "unassigned": "ยังไม่จัดกลุ่ม (Unassigned)",
 }
 
-CAMERA_CACHE_TTL_SEC = 60.0
+CAMERA_CACHE_TTL_SEC = 300.0
 LIVE_PEEK_INTERVAL_SEC = 5.0
 LIVE_PEEK_MAX_FRAMES = 12  # 12 * 5s = 60s
 MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024  # Cloud Connector 10 MB ceiling

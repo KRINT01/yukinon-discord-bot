@@ -321,5 +321,68 @@ class ProtectWatcherPhase2Tests(unittest.TestCase):
         self.assertEqual(len(blocked_msgs), 3)
 
 
+    def test_camera_cache_ttl_5min_and_10s_interval_and_overlay_config(self):
+        self.assertEqual(up.CAMERA_CACHE_TTL_SEC, 300.0)
+        self.assertEqual(pw.MIN_WATCH_INTERVAL_SEC, 10)
+
+        cfg_fast = pw.normalize_watch_config({"interval_sec": 10, "overlay": True})
+        self.assertEqual(cfg_fast["interval_sec"], 10)
+        self.assertTrue(cfg_fast["overlay"])
+
+        cfg_clamped = pw.normalize_watch_config({"interval_sec": 3, "overlay": False})
+        self.assertEqual(cfg_clamped["interval_sec"], 10)
+        self.assertFalse(cfg_clamped["overlay"])
+
+        cfg_hi = pw.normalize_watch_config({"interval_sec": 999})
+        self.assertEqual(cfg_hi["interval_sec"], 600)
+
+    def test_vision_json_parses_detections_box_2d_and_filters_invalid_boxes(self):
+        raw = (
+            '{"human_detected": true, "human_count": 1, "foreign_object_detected": false, '
+            '"alert_categories": ["human"], "severity": "high", '
+            '"summary_th": "มีคนเดินอยู่หน้าบ้านค่ะ", "objects_seen": ["person"], '
+            '"detections": ['
+            '  {"label": "person", "confidence": 0.93, "box_2d": [200, 300, 750, 480]},'
+            '  {"label": "human", "confidence": 0.88, "box_2d": [0, 0, 995, 995]},'
+            '  {"label": "car", "confidence": 85, "box_2d": [400, 100, 620, 350]},'
+            '  {"label": "human", "confidence": 0.5, "box_2d": [500, 500, 400, 600]}'
+            ']}'
+        )
+        parsed = pw.parse_vision_detection_json(raw)
+        self.assertTrue(parsed["parse_ok"])
+        dets = parsed["detections"]
+        # Full-frame (995x995) and inverted (500 > 400) boxes are rejected; person->human & car->vehicle kept!
+        self.assertEqual(len(dets), 2)
+        self.assertEqual(dets[0]["label"], "human")
+        self.assertEqual(dets[0]["confidence"], 0.93)
+        self.assertEqual(dets[0]["box_2d"], [200, 300, 750, 480])
+        self.assertEqual(dets[1]["label"], "vehicle")
+        self.assertEqual(dets[1]["confidence"], 0.85)
+
+    @unittest.skipUnless(_HAS_REAL_PIL, "Pillow not installed in local test environment")
+    def test_minimal_bounding_box_overlay_renders_valid_jpeg_and_preserves_size(self):
+        from PIL import Image
+
+        src_jpg = _make_frame_jpeg(base_rgb=(90, 100, 110), object_box=[110, 60, 195, 150], size=(640, 360))
+        dets = [{"label": "human", "confidence": 0.94, "box_2d": [330, 170, 830, 310], "source": "vision"}]
+
+        # With valid detection -> modified JPEG with identical resolution
+        annotated = pw.render_detection_overlay_jpeg_sync(src_jpg, dets, matched_categories=["human"])
+        self.assertNotEqual(annotated, src_jpg)
+        self.assertTrue(annotated.startswith(b"\xff\xd8"))
+        with Image.open(io.BytesIO(annotated)) as im:
+            self.assertEqual(im.size, (640, 360))
+
+        # With fallback motion box when Vision omitted `detections` -> still annotates cleanly
+        annotated_fb = pw.render_detection_overlay_jpeg_sync(
+            src_jpg, [], matched_categories=["human"], fallback_motion_box_2d=[330, 170, 830, 310]
+        )
+        self.assertNotEqual(annotated_fb, src_jpg)
+
+        # With empty detections & no fallback -> returns original bytes untouched
+        untouched = pw.render_detection_overlay_jpeg_sync(src_jpg, [], matched_categories=["human"])
+        self.assertEqual(untouched, src_jpg)
+
+
 if __name__ == "__main__":
     unittest.main()

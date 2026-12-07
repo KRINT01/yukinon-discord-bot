@@ -46,6 +46,8 @@ VALID_WATCH_MODES = ("off", "home", "night", "away")
 VALID_WATCH_TARGETS = ("human", "foreign_object", "vehicle", "animal")
 VALID_SENSITIVITIES = ("low", "normal", "high")
 VALID_PROVIDERS = ("auto", "google", "cloudflare")
+MIN_WATCH_INTERVAL_SEC = 10
+MAX_WATCH_INTERVAL_SEC = 600
 
 TARGET_LABELS_TH = {
     "human": "บุคคล (Human)",
@@ -77,6 +79,7 @@ DEFAULT_WATCH_CONFIG = {
     "sensitivity": "normal",
     "provider": "auto",
     "cf_daily_cap": 250,
+    "overlay": True,
     "schedules": {
         "outdoor": "22.00-06.00",
         "indoor": "23.00-06.00",
@@ -211,7 +214,7 @@ def normalize_watch_config(raw: dict | None) -> dict:
         cfg["alert_channel_id"] = 0
 
     try:
-        cfg["interval_sec"] = max(30, min(600, int(raw.get("interval_sec") or 60)))
+        cfg["interval_sec"] = max(MIN_WATCH_INTERVAL_SEC, min(MAX_WATCH_INTERVAL_SEC, int(raw.get("interval_sec") or 60)))
     except Exception:
         cfg["interval_sec"] = 60
 
@@ -240,6 +243,9 @@ def normalize_watch_config(raw: dict | None) -> dict:
         )
     except Exception:
         cfg["cf_daily_cap"] = 250
+
+    if "overlay" in raw:
+        cfg["overlay"] = bool(raw.get("overlay"))
 
     if isinstance(raw.get("schedules"), dict):
         for grp in VALID_CAMERA_GROUPS:
@@ -479,6 +485,7 @@ def analyze_motion_diff_sync(
     active_area = float((320 * 180) - (320 * 22) - (110 * 28))
     changed_pct = 0.0
     largest_blob_pct = 0.0
+    motion_box_2d: list[int] | None = None
 
     used_cv2 = False
     try:
@@ -513,8 +520,20 @@ def analyze_motion_diff_sync(
             if changed_px > 0:
                 num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(thresh, connectivity=8)
                 if num_lbl > 1:
-                    max_area = int(np.max(stats[1:, cv2.CC_STAT_AREA]))
+                    areas = stats[1:, cv2.CC_STAT_AREA]
+                    best_idx = int(np.argmax(areas)) + 1
+                    max_area = int(stats[best_idx, cv2.CC_STAT_AREA])
                     largest_blob_pct = round((max_area / active_area) * 100.0, 2)
+                    bx = int(stats[best_idx, cv2.CC_STAT_LEFT])
+                    by = int(stats[best_idx, cv2.CC_STAT_TOP])
+                    bw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
+                    motion_box_2d = [
+                        max(0, min(1000, int(round((by / 180.0) * 1000)))),
+                        max(0, min(1000, int(round((bx / 320.0) * 1000)))),
+                        max(0, min(1000, int(round(((by + bh) / 180.0) * 1000)))),
+                        max(0, min(1000, int(round(((bx + bw) / 320.0) * 1000)))),
+                    ]
     except Exception:
         used_cv2 = False
 
@@ -554,6 +573,7 @@ def analyze_motion_diff_sync(
         "changed_pct": changed_pct,
         "largest_blob_pct": largest_blob_pct,
         "luma_delta": round(luma_delta, 1),
+        "motion_box_2d": motion_box_2d,
     }
 
 
@@ -593,10 +613,205 @@ def _build_detection_prompt(
         '  "alert_categories": ["human" | "foreign_object" | "vehicle" | "animal"],\n'
         '  "severity": "none" | "low" | "medium" | "high",\n'
         '  "summary_th": "สรุปสั้นๆ 1-2 ประโยคด้วยภาษาพูดธรรมชาติของยูกิโนะ (สุภาพ คมคาย ลงท้ายค่ะ/นะคะ ไม่ใช้ภาษาทางการแบบรายงาน รปภ. และไม่ใส่อิโมจิ เช่น มีคนเดินอยู่ใกล้ประตูรั้ว 1 คนค่ะ หรือ หน้าบ้านเรียบร้อยดี ไม่มีอะไรผิดปกติค่ะ)",\n'
-        '  "objects_seen": ["short English/Thai tags of key visible non-human objects"]\n'
+        '  "objects_seen": ["short English/Thai tags of key visible non-human objects"],\n'
+        '  "detections": [{"label": "human|foreign_object|vehicle|animal", "confidence": 0.0-1.0, "box_2d": [ymin, xmin, ymax, xmax]}] (0-1000 normalized tight bounding boxes for detected targets; empty [] if none)\n'
         "}"
     )
     return "\n".join(lines)
+
+
+OVERLAY_BOX_COLORS = {
+    "human": (255, 77, 79),          # coral red
+    "foreign_object": (245, 158, 11), # amber
+    "vehicle": (56, 189, 248),       # sky cyan
+    "animal": (74, 222, 128),        # soft green
+}
+OVERLAY_LABEL_NAMES = {
+    "human": "Human",
+    "foreign_object": "Object",
+    "vehicle": "Vehicle",
+    "animal": "Animal",
+}
+_DET_LABEL_ALIASES = {
+    "human": "human",
+    "person": "human",
+    "people": "human",
+    "man": "human",
+    "woman": "human",
+    "intruder": "human",
+    "foreign_object": "foreign_object",
+    "object": "foreign_object",
+    "package": "foreign_object",
+    "parcel": "foreign_object",
+    "box": "foreign_object",
+    "bag": "foreign_object",
+    "vehicle": "vehicle",
+    "car": "vehicle",
+    "truck": "vehicle",
+    "motorcycle": "vehicle",
+    "motorbike": "vehicle",
+    "bike": "vehicle",
+    "animal": "animal",
+    "dog": "animal",
+    "cat": "animal",
+    "bird": "animal",
+    "pet": "animal",
+}
+
+
+def _normalize_detection_boxes(raw_dets, allowed_categories: set[str] | None = None) -> list[dict]:
+    """Validates and normalizes `detections` entries (`label`, `confidence`, `box_2d` in 0-1000)."""
+    if not isinstance(raw_dets, list):
+        return []
+    out: list[dict] = []
+    for item in raw_dets[:6]:
+        if not isinstance(item, dict):
+            continue
+        raw_lbl = str(item.get("label") or item.get("category") or "").strip().lower()
+        norm_lbl = _DET_LABEL_ALIASES.get(raw_lbl, "")
+        if not norm_lbl or (allowed_categories is not None and norm_lbl not in allowed_categories):
+            continue
+        raw_box = item.get("box_2d")
+        if not isinstance(raw_box, (list, tuple)) or len(raw_box) != 4:
+            continue
+        try:
+            y1, x1, y2, x2 = [int(round(float(v))) for v in raw_box]
+        except Exception:
+            continue
+        y1 = max(0, min(1000, y1))
+        x1 = max(0, min(1000, x1))
+        y2 = max(0, min(1000, y2))
+        x2 = max(0, min(1000, x2))
+        if y2 <= y1 or x2 <= x1:
+            continue
+        # Reject tiny noise (<1.5%) or lazy full-frame boxes (>96% x >96%)
+        if (y2 - y1) < 15 or (x2 - x1) < 15:
+            continue
+        if (y2 - y1) > 960 and (x2 - x1) > 960:
+            continue
+        conf = None
+        if item.get("confidence") is not None:
+            try:
+                c_val = float(item["confidence"])
+                if c_val > 1.0 and c_val <= 100.0:
+                    c_val /= 100.0
+                conf = round(max(0.0, min(1.0, c_val)), 2)
+            except Exception:
+                conf = None
+        out.append({
+            "label": norm_lbl,
+            "confidence": conf,
+            "box_2d": [y1, x1, y2, x2],
+            "source": "vision",
+        })
+    return out
+
+
+def render_detection_overlay_jpeg_sync(
+    jpeg_bytes: bytes,
+    detections: list[dict] | None,
+    *,
+    matched_categories: list[str] | None = None,
+    fallback_motion_box_2d: list[int] | None = None,
+    jpeg_quality: int = 86,
+) -> bytes:
+    """
+    Draws minimal, high-contrast bounding boxes + compact label/confidence tags onto
+    an alert JPEG in RAM (returns original `jpeg_bytes` if Pillow is unavailable or no boxes apply).
+    """
+    if not jpeg_bytes:
+        return jpeg_bytes
+    allowed = set(matched_categories) if matched_categories else None
+    boxes = [
+        d for d in (detections or [])
+        if isinstance(d, dict) and d.get("box_2d") and (allowed is None or d.get("label") in allowed)
+    ]
+    if not boxes and fallback_motion_box_2d and len(fallback_motion_box_2d) == 4 and matched_categories:
+        boxes = [{
+            "label": matched_categories[0],
+            "confidence": None,
+            "box_2d": list(fallback_motion_box_2d),
+            "source": "motion",
+        }]
+    if not boxes:
+        return jpeg_bytes
+
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return jpeg_bytes
+
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            rgb = im.convert("RGB")
+        w, h = rgb.size
+        if w < 64 or h < 64:
+            rgb.close()
+            return jpeg_bytes
+
+        draw = ImageDraw.Draw(rgb)
+        stroke_w = max(2, min(4, int(round(max(w, h) / 640.0 * 2.0))))
+        font_sz = max(12, min(26, int(round(h / 28.0))))
+        font = None
+        for fpath in getattr(config, "FONT_CANDIDATES", ()):
+            try:
+                font = ImageFont.truetype(fpath, font_sz)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+
+        for det in boxes[:5]:
+            lbl_key = str(det.get("label") or "foreign_object")
+            color = OVERLAY_BOX_COLORS.get(lbl_key, (245, 158, 11))
+            y1_n, x1_n, y2_n, x2_n = det["box_2d"]
+            x1 = max(1, min(w - 2, int(round((x1_n / 1000.0) * w))))
+            y1 = max(1, min(h - 2, int(round((y1_n / 1000.0) * h))))
+            x2 = max(x1 + 4, min(w - 1, int(round((x2_n / 1000.0) * w))))
+            y2 = max(y1 + 4, min(h - 1, int(round((y2_n / 1000.0) * h))))
+
+            # Subtle dark outer border for legibility on bright concrete & night IR
+            draw.rectangle([max(0, x1 - 1), max(0, y1 - 1), min(w - 1, x2 + 1), min(h - 1, y2 + 1)], outline=(12, 14, 18), width=stroke_w + 2)
+            draw.rectangle([x1, y1, x2, y2], outline=color, width=stroke_w)
+
+            base_name = OVERLAY_LABEL_NAMES.get(lbl_key, lbl_key.title())
+            conf = det.get("confidence")
+            if conf is not None:
+                tag_txt = f"{base_name} {int(round(float(conf) * 100))}%"
+            elif det.get("source") == "motion":
+                tag_txt = f"{base_name} (Motion)"
+            else:
+                tag_txt = base_name
+
+            pad_x = max(5, font_sz // 3)
+            pad_y = max(2, font_sz // 5)
+            try:
+                tb = draw.textbbox((0, 0), tag_txt, font=font)
+                tw = tb[2] - tb[0]
+                th = tb[3] - tb[1]
+            except Exception:
+                tw = len(tag_txt) * max(6, font_sz // 2)
+                th = font_sz
+
+            pill_w = tw + pad_x * 2
+            pill_h = th + pad_y * 2
+            px1 = min(max(0, x1), max(0, w - pill_w - 1))
+            py1 = y1 - pill_h - 2
+            if py1 < 0:
+                py1 = min(y1 + stroke_w, max(0, h - pill_h - 1))
+            px2 = min(w - 1, px1 + pill_w)
+            py2 = min(h - 1, py1 + pill_h)
+
+            draw.rectangle([px1, py1, px2, py2], fill=(16, 18, 24), outline=color, width=1)
+            draw.text((px1 + pad_x, py1 + pad_y), tag_txt, fill=(248, 250, 252), font=font)
+
+        out_buf = io.BytesIO()
+        rgb.save(out_buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        rgb.close()
+        return out_buf.getvalue()
+    except Exception:
+        return jpeg_bytes
 
 
 def parse_vision_detection_json(raw_text: str) -> dict:
@@ -611,6 +826,7 @@ def parse_vision_detection_json(raw_text: str) -> dict:
         "severity": "none",
         "summary_th": "",
         "objects_seen": [],
+        "detections": [],
         "parse_ok": False,
     }
     if not raw_text:
@@ -672,6 +888,7 @@ def parse_vision_detection_json(raw_text: str) -> dict:
         "severity": sev,
         "summary_th": sanitize_yukino_output(str(data.get("summary_th") or "").strip())[:360],
         "objects_seen": objs,
+        "detections": _normalize_detection_boxes(data.get("detections")),
         "parse_ok": True,
     }
 
@@ -711,7 +928,7 @@ async def classify_camera_frame_async(
         jpeg_bytes,
         prompt,
         cam_name=cam["name"],
-        max_output_tokens=360,
+        max_output_tokens=480,
         max_dim=1024,
         provider_mode=prov_mode,
         allow_cf_fallback=allow_cf,
@@ -1113,8 +1330,8 @@ async def run_watch_tick_async(bot: discord.Client) -> dict:
     _daily_stats["ticks"] += 1
     _daily_stats["last_tick_th"] = now_dt.strftime("%H.%M.%S")
 
-    interval_sec = max(30, int(watch_cfg.get("interval_sec") or 60))
-    stagger_sec = min(4.0, max(0.5, (interval_sec * 0.45) / max(1, len(armed_cams))))
+    interval_sec = max(MIN_WATCH_INTERVAL_SEC, int(watch_cfg.get("interval_sec") or 60))
+    stagger_sec = min(3.0, max(0.25, (interval_sec * 0.35) / max(1, len(armed_cams))))
 
     alerts_sent = 0
     for idx, cam in enumerate(armed_cams):
@@ -1142,9 +1359,18 @@ async def run_watch_tick_async(bot: discord.Client) -> dict:
                     det.get("objects_seen") or [],
                     summary_th=det.get("summary_th") or "",
                 )
+                attach_bytes = res["jpeg_bytes"]
+                if watch_cfg.get("overlay", True):
+                    attach_bytes = await asyncio.to_thread(
+                        render_detection_overlay_jpeg_sync,
+                        res["jpeg_bytes"],
+                        det.get("detections"),
+                        matched_categories=fire_cats,
+                        fallback_motion_box_2d=(res.get("motion") or {}).get("motion_box_2d"),
+                    )
                 sent_msg = await alert_channel.send(
                     embed=emb,
-                    file=discord.File(io.BytesIO(res["jpeg_bytes"]), filename="alert.jpg"),
+                    file=discord.File(io.BytesIO(attach_bytes), filename="alert.jpg"),
                     view=view,
                 )
                 view.message = sent_msg
@@ -1165,7 +1391,7 @@ async def _watcher_loop_worker(bot: discord.Client) -> None:
         while True:
             t_start = time.monotonic()
             watch_cfg = get_watch_config()
-            interval_sec = max(30, int(watch_cfg.get("interval_sec") or 60))
+            interval_sec = max(MIN_WATCH_INTERVAL_SEC, int(watch_cfg.get("interval_sec") or 60))
             try:
                 if bot.is_ready() and getattr(config.state, "profiles_restored", True):
                     await run_watch_tick_async(bot)
@@ -1174,7 +1400,7 @@ async def _watcher_loop_worker(bot: discord.Client) -> None:
             except Exception as e:
                 api_log(f"ProtectWatch -> tick error ({type(e).__name__}: {str(e)[:120]})")
             elapsed = time.monotonic() - t_start
-            sleep_for = max(5.0, float(interval_sec) - elapsed)
+            sleep_for = max(2.0, float(interval_sec) - elapsed)
             await asyncio.sleep(sleep_for)
     except asyncio.CancelledError:
         api_log("ProtectWatch -> background watch loop stopped.")
@@ -1224,7 +1450,7 @@ WATCH_HELP_TEXT = (
     "- `!watch cam <เลข/ชื่อ> <on|off|24h|HH.MM-HH.MM|default>` — ตั้งค่าเฉพาะรายกล้อง\n"
     "- `!watch ptz <เลข/ชื่อ> <on|off>` — ระบุกล้อง PTZ (กันแจ้งเตือนผิดพลาดตอนหมุนมุมกล้อง)\n"
     "- `!watch targets <outdoor|indoor|all> <human,foreign_object,vehicle,animal>` — เลือกประเภทสิ่งที่ให้แจ้งเตือน\n"
-    "- `!watch sensitivity <low|normal|high>` | `!watch interval <วินาที>` | `!watch cooldown <นาที>` | `!watch sweep <นาที|off>`\n"
+    "- `!watch sensitivity <low|normal|high>` | `!watch interval <10-600 วินาที>` | `!watch cooldown <นาที>` | `!watch sweep <นาที|off>` | `!watch overlay <on|off>`\n"
     "- `!watch provider <auto|google|cloudflare>` — เลือกช่องทางวิเคราะห์ภาพ (`auto` สลับไป Cloudflare เร็วใน 8s)\n"
     "- `!watch baseline <เลข/ชื่อ> [add <ข้อความ>|clear]` — ดู/เพิ่ม/ล้างบันทึกสภาพปกติของกล้อง\n"
     "- `!watch snooze <เลข/ชื่อ|all> [นาที|off]` — พักแจ้งเตือนชั่วคราว\n"
@@ -1266,7 +1492,7 @@ def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
         f"- **เวลาทำงาน:** Outdoor `{scheds['outdoor']}` | Indoor `{scheds['indoor']}` (เวลาปัจจุบัน `{now_dt.strftime('%H.%M น.')}`)",
         f"- **กล้องที่กำลังเฝ้าระวังตอนนี้ (`{len(armed_list)}/{len(cams)}`):** " + (", ".join(armed_list) if armed_list else "*ไม่มี*"),
         f"- **สิ่งที่ตรวจจับ:** Outdoor `{', '.join(tgts['outdoor'])}` | Indoor `{', '.join(tgts['indoor'])}`",
-        f"- **ตั้งค่า:** รอบตรวจ `{watch_cfg['interval_sec']}s` | ความไว `{watch_cfg['sensitivity']}` | คูลดาวน์ `{watch_cfg['cooldown_min']}m` | Static Sweep: {sw_txt}",
+        f"- **ตั้งค่า:** รอบตรวจ `{watch_cfg['interval_sec']}s` | ความไว `{watch_cfg['sensitivity']}` | คูลดาวน์ `{watch_cfg['cooldown_min']}m` | กรอบตรวจจับ `{'on' if watch_cfg.get('overlay', True) else 'off'}` | Static Sweep: {sw_txt}",
         f"- **Vision Provider:** `{watch_cfg['provider']}` (CF Fallback วันนี้ `{st['vision_cf']}/{watch_cfg['cf_daily_cap']}` | Google `{st['vision_google']}`)",
     ]
     if ptz_list:
@@ -1480,12 +1706,29 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
 
     if sub in ("interval", "poll"):
         if not rest or not rest[0].isdigit():
-            await ctx.send(f"ใส่จำนวนวินาทีระหว่าง 30–600 นะคะ ตอนนี้ตั้งไว้ที่ `{watch_cfg['interval_sec']}s`")
+            await ctx.send(f"ใส่จำนวนวินาทีระหว่าง {MIN_WATCH_INTERVAL_SEC}–{MAX_WATCH_INTERVAL_SEC} นะคะ ตอนนี้ตั้งไว้ที่ `{watch_cfg['interval_sec']}s`")
             return
-        sec = max(30, min(600, int(rest[0])))
+        sec = max(MIN_WATCH_INTERVAL_SEC, min(MAX_WATCH_INTERVAL_SEC, int(rest[0])))
         watch_cfg["interval_sec"] = sec
         await save_watch_config(watch_cfg)
-        await ctx.send(f"ตั้งรอบเช็คกล้องเป็นทุก **`{sec}` วินาที** แล้วค่ะ")
+        fast_note = "\n-# โหมดเช็คถี่ช่วยให้จับคนเดินผ่านช่วงสั้นๆ ได้ดีขึ้นค่ะ (OpenCV กรองภาพนิ่งให้ก่อนทุกครั้ง ไม่ได้เรียก Vision ทุกรอบ)" if sec <= 20 else ""
+        await ctx.send(f"ตั้งรอบเช็คกล้องเป็นทุก **`{sec}` วินาที** แล้วค่ะ{fast_note}")
+        return
+
+    if sub in ("overlay", "box", "boxes", "bbox"):
+        val = rest[0].lower() if rest else ""
+        if val in ("on", "true", "1", "เปิด"):
+            watch_cfg["overlay"] = True
+        elif val in ("off", "false", "0", "ปิด"):
+            watch_cfg["overlay"] = False
+        elif not val:
+            watch_cfg["overlay"] = not bool(watch_cfg.get("overlay", True))
+        else:
+            await ctx.send("ระบุ `on` หรือ `off` นะคะ เช่น `!watch overlay on` หรือ `!watch overlay off`")
+            return
+        await save_watch_config(watch_cfg)
+        st_th = "เปิดกรอบตรวจจับบนภาพแจ้งเตือน" if watch_cfg["overlay"] else "ปิดกรอบตรวจจับ (ส่งภาพต้นฉบับโล่งๆ)"
+        await ctx.send(f"ตั้งค่าเป็น **{st_th}** แล้วค่ะ")
         return
 
     if sub in ("cooldown", "cd"):
@@ -1647,9 +1890,18 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                     view = ProtectAlertView(
                         c, res["jpeg_bytes"], det.get("objects_seen") or [], summary_th=det.get("summary_th") or ""
                     )
+                    attach_bytes = res["jpeg_bytes"]
+                    if watch_cfg.get("overlay", True):
+                        attach_bytes = await asyncio.to_thread(
+                            render_detection_overlay_jpeg_sync,
+                            res["jpeg_bytes"],
+                            det.get("detections"),
+                            matched_categories=matched,
+                            fallback_motion_box_2d=(res.get("motion") or {}).get("motion_box_2d"),
+                        )
                     sent = await ctx.send(
                         embed=emb,
-                        file=discord.File(io.BytesIO(res["jpeg_bytes"]), filename="alert.jpg"),
+                        file=discord.File(io.BytesIO(attach_bytes), filename="alert.jpg"),
                         view=view,
                     )
                     view.message = sent
