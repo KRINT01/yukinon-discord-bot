@@ -173,6 +173,11 @@ from reminders import (
     is_reminder_command_text,
     process_reminder_request,
 )
+from unifi_protect import (
+    is_protect_configured,
+    handle_cam_command,
+    cancel_all_protect_peeks,
+)
 
 OT_REPORT_CHANNEL_ID = int(os.getenv("OT_REPORT_CHANNEL_ID", "0") or "0")
 
@@ -528,6 +533,7 @@ def _collect_health_metrics() -> dict:
             "tts_paradee_cooldown_sec": paradee_cd,
             "tts_google_pitch": TTS_GOOGLE_PITCH,
             "tts_google_speed": TTS_GOOGLE_SPEED,
+            "unifi_protect_enabled": is_protect_configured(),
         },
     }
 
@@ -830,6 +836,7 @@ class YukinonBot(commands.Bot):
             monthly_ot_auto_report_task.cancel()
         if reminder_dispatch_task.is_running():
             reminder_dispatch_task.cancel()
+        cancel_all_protect_peeks()
         await close_http_session()
         if self.web_runner:
             await self.web_runner.cleanup()
@@ -2180,6 +2187,12 @@ async def remind_command(ctx, *, args: str = ""):
     """`!remind <when> <message>` | `!remind list` | `!remind cancel <id|all>`"""
     reply, rem_id = await process_reminder_request(ctx.message, args.strip(), strict=True)
     await _send_reminder_reply(ctx.channel, ctx.message, ctx.author.id, reply, rem_id)
+
+
+@bot.command(name="cam", aliases=["camera", "cameras", "protect", "cctv", "กล้อง"])
+async def cam_command(ctx, *, args: str = ""):
+    """Owner-only UniFi Protect camera snapshots, groups, Live Peek, and on-demand Gemma 4 inspection."""
+    await handle_cam_command(ctx, args)
 
 
 @bot.command(name="debug", aliases=["dbg"])

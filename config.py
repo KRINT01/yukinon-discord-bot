@@ -131,6 +131,14 @@ DDGS_PROXY = os.getenv("DDGS_PROXY", "").strip() or None
 YOUTUBE_PROXY_URL = os.getenv("YOUTUBE_PROXY_URL", "").strip()
 SAUCENAO_API_KEY = os.getenv("SAUCENAO_API_KEY", "").strip()
 
+# UniFi Protect Integration (Site Manager Cloud Connector; strictly owner-only)
+UNIFI_API_KEY = os.getenv("UNIFI_API_KEY", "").strip()
+UNIFI_CONSOLE_ID = os.getenv("UNIFI_CONSOLE_ID", "").strip()
+UNIFI_PROTECT_BASE_URL = os.getenv("UNIFI_PROTECT_BASE_URL", "").strip().rstrip("/")
+PROTECT_ALERT_CHANNEL_ID = int(os.getenv("PROTECT_ALERT_CHANNEL_ID", "0") or "0")
+PROTECT_SNAPSHOT_CONCURRENCY = max(1, min(4, int(os.getenv("PROTECT_SNAPSHOT_CONCURRENCY", "2") or "2")))
+GEMMA_PROTECT_VISION_MODEL = os.getenv("GEMMA_PROTECT_VISION_MODEL", "gemma-4-31b-it").strip()
+
 # Render Free Web Service dynamically injects PORT (defaults to 10000)
 PORT = int(os.getenv("PORT", "10000"))
 
@@ -356,7 +364,7 @@ voice_scribe_sessions: dict[int, dict] = {}
 # ==============================================================================
 DEBUG_DEFAULT_TTL_MINUTES = 60
 DEBUG_VALID_LEVELS = ("summary", "verbose")
-DEBUG_VALID_FILTERS = ("all", "web", "ocr", "route", "llm", "ui", "manga")
+DEBUG_VALID_FILTERS = ("all", "web", "ocr", "route", "llm", "ui", "manga", "protect")
 DEBUG_MAX_TRACES_PER_CHANNEL = 5
 DEBUG_MAX_EVENTS_PER_TRACE = 32
 
@@ -395,6 +403,8 @@ def _scrub_debug_text(text: str) -> str:
         OPENROUTER_API_KEY,
         TAVILY_API_KEY,
         SAUCENAO_API_KEY,
+        UNIFI_API_KEY,
+        UNIFI_CONSOLE_ID,
     ):
         if secret and len(secret) >= 8 and secret in s:
             s = s.replace(secret, "[REDACTED]")
@@ -574,7 +584,7 @@ _DEBUG_HELP_TEXT = (
     "- `!debug [นาที]` หรือ `!debug on [นาที]` — เปิดแบบระบุเวลาปิดอัตโนมัติ (`0` = เปิดค้างจนกว่าจะปิดเอง)\n"
     "- `!debug off` — ปิด Live logs ทันที\n"
     "- `!debug level <summary|verbose>` — ปรับความละเอียดของ preview (`summary` ~260 ตัวอักษร / `verbose` ~1100 ตัวอักษร)\n"
-    "- `!debug filter <all|web|ocr|route|llm|ui|manga>` — กรองดูเฉพาะหมวดที่สนใจ\n"
+    "- `!debug filter <all|web|ocr|route|llm|ui|manga|protect>` — กรองดูเฉพาะหมวดที่สนใจ\n"
     "- `!debug status` — ดูสถานะปัจจุบัน\n"
     "- `!debug last [full|1-5]` — ดู trace ย้อนหลังของรอบล่าสุดในห้องนี้ (บันทึกย้อนหลัง 5 รอบเสมอแม้ปิด Live log)"
 )

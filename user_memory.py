@@ -727,6 +727,32 @@ async def save_intent_lexicon_overrides() -> None:
     await backup_user_profiles_to_discord(force=True)
 
 
+PROTECT_CONFIG_META_FIELD = "unifi_protect"
+
+
+def get_protect_config() -> dict:
+    """Returns persisted UniFi Protect camera groups/aliases from `_meta` (survives Render restarts)."""
+    raw = (user_profiles.get(META_KEY) or {}).get(PROTECT_CONFIG_META_FIELD)
+    if not isinstance(raw, dict):
+        return {"groups": {}, "aliases": {}}
+    groups = dict(raw.get("groups") or {}) if isinstance(raw.get("groups"), dict) else {}
+    aliases = dict(raw.get("aliases") or {}) if isinstance(raw.get("aliases"), dict) else {}
+    return {"groups": groups, "aliases": aliases}
+
+
+async def save_protect_config(cfg: dict) -> None:
+    """Persists UniFi Protect camera groups/aliases into `_meta` and syncs `#yukinon-memory`."""
+    global _DIRTY_SINCE_LAST_BACKUP
+    clean_cfg = {
+        "groups": dict(cfg.get("groups") or {}) if isinstance(cfg, dict) else {},
+        "aliases": dict(cfg.get("aliases") or {}) if isinstance(cfg, dict) else {},
+    }
+    user_profiles.setdefault(META_KEY, {})[PROTECT_CONFIG_META_FIELD] = clean_cfg
+    _DIRTY_SINCE_LAST_BACKUP = True
+    await save_user_profiles_local_async()
+    await backup_user_profiles_to_discord(force=True)
+
+
 def _apply_loaded_user_profiles(data: dict | None) -> None:
     """Mutates `user_profiles` in place so bot.py / ui_interactions.py references stay on the same dict object."""
     if data is None:
