@@ -29,7 +29,7 @@ from config import (
     begin_turn_trace,
     debug_log,
 )
-from persona import is_owner_user
+from persona import is_owner_user, sanitize_yukino_output
 from unifi_protect import (
     GROUP_LABELS_TH,
     VALID_CAMERA_GROUPS,
@@ -592,7 +592,7 @@ def _build_detection_prompt(
         '  "animal_detected": true/false,\n'
         '  "alert_categories": ["human" | "foreign_object" | "vehicle" | "animal"],\n'
         '  "severity": "none" | "low" | "medium" | "high",\n'
-        '  "summary_th": "สรุปสั้นๆ 1-2 ประโยคภาษาไทยสุภาพลงท้ายค่ะ/นะคะ ระบุสิ่งที่เห็นและตำแหน่งอย่างตรงไปตรงมา",\n'
+        '  "summary_th": "สรุปสั้นๆ 1-2 ประโยคด้วยภาษาพูดธรรมชาติของยูกิโนะ (สุภาพ คมคาย ลงท้ายค่ะ/นะคะ ไม่ใช้ภาษาทางการแบบรายงาน รปภ. และไม่ใส่อิโมจิ เช่น มีคนเดินอยู่ใกล้ประตูรั้ว 1 คนค่ะ หรือ หน้าบ้านเรียบร้อยดี ไม่มีอะไรผิดปกติค่ะ)",\n'
         '  "objects_seen": ["short English/Thai tags of key visible non-human objects"]\n'
         "}"
     )
@@ -670,7 +670,7 @@ def parse_vision_detection_json(raw_text: str) -> dict:
         "animal_detected": animal_det,
         "alert_categories": cats,
         "severity": sev,
-        "summary_th": str(data.get("summary_th") or "").strip()[:360],
+        "summary_th": sanitize_yukino_output(str(data.get("summary_th") or "").strip())[:360],
         "objects_seen": objs,
         "parse_ok": True,
     }
@@ -800,14 +800,14 @@ def _format_alert_embed(
         title=f"{title_ico} แจ้งเตือนกล้อง #{cam.get('index', '?')} {cam['name']}{alias_s}",
         color=color,
     )
-    summary = detection.get("summary_th") or "ตรวจพบความเคลื่อนไหวหรือวัตถุที่ตรงตามเงื่อนไขเฝ้าระวังค่ะ"
+    summary = detection.get("summary_th") or "ฉันเห็นความเคลื่อนไหวผิดปกติจากกล้องตัวนี้ค่ะ ลองเช็คภาพดูหน่อยนะคะ"
     grp_th = GROUP_LABELS_TH.get(cam.get("group", "unassigned"), "Unassigned")
     ts_str = _now_bkk().strftime("%d/%m/%Y %H.%M.%S")
     lines = [
         f"**ตรวจพบ:** `{cat_badges}`" + (f" (`{detection.get('human_count', 0)}` คน)" if is_human else ""),
         f"**รายละเอียด:** {summary}",
-        f"**กลุ่ม:** `{grp_th}` | **โหมดตรวจ:** `{check_kind}` | **โมเดล:** `{used_model}`",
-        f"**เวลา:** `{ts_str}`",
+        f"**กลุ่ม:** `{grp_th}` | **เวลา:** `{ts_str}`",
+        f"-# โหมดตรวจ: `{check_kind}` · `{used_model}`",
     ]
     if motion_info and motion_info.get("changed_pct"):
         lines.append(
@@ -863,8 +863,8 @@ class ProtectAlertView(discord.ui.View):
                 watch_cfg["baseline_notes"] = bn_map
                 await save_watch_config(watch_cfg)
             await interaction.followup.send(
-                f"✅ บันทึกสภาพปกติให้กล้อง **`{self.cam['name']}`** แล้วค่ะ: `{note_text}`\n"
-                "-# รอบถัดไป Gemma จะไม่แจ้งเตือนวัตถุนี้เป็นสิ่งแปลกปลอมค่ะ (ดู/แก้ได้ด้วย `!watch baseline`)",
+                f"จำสภาพปกติของกล้อง **`{self.cam['name']}`** ไว้ให้แล้วค่ะ: `{note_text}`\n"
+                "-# รอบหน้าฉันจะไม่เตือนเรื่องนี้อีกนะคะ (ดูหรือแก้ได้ที่ `!watch baseline`)",
                 ephemeral=True,
             )
         except Exception as e:
@@ -878,7 +878,7 @@ class ProtectAlertView(discord.ui.View):
             self.alert_jpeg = raw_b
             ts = _now_bkk().strftime("%d/%m/%Y %H.%M.%S")
             await interaction.followup.send(
-                content=f"📷 ภาพล่าสุดจากกล้อง **`#{self.cam.get('index', '?')} {self.cam['name']}`** (`{meta.get('width', 0)}×{meta.get('height', 0)}` | `{ts}`)",
+                content=f"ภาพล่าสุดจากกล้อง **`#{self.cam.get('index', '?')} {self.cam['name']}`** (`{meta.get('width', 0)}×{meta.get('height', 0)}` | `{ts}`)",
                 file=discord.File(io.BytesIO(raw_b), filename="latest.jpg"),
             )
         except Exception as e:
@@ -896,7 +896,7 @@ class ProtectAlertView(discord.ui.View):
                 jpeg_b, self.cam["name"], self.cam.get("group", "unassigned")
             )
             await interaction.followup.send(
-                f"🔍 **วิเคราะห์ละเอียดกล้อง `{self.cam['name']}` (Gemma 4 Vision):**\n{report}"
+                f"**รายละเอียดภาพจากกล้อง `{self.cam['name']}`**\n{report}"
             )
         except Exception as e:
             await interaction.followup.send(f"วิเคราะห์ภาพไม่สำเร็จค่ะ: {e}", ephemeral=True)
@@ -905,7 +905,7 @@ class ProtectAlertView(discord.ui.View):
     async def snooze_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         _camera_snoozed_until[self.cam["id"]] = time.time() + 1800.0
         await interaction.response.send_message(
-            f"🔕 พักการแจ้งเตือนของกล้อง **`{self.cam['name']}`** เป็นเวลา **30 นาที** แล้วค่ะ (ยกเลิกได้ด้วย `!watch snooze {self.cam.get('index', self.cam['name'])} off`)",
+            f"พักแจ้งเตือนกล้อง **`{self.cam['name']}`** ไว้ให้ 30 นาทีแล้วค่ะ (ยกเลิกได้ด้วย `!watch snooze {self.cam.get('index', self.cam['name'])} off`)",
             ephemeral=True,
         )
 
@@ -1216,19 +1216,19 @@ def get_protect_watcher_health() -> dict:
 # OWNER-ONLY `!watch` COMMAND ROUTER
 # ==============================================================================
 WATCH_HELP_TEXT = (
-    "**`!watch` — UniFi Protect AI Watch Loop (เฉพาะเจ้าของบอท)**\n"
+    "**`!watch` — ระบบเฝ้าระวังกล้อง UniFi Protect**\n"
     "- `!watch` หรือ `!watch status` — ดูสถานะโหมดเฝ้าระวัง กล้องที่ทำงานอยู่ และสถิติวันนี้\n"
-    "- `!watch channel here` — กำหนดห้องแชทส่วนตัวนี้เป็นห้องรับแจ้งเตือน (คำสั่ง `!cam`/`!watch` ยังใช้ได้จากทุกห้อง)\n"
+    "- `!watch channel here` — ตั้งห้องแชทส่วนตัวนี้เป็นห้องรับแจ้งเตือน (คำสั่ง `!cam`/`!watch` ยังใช้จากห้องอื่นได้ตามปกติ)\n"
     "- `!watch mode <off|home|night|away>` (หรือ `!watch home|night|away|off`) — เปลี่ยนโหมดเฝ้าระวัง (`home` = Outdoor 22.00-06.00, Indoor ปิด)\n"
     "- `!watch schedule <outdoor|indoor> <HH.MM-HH.MM|24h|off>` — ตั้งช่วงเวลาทำงานของแต่ละกลุ่ม\n"
     "- `!watch cam <เลข/ชื่อ> <on|off|24h|HH.MM-HH.MM|default>` — ตั้งค่าเฉพาะรายกล้อง\n"
-    "- `!watch ptz <เลข/ชื่อ> <on|off>` — ระบุกล้อง PTZ (ป้องกันแจ้งเตือนผิดพลาดเวลาหมุนมุมกล้อง)\n"
+    "- `!watch ptz <เลข/ชื่อ> <on|off>` — ระบุกล้อง PTZ (กันแจ้งเตือนผิดพลาดตอนหมุนมุมกล้อง)\n"
     "- `!watch targets <outdoor|indoor|all> <human,foreign_object,vehicle,animal>` — เลือกประเภทสิ่งที่ให้แจ้งเตือน\n"
     "- `!watch sensitivity <low|normal|high>` | `!watch interval <วินาที>` | `!watch cooldown <นาที>` | `!watch sweep <นาที|off>`\n"
-    "- `!watch provider <auto|google|cloudflare>` — เลือกโมเดล Gemma 4 (`auto` สลับไป Cloudflare เร็วใน 8s)\n"
+    "- `!watch provider <auto|google|cloudflare>` — เลือกช่องทางวิเคราะห์ภาพ (`auto` สลับไป Cloudflare เร็วใน 8s)\n"
     "- `!watch baseline <เลข/ชื่อ> [add <ข้อความ>|clear]` — ดู/เพิ่ม/ล้างบันทึกสภาพปกติของกล้อง\n"
     "- `!watch snooze <เลข/ชื่อ|all> [นาที|off]` — พักแจ้งเตือนชั่วคราว\n"
-    "- `!watch check [เลข/ชื่อ|outdoor|indoor]` — ทดสอบตรวจจับด้วย Gemma 4 Vision ทันทีในห้องนี้"
+    "- `!watch check [เลข/ชื่อ|outdoor|indoor]` — ลองตรวจภาพจากกล้องทันทีในห้องนี้"
 )
 
 
@@ -1238,7 +1238,7 @@ def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
     ch_id = _resolve_alert_channel_id(watch_cfg)
     ch_str = f"<#{ch_id}>" if ch_id else "⚠️ ยังไม่ได้ตั้ง (พิมพ์ `!watch channel here` ในห้องส่วนตัว)"
     mode = watch_cfg["mode"]
-    mode_badge = {"off": "⚪ OFF", "home": "🏠 HOME", "night": "🌙 NIGHT", "away": "🛡️ AWAY"}.get(mode, mode.upper())
+    mode_badge = {"off": "⚪ OFF", "home": "🟢 HOME", "night": "🌙 NIGHT", "away": "🛡️ AWAY"}.get(mode, mode.upper())
 
     armed_list = []
     ptz_list = []
@@ -1261,7 +1261,7 @@ def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
     st = _daily_stats
 
     lines = [
-        f"🛡️ **สถานะระบบเฝ้าระวัง UniFi Protect (`{mode_badge}`)**",
+        f"**สถานะระบบเฝ้าระวัง UniFi Protect** ({mode_badge})",
         f"- **ห้องรับแจ้งเตือน:** {ch_str}",
         f"- **เวลาทำงาน:** Outdoor `{scheds['outdoor']}` | Indoor `{scheds['indoor']}` (เวลาปัจจุบัน `{now_dt.strftime('%H.%M น.')}`)",
         f"- **กล้องที่กำลังเฝ้าระวังตอนนี้ (`{len(armed_list)}/{len(cams)}`):** " + (", ".join(armed_list) if armed_list else "*ไม่มี*"),
@@ -1298,7 +1298,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         return
 
     if not is_protect_configured():
-        await ctx.send("ยังไม่ได้ตั้งค่า `UNIFI_API_KEY` ใน Environment Variables ค่ะ")
+        await ctx.send("ยังไม่ได้ใส่ `UNIFI_API_KEY` ใน Environment Variables เลยนะคะ")
         return
 
     watch_cfg = get_watch_config()
@@ -1317,21 +1317,29 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         if arg0 in ("clear", "off", "none", "reset"):
             watch_cfg["alert_channel_id"] = 0
             await save_watch_config(watch_cfg)
-            await ctx.send("✅ ล้างห้องรับแจ้งเตือนที่บันทึกไว้แล้วค่ะ")
+            await ctx.send("ยกเลิกห้องรับแจ้งเตือนที่ตั้งไว้ให้แล้วค่ะ")
             return
         if arg0 in ("here", "this", "นี้"):
             watch_cfg["alert_channel_id"] = int(ctx.channel.id)
             await save_watch_config(watch_cfg)
+            pub_note = ""
+            guild = getattr(ctx, "guild", None)
+            if guild is not None and hasattr(ctx.channel, "permissions_for"):
+                try:
+                    if ctx.channel.permissions_for(guild.default_role).read_messages:
+                        pub_note = "\n-# หมายเหตุ: ห้องนี้สมาชิกอื่นในเซิร์ฟเวอร์ยังมองเห็นได้นะคะ ถ้าจะรับภาพกล้องแนะนำให้ปิดสิทธิ์ @everyone หรือใช้ห้องส่วนตัวค่ะ"
+                except Exception:
+                    pass
             await ctx.send(
-                f"✅ ตั้งค่าห้อง <#{ctx.channel.id}> เป็นห้องรับแจ้งเตือนอัตโนมัติเรียบร้อยแล้วค่ะ\n"
-                "-# คำสั่ง `!cam` และ `!watch` ยังเรียกใช้งานจากห้องอื่นได้ตามปกติค่ะ"
+                f"ต่อไปถ้าเจออะไรผิดปกติ ฉันจะแจ้งเตือนในห้อง <#{ctx.channel.id}> นะคะ\n"
+                f"-# คำสั่ง `!cam` กับ `!watch` ยังพิมพ์ใช้จากห้องอื่นได้ตามปกติค่ะ{pub_note}"
             )
             return
         m_ch = re.search(r"(\d{15,22})", arg0)
         if m_ch:
             watch_cfg["alert_channel_id"] = int(m_ch.group(1))
             await save_watch_config(watch_cfg)
-            await ctx.send(f"✅ ตั้งค่าห้อง <#{watch_cfg['alert_channel_id']}> เป็นห้องรับแจ้งเตือนเรียบร้อยแล้วค่ะ")
+            await ctx.send(f"ต่อไปฉันจะส่งแจ้งเตือนไปที่ห้อง <#{watch_cfg['alert_channel_id']}> นะคะ")
             return
         await ctx.send("ใช้ `!watch channel here` ในห้องส่วนตัวที่ต้องการรับแจ้งเตือน หรือ `!watch channel <#channel>` นะคะ")
         return
@@ -1352,13 +1360,13 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         await save_watch_config(watch_cfg)
         ch_warn = ""
         if target_mode != "off" and not _resolve_alert_channel_id(watch_cfg):
-            ch_warn = "\n⚠️ อย่าลืมไปพิมพ์ `!watch channel here` ในห้องส่วนตัวที่ต้องการรับแจ้งเตือนด้วยนะคะ"
-        await ctx.send(f"✅ เปลี่ยนโหมดเฝ้าระวังเป็น **`{target_mode.upper()}`** เรียบร้อยแล้วค่ะ{ch_warn}")
+            ch_warn = "\n-# อย่าลืมไปพิมพ์ `!watch channel here` ในห้องส่วนตัวที่อยากให้ฉันแจ้งเตือนด้วยนะคะ"
+        await ctx.send(f"สลับโหมดเฝ้าระวังเป็น **`{target_mode.upper()}`** ให้แล้วค่ะ{ch_warn}")
         return
 
     if sub in ("schedule", "sched", "time"):
         if len(rest) < 2:
-            await ctx.send("รูปแบบ: `!watch schedule <outdoor|indoor> <HH.MM-HH.MM|24h|off>` เช่น `!watch schedule outdoor 22.00-06.00` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch schedule outdoor 22.00-06.00` หรือ `24h` / `off`")
             return
         grp = rest[0].lower()
         if grp in ("out", "outside", "ภายนอก"):
@@ -1375,12 +1383,12 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         norm_spec = normalize_schedule_spec(raw_spec)
         watch_cfg["schedules"][grp] = norm_spec
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ตั้งช่วงเวลาเฝ้าระวังกลุ่ม **{GROUP_LABELS_TH[grp]}** เป็น **`{norm_spec}`** เรียบร้อยแล้วค่ะ")
+        await ctx.send(f"ตั้งเวลาเฝ้ากล้องกลุ่ม **{GROUP_LABELS_TH[grp]}** เป็น **`{norm_spec}`** ให้แล้วค่ะ")
         return
 
     if sub in ("cam", "camera"):
         if len(rest) < 2:
-            await ctx.send("รูปแบบ: `!watch cam <เลข/ชื่อ> <on|off|24h|HH.MM-HH.MM|default>` เช่น `!watch cam 8 off` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch cam 8 off` หรือ `!watch cam 6 22.00-06.00`")
             return
         async with ctx.typing():
             try:
@@ -1398,7 +1406,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                 ov_map.pop(cam_obj["id"], None)
                 watch_cfg["camera_overrides"] = ov_map
                 await save_watch_config(watch_cfg)
-                await ctx.send(f"✅ คืนค่ากล้อง `#{cam_obj['index']} {cam_obj['name']}` ให้ใช้ตารางเวลาตามกลุ่มปกติแล้วค่ะ")
+                await ctx.send(f"คืนค่ากล้อง `#{cam_obj['index']} {cam_obj['name']}` ให้กลับไปใช้เวลาตามกลุ่มปกติแล้วค่ะ")
                 return
             if spec_raw in ("on", "off", "24h"):
                 ov_val = spec_raw
@@ -1410,12 +1418,12 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             ov_map[cam_obj["id"]] = ov_val
             watch_cfg["camera_overrides"] = ov_map
             await save_watch_config(watch_cfg)
-            await ctx.send(f"✅ ตั้งค่าเฉพาะกล้อง `#{cam_obj['index']} {cam_obj['name']}` เป็น **`{ov_val}`** เรียบร้อยแล้วค่ะ")
+            await ctx.send(f"ตั้งค่าเฉพาะกล้อง `#{cam_obj['index']} {cam_obj['name']}` เป็น **`{ov_val}`** ให้แล้วค่ะ")
         return
 
     if sub == "ptz":
         if len(rest) < 2:
-            await ctx.send("รูปแบบ: `!watch ptz <เลข/ชื่อ> <on|off>` เช่น `!watch ptz 6 on` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch ptz 6 on`")
             return
         flag_s = rest[1].lower()
         if flag_s not in ("on", "off", "true", "false", "1", "0", "เปิด", "ปิด"):
@@ -1437,12 +1445,12 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             watch_cfg["ptz_cameras"] = ptz_map
             await save_watch_config(watch_cfg)
             state_th = "เปิดโหมด PTZ (ข้าม Static Sweep & รีเซ็ตเฟรมเมื่อหมุนมุมกล้อง)" if is_on else "ปิดโหมด PTZ"
-            await ctx.send(f"✅ ตั้งค่ากล้อง `#{cam_obj['index']} {cam_obj['name']}`: **{state_th}** แล้วค่ะ")
+            await ctx.send(f"ตั้งค่ากล้อง `#{cam_obj['index']} {cam_obj['name']}` เป็น **{state_th}** แล้วค่ะ")
         return
 
     if sub in ("targets", "target", "detect"):
         if len(rest) < 2:
-            await ctx.send("รูปแบบ: `!watch targets <outdoor|indoor|all> <human,foreign_object,vehicle,animal>` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch targets outdoor human,foreign_object`")
             return
         scope = rest[0].lower()
         groups_to_set = list(VALID_CAMERA_GROUPS) if scope == "all" else ([scope] if scope in VALID_CAMERA_GROUPS else [])
@@ -1457,7 +1465,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         for g in groups_to_set:
             watch_cfg["targets"][g] = valid_items
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ตั้งค่าประเภทการตรวจจับของ `{scope}` เป็น **`{', '.join(valid_items)}`** เรียบร้อยแล้วค่ะ")
+        await ctx.send(f"ตั้งประเภทที่จะให้เฝ้าดูของ `{scope}` เป็น **`{', '.join(valid_items)}`** แล้วค่ะ")
         return
 
     if sub in ("sensitivity", "sens"):
@@ -1467,27 +1475,27 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             return
         watch_cfg["sensitivity"] = val
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ปรับความไว Motion Gate เป็น **`{val}`** แล้วค่ะ")
+        await ctx.send(f"ปรับความไวการจับความเคลื่อนไหวเป็น **`{val}`** ให้แล้วค่ะ")
         return
 
     if sub in ("interval", "poll"):
         if not rest or not rest[0].isdigit():
-            await ctx.send(f"ระบุจำนวนวินาที (30–600) ค่ะ ปัจจุบันคือ `{watch_cfg['interval_sec']}s`")
+            await ctx.send(f"ใส่จำนวนวินาทีระหว่าง 30–600 นะคะ ตอนนี้ตั้งไว้ที่ `{watch_cfg['interval_sec']}s`")
             return
         sec = max(30, min(600, int(rest[0])))
         watch_cfg["interval_sec"] = sec
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ตั้งรอบตรวจกล้องเป็นทุก **`{sec}` วินาที** แล้วค่ะ")
+        await ctx.send(f"ตั้งรอบเช็คกล้องเป็นทุก **`{sec}` วินาที** แล้วค่ะ")
         return
 
     if sub in ("cooldown", "cd"):
         if not rest or not rest[0].isdigit():
-            await ctx.send(f"ระบุจำนวนนาที (1–60) ค่ะ ปัจจุบันคือ `{watch_cfg['cooldown_min']} นาที`")
+            await ctx.send(f"ใส่จำนวนนาทีระหว่าง 1–60 นะคะ ตอนนี้ตั้งไว้ที่ `{watch_cfg['cooldown_min']} นาที`")
             return
         mins = max(1, min(60, int(rest[0])))
         watch_cfg["cooldown_min"] = mins
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ตั้งคูลดาวน์การแจ้งเตือนซ้ำเป็น **`{mins}` นาที** ต่อกล้องแล้วค่ะ")
+        await ctx.send(f"ตั้งระยะห่างการแจ้งเตือนซ้ำเป็น **`{mins}` นาที** ต่อกล้องแล้วค่ะ")
         return
 
     if sub == "sweep":
@@ -1497,7 +1505,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         if rest[0].lower() in ("off", "0", "ปิด"):
             watch_cfg["sweep_min"] = 0
             await save_watch_config(watch_cfg)
-            await ctx.send("✅ ปิดการตรวจ Static Sweep ตามรอบแล้วค่ะ (จะตรวจเฉพาะเมื่อมี Motion เท่านั้น)")
+            await ctx.send("ปิดการตรวจภาพนิ่งตามรอบให้แล้วค่ะ ต่อไปจะดูให้เฉพาะตอนมีการเคลื่อนไหวเท่านั้นนะคะ")
             return
         if not rest[0].isdigit():
             await ctx.send("ระบุเป็นตัวเลขนาที (10–240) หรือ `off` นะคะ")
@@ -1505,7 +1513,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         mins = max(10, min(240, int(rest[0])))
         watch_cfg["sweep_min"] = mins
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ตั้งรอบ Static Sweep (Outdoor ไม่ใช่ PTZ) เป็นทุก **`{mins}` นาที** แล้วค่ะ")
+        await ctx.send(f"ตั้งรอบเช็คภาพนิ่ง (Outdoor ที่ไม่ใช่ PTZ) เป็นทุก **`{mins}` นาที** แล้วค่ะ")
         return
 
     if sub in ("provider", "ai", "model"):
@@ -1515,12 +1523,12 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             return
         watch_cfg["provider"] = val
         await save_watch_config(watch_cfg)
-        await ctx.send(f"✅ ตั้งค่า Vision Provider สำหรับ Watch Loop เป็น **`{val}`** แล้วค่ะ")
+        await ctx.send(f"เปลี่ยน Provider ของระบบเฝ้าระวังเป็น **`{val}`** แล้วค่ะ")
         return
 
     if sub == "baseline":
         if not rest:
-            await ctx.send("รูปแบบ: `!watch baseline <เลข/ชื่อ> [add <ข้อความ>|clear]` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch baseline 6` หรือ `!watch baseline 6 add รถเก๋งสีขาวจอดซ้ายมือ`")
             return
         async with ctx.typing():
             try:
@@ -1539,14 +1547,14 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                     await ctx.send(f"กล้อง `#{cam_obj['index']} {cam_obj['name']}` ยังไม่มีบันทึกสภาพปกติค่ะ")
                 else:
                     body = "\n".join(f"- `{i}.` {n}" for i, n in enumerate(notes, 1))
-                    await ctx.send(f"📌 **สภาพปกติของกล้อง `#{cam_obj['index']} {cam_obj['name']}`:**\n{body}")
+                    await ctx.send(f"**สภาพปกติที่จำไว้ของกล้อง `#{cam_obj['index']} {cam_obj['name']}`**\n{body}")
                 return
             act_b = rest[1].lower()
             if act_b in ("clear", "reset", "ลบ"):
                 bn_map.pop(cam_obj["id"], None)
                 watch_cfg["baseline_notes"] = bn_map
                 await save_watch_config(watch_cfg)
-                await ctx.send(f"✅ ล้างบันทึกสภาพปกติของกล้อง `#{cam_obj['index']} {cam_obj['name']}` แล้วค่ะ")
+                await ctx.send(f"ล้างบันทึกสภาพปกติของกล้อง `#{cam_obj['index']} {cam_obj['name']}` ออกให้แล้วค่ะ")
                 return
             note_txt = " ".join(rest[2:] if act_b == "add" else rest[1:]).strip()[:120]
             if not note_txt:
@@ -1557,12 +1565,12 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             bn_map[cam_obj["id"]] = notes[-10:]
             watch_cfg["baseline_notes"] = bn_map
             await save_watch_config(watch_cfg)
-            await ctx.send(f"✅ เพิ่มบันทึกสภาพปกติให้กล้อง `#{cam_obj['index']} {cam_obj['name']}` แล้วค่ะ: `{note_txt}`")
+            await ctx.send(f"จำสภาพปกติของกล้อง `#{cam_obj['index']} {cam_obj['name']}` เพิ่มไว้ให้แล้วค่ะ: `{note_txt}`")
         return
 
     if sub in ("snooze", "mute", "pause"):
         if not rest:
-            await ctx.send("รูปแบบ: `!watch snooze <เลข/ชื่อ|all> [นาที|off]` เช่น `!watch snooze 6 30` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch snooze 6 30` หรือ `!watch snooze all off`")
             return
         async with ctx.typing():
             try:
@@ -1583,7 +1591,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                 for c in targets_c:
                     _camera_snoozed_until.pop(c["id"], None)
                 lbl = "ทุกกล้อง" if target_tok == "all" else f"`#{targets_c[0]['index']} {targets_c[0]['name']}`"
-                await ctx.send(f"🔔 ยกเลิกการพักแจ้งเตือนของ {lbl} แล้วค่ะ")
+                await ctx.send(f"ยกเลิกการพักแจ้งเตือนของ {lbl} ให้แล้วค่ะ")
                 return
             if not dur_tok.isdigit():
                 await ctx.send("ระบุจำนวนนาทีเป็นตัวเลข (เช่น `30`) หรือ `off` นะคะ")
@@ -1593,7 +1601,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             for c in targets_c:
                 _camera_snoozed_until[c["id"]] = until_ts
             lbl = "ทุกกล้อง" if target_tok == "all" else f"`#{targets_c[0]['index']} {targets_c[0]['name']}`"
-            await ctx.send(f"🔕 พักแจ้งเตือนของ {lbl} เป็นเวลา **{mins} นาที** แล้วค่ะ")
+            await ctx.send(f"พักแจ้งเตือนของ {lbl} ไว้ให้ **{mins} นาที** แล้วค่ะ")
         return
 
     if sub in ("check", "test", "scan"):
@@ -1627,7 +1635,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                 res = await evaluate_camera_once_async(c, watch_cfg, force_vision=True, enforce_cf_cap=False)
                 if res.get("status") in ("snapshot_error", "vision_error"):
                     await ctx.send(
-                        f"❌ ทดสอบตรวจกล้อง `{c['name']}` ไม่สำเร็จค่ะ: `{_sanitize_inline_code(res.get('error', ''), 120)}`"
+                        f"ตรวจกล้อง `{c['name']}` ไม่ได้ค่ะ: `{_sanitize_inline_code(res.get('error', ''), 120)}`"
                     )
                     return
                 det = res["detection"]
@@ -1646,12 +1654,12 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                     )
                     view.message = sent
                 else:
-                    summary = det.get("summary_th") or "สภาพแวดล้อมปกติ ไม่พบสิ่งผิดปกติค่ะ"
+                    summary = det.get("summary_th") or "ตอนนี้ดูเรียบร้อยดี ไม่มีอะไรผิดปกติค่ะ"
                     emb = discord.Embed(
-                        title=f"✅ ผลการตรวจกล้อง #{c['index']} {c['name']} (ปกติ)",
+                        title=f"กล้อง #{c['index']} {c['name']} — ปกติ",
                         description=(
-                            f"**รายละเอียด:** {summary}\n"
-                            f"**โมเดล:** `{res['used_model']}` | **เวลา:** `{_now_bkk().strftime('%d/%m/%Y %H.%M.%S')}`"
+                            f"{summary}\n"
+                            f"-# เวลา `{_now_bkk().strftime('%d/%m/%Y %H.%M.%S')}` · `{res['used_model']}`"
                         ),
                         color=discord.Color.green(),
                     )
@@ -1663,14 +1671,14 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             for c in target_cams:
                 res = await evaluate_camera_once_async(c, watch_cfg, force_vision=True, enforce_cf_cap=False)
                 if res.get("status") in ("snapshot_error", "vision_error"):
-                    rows.append(f"- ❌ `#{c['index']} {c['name']}` — `{_sanitize_inline_code(res.get('error', ''), 80)}`")
+                    rows.append(f"- 🔴 `#{c['index']} {c['name']}` — `{_sanitize_inline_code(res.get('error', ''), 80)}`")
                     continue
                 det = res["detection"]
                 matched = res["matched_categories"]
                 ico = "🚨" if "human" in matched else ("⚠️" if matched else "🟢")
                 cat_s = f"[`{','.join(matched)}`] " if matched else ""
                 rows.append(f"- {ico} **`#{c['index']} {c['name']}`** {cat_s}— {det.get('summary_th') or 'ปกติ'} (`{res['used_model']}`)")
-            await ctx.send(f"🧪 **ผลทดสอบตรวจจับ AI (`{len(target_cams)}` กล้อง):**\n" + "\n".join(rows)[:1850])
+            await ctx.send(f"**ผลตรวจกล้อง (`{len(target_cams)}` ตัว)**\n" + "\n".join(rows)[:1850])
         return
 
     await ctx.send(WATCH_HELP_TEXT)

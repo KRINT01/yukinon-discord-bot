@@ -27,7 +27,7 @@ from config import (
     debug_log,
     get_http_session,
 )
-from persona import is_owner_user
+from persona import is_owner_user, sanitize_yukino_output
 
 UNIFI_SITE_MANAGER_HOSTS_URL = "https://api.ui.com/v1/hosts"
 UNIFI_CLOUD_CONNECTOR_BASE = "https://api.ui.com/v1/connector/consoles"
@@ -79,7 +79,7 @@ def is_protect_configured() -> bool:
 def _build_auth_headers(accept: str = "application/json") -> dict[str, str]:
     api_key = getattr(config, "UNIFI_API_KEY", "").strip()
     if not api_key:
-        raise ProtectApiError("ยังไม่ได้ตั้งค่า `UNIFI_API_KEY` ใน Environment Variables ค่ะ")
+        raise ProtectApiError("ยังไม่ได้ใส่ `UNIFI_API_KEY` ใน Environment Variables เลยนะคะ")
     return {
         "X-API-Key": api_key,
         "Accept": accept,
@@ -152,7 +152,7 @@ async def list_unifi_hosts_async(timeout_sec: float = 12.0) -> list[dict]:
         elapsed = time.monotonic() - t0
         if resp.status == 401:
             raise ProtectApiError(
-                "HTTP 401 Unauthorized — ตรวจสอบว่าใช้ **Site Manager API Key** จาก `unifi.ui.com → Settings → API Keys` (ไม่ใช่ Local Console Key) ค่ะ",
+                "ติด HTTP 401 ค่ะ ลองเช็คดูนะคะว่าใช้ **Site Manager API Key** จาก `unifi.ui.com → Settings → API Keys` (ไม่ใช่ Local Console Key)",
                 status=401,
             )
         if resp.status != 200:
@@ -162,7 +162,7 @@ async def list_unifi_hosts_async(timeout_sec: float = 12.0) -> list[dict]:
         try:
             payload = json.loads(raw_txt)
         except Exception as e:
-            raise ProtectApiError(f"ไม่สามารถอ่าน JSON จาก `/v1/hosts` ได้ ({e})")
+            raise ProtectApiError(f"อ่านข้อมูลจาก `/v1/hosts` ไม่ได้ค่ะ ({e})")
     hosts = _parse_hosts_payload(payload)
     api_log(f"UniFi SiteManager (/v1/hosts) -> {len(hosts)} host(s) ({elapsed:.2f}s)")
     debug_log("protect", "ListHosts", f"count={len(hosts)} names={[h['name'] for h in hosts]}")
@@ -186,7 +186,7 @@ async def resolve_protect_base_url_async() -> str:
         hosts = await list_unifi_hosts_async()
         if not hosts:
             raise ProtectApiError(
-                "ไม่พบ UniFi Console ในบัญชีนี้ค่ะ ตรวจสอบว่าเปิด Remote Management และสร้าง API Key จากบัญชีเจ้าของ Console แล้วนะคะ"
+                "ไม่เจอ UniFi Console ในบัญชีนี้เลยค่ะ ลองเช็คดูนะคะว่าเปิด Remote Management และสร้าง API Key จากบัญชีเจ้าของ Console ไว้หรือยัง"
             )
         protect_hosts = [h for h in hosts if h.get("has_protect")]
         chosen = protect_hosts[0] if protect_hosts else hosts[0]
@@ -231,14 +231,14 @@ async def _protect_request_async(
                 async for chunk in resp.content.iter_chunked(65536):
                     body.extend(chunk)
                     if len(body) > MAX_SNAPSHOT_BYTES:
-                        raise ProtectApiError("ขนาดข้อมูลจากกล้องเกินขีดจำกัด 10 MB ของ Cloud Connector ค่ะ", status=413)
+                        raise ProtectApiError("ไฟล์ภาพจากกล้องใหญ่เกิน 10 MB ที่ Cloud Connector รับไหวค่ะ", status=413)
                 return resp.status, hdrs, bytes(body)
         except ProtectApiError:
             raise
         except asyncio.TimeoutError:
-            raise ProtectApiError(f"เชื่อมต่อ UniFi Protect หมดเวลา ({timeout_sec:.0f}s) บน `{rel_path}` ค่ะ", status=408)
+            raise ProtectApiError(f"รอ UniFi Protect ตอบกลับนานเกิน {timeout_sec:.0f} วินาทีแล้วค่ะ (`{rel_path}`)", status=408)
         except aiohttp.ClientError as e:
-            raise ProtectApiError(f"เชื่อมต่อ UniFi Protect ไม่สำเร็จ ({type(e).__name__}: {str(e)[:120]})")
+            raise ProtectApiError(f"เชื่อมต่อ UniFi Protect ไม่ได้ค่ะ ({type(e).__name__}: {str(e)[:120]})")
 
     raise ProtectApiError("UniFi Protect rate-limited (HTTP 429) ค่ะ", status=429)
 
@@ -251,22 +251,22 @@ def _format_http_error(status: int, body: bytes, context_label: str) -> ProtectA
         pass
     if status == 401:
         return ProtectApiError(
-            "HTTP 401 Unauthorized — ตรวจสอบ `UNIFI_API_KEY` (ต้องเป็น Site Manager API Key จาก `unifi.ui.com`) ค่ะ",
+            "ติด HTTP 401 ค่ะ ลองเช็ค `UNIFI_API_KEY` ดูนะคะ (ต้องใช้ Site Manager API Key จาก `unifi.ui.com`)",
             status=401,
         )
     if status == 403:
         return ProtectApiError(
-            "HTTP 403 Forbidden — API Key นี้ยังไม่มีสิทธิ์เข้าถึง Protect บน Console นี้ค่ะ",
+            "ติด HTTP 403 ค่ะ API Key นี้ยังไม่มีสิทธิ์เข้าถึง Protect บน Console เครื่องนี้",
             status=403,
         )
     if status == 404:
         return ProtectApiError(
-            f"HTTP 404 Not Found ({context_label}) — ตรวจสอบ `UNIFI_CONSOLE_ID` หรือชื่อ/รหัสกล้อง (ลอง `!cam hosts` หรือ `!cam list`) ค่ะ",
+            f"ติด HTTP 404 ({context_label}) ค่ะ ลองเช็ค `UNIFI_CONSOLE_ID` หรือรายชื่อกล้องจาก `!cam list` ดูนะคะ",
             status=404,
         )
     if status == 502:
         return ProtectApiError(
-            "HTTP 502 Bad Gateway — Console ออฟไลน์, แอป Protect ไม่ได้ทำงาน หรือ UniFi OS Firmware ต่ำกว่า `5.0.3` ค่ะ",
+            "ติด HTTP 502 ค่ะ Console อาจจะออฟไลน์ แอป Protect ปิดอยู่ หรือ Firmware ต่ำกว่า `5.0.3` นะคะ",
             status=502,
         )
     return ProtectApiError(f"{context_label} ตอบกลับ HTTP {status}" + (f": `{snippet}`" if snippet else ""), status=status)
@@ -366,7 +366,7 @@ async def list_cameras_async(force_refresh: bool = False) -> list[dict]:
     try:
         parsed = json.loads(body.decode("utf-8", errors="replace"))
     except Exception as e:
-        raise ProtectApiError(f"ไม่สามารถอ่าน JSON รายชื่อกล้องได้ ({e})")
+        raise ProtectApiError(f"อ่านรายชื่อกล้องไม่ได้ค่ะ ({e})")
 
     raw_list = parsed if isinstance(parsed, list) else (parsed.get("data") if isinstance(parsed, dict) else [])
     if not isinstance(raw_list, list):
@@ -472,7 +472,7 @@ async def fetch_camera_snapshot_async(
     """
     cid = str(camera_id or "").strip()
     if not cid:
-        raise ProtectApiError("ไม่พบรหัสกล้อง (camera_id) ค่ะ")
+        raise ProtectApiError("ไม่มีรหัสกล้องให้ดึงภาพค่ะ")
 
     rel_path = f"cameras/{quote(cid, safe='')}/snapshot"
     candidates: list[tuple[dict[str, str] | None, bool, str]] = []
@@ -560,7 +560,7 @@ async def fetch_camera_snapshot_async(
                 preview=err_preview,
             )
             if status == 200 and not _is_valid_image_bytes(body):
-                last_err = ProtectApiError(f"กล้อง `{cid[-6:]}` ส่งข้อมูลที่ไม่ใช่ไฟล์ภาพ JPEG/PNG กลับมาค่ะ", status=502)
+                last_err = ProtectApiError(f"ข้อมูลที่ได้จากกล้อง `{cid[-6:]}` ไม่ใช่ไฟล์ภาพค่ะ", status=502)
             else:
                 last_err = _format_http_error(status, body, f"Snapshot cam={cid[-6:]}")
             break
@@ -656,7 +656,7 @@ async def call_protect_gemma_vision_async(
     use_google = bool(api_key and mode in ("auto", "google"))
     use_cf = bool(has_cf and ((mode == "cloudflare") or (mode == "auto" and allow_cf_fallback)))
     if not use_google and not use_cf:
-        raise ProtectApiError("ยังไม่ได้ตั้งค่า `GEMINI_API_KEY` หรือ Cloudflare Workers AI สำหรับเรียก Gemma 4 Vision ค่ะ")
+        raise ProtectApiError("ยังไม่ได้ตั้งค่า `GEMINI_API_KEY` หรือ Cloudflare สำหรับช่วยดูภาพเลยนะคะ")
 
     send_bytes = img_bytes
     mime_type = "image/jpeg"
@@ -762,7 +762,7 @@ async def call_protect_gemma_vision_async(
             last_err = f"{last_err} | CF {type(e).__name__}" if last_err else f"CF {type(e).__name__}"
             api_log(f"Gemma {purpose} (CF Fallback) -> error ({type(e).__name__})")
 
-    raise ProtectApiError(f"Gemma 4 Vision ตรวจภาพไม่สำเร็จชั่วคราวค่ะ ({last_err})")
+    raise ProtectApiError(f"ตอนนี้ฉันยังดูภาพนี้ให้ไม่ได้ชั่วคราวค่ะ ({last_err})")
 
 
 async def inspect_camera_snapshot_with_gemma_async(
@@ -770,15 +770,16 @@ async def inspect_camera_snapshot_with_gemma_async(
     cam_name: str,
     cam_group: str = "unassigned",
 ) -> str:
-    """On-demand 3-point Thai inspection via shared fast-failover Gemma 4 Vision engine."""
+    """On-demand Thai scene inspection in Yukino's natural voice via shared fast-failover Vision engine."""
     zone_desc = GROUP_LABELS_TH.get(cam_group, cam_group)
     prompt_text = (
-        f"You are inspecting a home security camera snapshot from '{cam_name}' (Zone: {zone_desc}).\n"
-        "Respond concisely in natural Thai (2–4 bullet points, polite female Yukino tone ending in ค่ะ/นะคะ):\n"
-        "1. คน / บุคคล (Human/Person): state clearly whether any person is visible, how many, where they are, and what they are doing (or state none visible).\n"
-        "2. วัตถุแปลกปลอม / พัสดุ / สัตว์ / ยานพาหนะ (Foreign objects / packages / animals / vehicles): note anything unusual, newly placed, or open doors/gates.\n"
-        "3. สภาพแสงและความคมชัด (Scene condition): day/night/IR, lighting, or obstructions.\n"
-        "Report ONLY what is actually visible in the pixels—never guess or invent objects."
+        f"You are Yukino Yukinoshita looking at a home security camera snapshot from '{cam_name}' (Zone: {zone_desc}) for your partner.\n"
+        "Write 2–3 brief, natural Thai bullet points in Yukino's calm, observant female voice (ending in ค่ะ/นะคะ):\n"
+        "- คน: say plainly if anyone is visible, where they are, and what they are doing (or simply say nobody is there).\n"
+        "- สิ่งของและบริเวณรอบๆ: note any vehicles, packages, animals, open gates/doors, or anything out of place.\n"
+        "- สภาพภาพ: brief note on lighting (day/night/IR) or visibility.\n"
+        "STRICT STYLE RULES: Do NOT write an intro line like 'จากการตรวจสอบภาพ...' or stiff security-report phrasing like 'ไม่พบเห็นบุคคลในบริเวณพื้นที่ที่บันทึกภาพได้'. "
+        "Do NOT use emojis. Do NOT mention AI or models. Report ONLY what is clearly visible in the pixels."
     )
     txt, _ = await call_protect_gemma_vision_async(
         img_bytes,
@@ -790,7 +791,7 @@ async def inspect_camera_snapshot_with_gemma_async(
         allow_cf_fallback=True,
         purpose="ProtectVision",
     )
-    return txt
+    return sanitize_yukino_output(txt) or txt
 
 
 def cancel_all_protect_peeks() -> int:
@@ -806,7 +807,7 @@ def cancel_all_protect_peeks() -> int:
 
 def _format_snapshot_embed(cam: dict, meta: dict, *, peek_note: str = "") -> discord.Embed:
     grp_label = GROUP_LABELS_TH.get(cam.get("group", "unassigned"), "Unassigned")
-    title = f"📷 #{cam.get('index', '?')} {cam['name']}" + (f" ({cam['alias']})" if cam.get("alias") else "")
+    title = f"#{cam.get('index', '?')} {cam['name']}" + (f" ({cam['alias']})" if cam.get("alias") else "")
     color = discord.Color.green() if cam.get("state") == "CONNECTED" else discord.Color.orange()
     embed = discord.Embed(title=title, color=color)
     qual_tag = str(meta.get("quality_label") or ("HQ" if meta.get("hq_used") else "Std"))
@@ -816,7 +817,7 @@ def _format_snapshot_embed(cam: dict, meta: dict, *, peek_note: str = "") -> dis
         f"**ภาพ:** `{res_str}` (`{meta.get('size_kb', 0)} KB`, `{qual_tag}`, `{meta.get('elapsed_ms', 0)} ms`) | **เวลา:** `{_now_th_str()}`",
     ]
     if meta.get("is_blank_frame"):
-        desc_lines.append("⚠️ *(เฟรมนี้มีความต่างของแสงต่ำมาก อาจเป็นภาพมืดสนิทหรือเฟรมกำลังเชื่อมต่อใหม่ค่ะ)*")
+        desc_lines.append("*(ภาพนี้มืดหรือเรียบผิดปกติ อาจมืดสนิทหรือกล้องกำลังต่อสัญญาณใหม่ค่ะ)*")
     if peek_note:
         desc_lines.append(peek_note)
     embed.description = "\n".join(desc_lines)
@@ -888,9 +889,9 @@ class CameraSnapshotView(discord.ui.View):
                         self.peeking = False
                         self._sync_peek_button_label()
                     note = (
-                        f"👀 **Live Peek:** เฟรม `{step}/{LIVE_PEEK_MAX_FRAMES}` (รีเฟรชทุก `{int(LIVE_PEEK_INTERVAL_SEC)}s`)"
+                        f"**Live Peek:** เฟรม `{step}/{LIVE_PEEK_MAX_FRAMES}` (รีเฟรชทุก `{int(LIVE_PEEK_INTERVAL_SEC)}s`)"
                         if not is_last
-                        else "✅ **Live Peek เสร็จสิ้น** (กด `Live Peek (60s)` หรือ `รีเฟรช` เพื่อดูต่อได้ค่ะ)"
+                        else "**Live Peek ครบ 60 วินาทีแล้วค่ะ** (กด `Live Peek (60s)` หรือ `รีเฟรช` เพื่อดูต่อได้นะคะ)"
                     )
                     emb = _format_snapshot_embed(self.cam, meta, peek_note=note)
                     await self.message.edit(
@@ -949,7 +950,7 @@ class CameraSnapshotView(discord.ui.View):
         self.start_peek_loop()
         await interaction.edit_original_response(view=self)
 
-    @discord.ui.button(label="AI ตรวจภาพนี้", emoji="🔍", style=discord.ButtonStyle.success)
+    @discord.ui.button(label="ช่วยดูภาพนี้", emoji="🔍", style=discord.ButtonStyle.success)
     async def ai_inspect_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(thinking=True)
         begin_turn_trace(self.channel_id, f"[CamInspect] {self.cam['name']}", kind="protect")
@@ -964,10 +965,10 @@ class CameraSnapshotView(discord.ui.View):
                 self.cam.get("group", "unassigned"),
             )
             await interaction.followup.send(
-                f"🔍 **ผลตรวจภาพจากกล้อง `{self.cam['name']}` (Gemma 4 Vision):**\n{report}"
+                f"**ภาพจากกล้อง `{self.cam['name']}`**\n{report}"
             )
         except Exception as e:
-            await interaction.followup.send(f"ตรวจภาพด้วย Gemma 4 Vision ไม่สำเร็จค่ะ: {e}", ephemeral=True)
+            await interaction.followup.send(f"ตอนนี้ฉันยังดูภาพนี้ให้ไม่ได้ค่ะ: {e}", ephemeral=True)
 
 
 class GroupGridRefreshView(discord.ui.View):
@@ -1044,7 +1045,7 @@ async def _build_group_grid_payload_async(group_name: str) -> tuple[str, bytes |
 
     grid_bytes = await asyncio.to_thread(compose_camera_grid_jpeg_sync, frames)
     grp_label = GROUP_LABELS_TH.get(group_name, group_name)
-    header = f"📷 **ภาพรวมกล้องกลุ่ม {grp_label}** (`{len(frames)}/{len(target_cams)}` ตัว | `{_now_th_str()}`)"
+    header = f"**ภาพรวมกล้องกลุ่ม {grp_label}** (`{len(frames)}/{len(target_cams)}` ตัว | `{_now_th_str()}`)"
     if failed_notes:
         header += f"\n-# ข้ามที่ดึงไม่ได้: {', '.join(failed_notes)}"
     return header, grid_bytes
@@ -1059,7 +1060,7 @@ def format_camera_list_message(cameras: list[dict]) -> str:
         by_group.setdefault(c["group"], []).append(c)
 
     state_icon = {"CONNECTED": "🟢", "CONNECTING": "🟡", "DISCONNECTED": "🔴"}
-    lines = [f"📹 **รายการกล้อง UniFi Protect ทั้งหมด (`{len(cameras)}` ตัว)**"]
+    lines = [f"**รายการกล้อง UniFi Protect (`{len(cameras)}` ตัว)**"]
     for grp in ("outdoor", "indoor", "unassigned"):
         items = by_group.get(grp) or []
         if not items:
@@ -1079,15 +1080,15 @@ def format_camera_list_message(cameras: list[dict]) -> str:
 
 
 CAM_HELP_TEXT = (
-    "**`!cam` — UniFi Protect Camera Control (เฉพาะเจ้าของบอท)**\n"
+    "**`!cam` — ควบคุมกล้อง UniFi Protect**\n"
     "- `!cam` หรือ `!cam list` — ดูรายชื่อกล้องทั้งหมดแยกตามกลุ่ม (`Outdoor` / `Indoor`)\n"
-    "- `!cam <เลขหรือชื่อ>` — ดึงภาพ Snapshot ล่าสุด พร้อมปุ่ม `รีเฟรช` / `Live Peek (60s)` / `AI ตรวจภาพนี้`\n"
-    "- `!cam peek <เลขหรือชื่อ>` — เปิดดูภาพรีเฟรชต่อเนื่องทุก 5 วินาที (นาน 60 วินาที)\n"
+    "- `!cam <เลขหรือชื่อ>` — ดึงภาพล่าสุด พร้อมปุ่ม `รีเฟรช` / `Live Peek (60s)` / `ช่วยดูภาพนี้`\n"
+    "- `!cam peek <เลขหรือชื่อ>` — รีเฟรชภาพต่อเนื่องทุก 5 วินาที (นาน 60 วินาที)\n"
     "- `!cam group <outdoor|indoor>` — ดูภาพรวมทุกกล้องในกลุ่มเป็นตารางภาพเดียว\n"
-    "- `!cam setgroup <outdoor|indoor|none> <เลข/ชื่อ...>` — จัดกลุ่มกล้อง (บันทึกถาวรข้ามการรีสตาร์ท)\n"
+    "- `!cam setgroup <outdoor|indoor|none> <เลข/ชื่อ...>` — จัดกลุ่มกล้อง (จำไว้ข้ามการรีสตาร์ท)\n"
     "- `!cam alias <เลขหรือชื่อ> <ชื่อเล่น|clear>` — ตั้งชื่อเล่นสั้นๆ ให้เรียกง่ายขึ้น\n"
-    "- `!cam test` — ทดสอบดึง Snapshot + เช็ค `highQuality` กับกล้องทุกตัว\n"
-    "- `!cam hosts` — ดูรายชื่อ UniFi Console ที่ API Key นี้เข้าถึงได้ (ใช้หา `UNIFI_CONSOLE_ID`)"
+    "- `!cam test` — ทดสอบดึงภาพจากกล้องทุกตัว\n"
+    "- `!cam hosts` — ดูรายชื่อ UniFi Console ที่ API Key นี้เข้าถึงได้"
 )
 
 
@@ -1124,10 +1125,10 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
             if not hosts:
                 await ctx.send("ไม่พบ Console ในบัญชีนี้ค่ะ")
                 return
-            lines = [f"🖥️ **UniFi Consoles ที่ API Key นี้เข้าถึงได้ (`{len(hosts)}` เครื่อง):**"]
+            lines = [f"**UniFi Consoles ที่ API Key นี้เข้าถึงได้ (`{len(hosts)}` เครื่อง)**"]
             for h in hosts:
                 apps_s = ", ".join(h["apps"]) if h["apps"] else "-"
-                p_badge = " ✅ Protect" if h["has_protect"] else ""
+                p_badge = " | Protect" if h["has_protect"] else ""
                 lines.append(
                     f"- **{h['name']}** (`{h['model'] or 'Console'}` | FW `{h['firmware'] or '?'}`{p_badge})\n"
                     f"  Console ID: `{h['id']}` | Apps: `{apps_s}`"
@@ -1147,7 +1148,7 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
 
     if sub in ("setgroup", "grp", "assign"):
         if len(rest) < 2:
-            await ctx.send("รูปแบบ: `!cam setgroup <outdoor|indoor|none> <เลขหรือชื่อกล้อง...>` เช่น `!cam setgroup outdoor 1 2 3 4 5` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!cam setgroup outdoor 1 2 3 4 5`")
             return
         target_grp = rest[0].lower()
         if target_grp in ("out", "outside", "ภายนอก"):
@@ -1186,16 +1187,16 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
             msg_parts = []
             if updated_names:
                 msg_parts.append(
-                    f"✅ จัดกลุ่มกล้อง {', '.join(updated_names)} ไปไว้ที่ **{GROUP_LABELS_TH[target_grp]}** และบันทึกเรียบร้อยแล้วค่ะ"
+                    f"ย้ายกล้อง {', '.join(updated_names)} ไปอยู่กลุ่ม **{GROUP_LABELS_TH[target_grp]}** ให้แล้วค่ะ"
                 )
             if errors:
-                msg_parts.append("⚠️ รายการที่ไม่พบ: " + "; ".join(errors[:4]))
-            await ctx.send("\n".join(msg_parts) or "ไม่มีรายการที่อัปเดตค่ะ")
+                msg_parts.append("รายการที่ไม่พบ: " + "; ".join(errors[:4]))
+            await ctx.send("\n".join(msg_parts) or "ไม่มีรายการไหนถูกเปลี่ยนเลยค่ะ")
         return
 
     if sub == "alias":
         if len(rest) < 2:
-            await ctx.send("รูปแบบ: `!cam alias <เลขหรือชื่อกล้อง> <ชื่อเล่น|clear>` เช่น `!cam alias 1 หน้าบ้าน` ค่ะ")
+            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!cam alias 1 หน้าบ้าน` หรือ `!cam alias 1 clear`")
             return
         async with ctx.typing():
             try:
@@ -1214,12 +1215,12 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
                 aliases_map.pop(cam_obj["id"], None)
                 cfg["aliases"] = aliases_map
                 await _persist_protect_cfg(cfg)
-                await ctx.send(f"✅ ลบชื่อเล่นของกล้อง `#{cam_obj['index']} {cam_obj['name']}` แล้วค่ะ")
+                await ctx.send(f"ลบชื่อเล่นของกล้อง `#{cam_obj['index']} {cam_obj['name']}` ออกให้แล้วค่ะ")
             else:
                 aliases_map[cam_obj["id"]] = new_alias[:32]
                 cfg["aliases"] = aliases_map
                 await _persist_protect_cfg(cfg)
-                await ctx.send(f"✅ ตั้งชื่อเล่นให้กล้อง `#{cam_obj['index']} {cam_obj['name']}` เป็น **`{new_alias[:32]}`** เรียบร้อยแล้วค่ะ")
+                await ctx.send(f"ตั้งชื่อเล่นให้กล้อง `#{cam_obj['index']} {cam_obj['name']}` เป็น **`{new_alias[:32]}`** แล้วค่ะ")
         return
 
     if sub in ("group", "grid", "outdoor", "indoor"):
@@ -1258,11 +1259,11 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
                     pass
                 cams = await list_cameras_async(force_refresh=True)
             except Exception as e:
-                await ctx.send(f"❌ เชื่อมต่อ UniFi Protect ไม่สำเร็จค่ะ: {e}")
+                await ctx.send(f"เชื่อมต่อ UniFi Protect ไม่ได้ค่ะ: {e}")
                 return
 
             if not cams:
-                await ctx.send("เชื่อมต่อสำเร็จ แต่ไม่พบกล้องในระบบ Protect ค่ะ")
+                await ctx.send("เชื่อมต่อได้แล้วค่ะ แต่ไม่เห็นกล้องใน Protect เลย")
                 return
 
             async def _probe_cam(c: dict) -> str:
@@ -1271,18 +1272,18 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
                 try:
                     _, m = await fetch_camera_snapshot_async(c["id"], high_quality=True)
                     q_lbl = str(m.get("quality_label") or ("HQ" if m.get("hq_used") else "Std-Fallback"))
-                    blank_s = " ⚠️ blank/dark" if m.get("is_blank_frame") else ""
+                    blank_s = " (blank/dark)" if m.get("is_blank_frame") else ""
                     return (
                         f"- 🟢 `#{c['index']} {c['name']}` [`{c['group']}`] — "
                         f"`{m['width']}×{m['height']}` · `{m['size_kb']} KB` · `{q_lbl}` · `{m['elapsed_ms']}ms`{blank_s}"
                     )
                 except Exception as e:
-                    return f"- ❌ `#{c['index']} {c['name']}` — ล้มเหลว: `{_sanitize_inline_code(str(e), 110)}`"
+                    return f"- 🔴 `#{c['index']} {c['name']}` — ล้มเหลว: `{_sanitize_inline_code(str(e), 110)}`"
 
             rows = await asyncio.gather(*[_probe_cam(c) for c in cams])
             ver = meta_info.get("applicationVersion") or meta_info.get("version") or "unknown"
             report = (
-                f"🧪 **ผลการทดสอบ UniFi Protect (`v{ver}` | `{len(cams)}` กล้อง):**\n"
+                f"**ผลการทดสอบ UniFi Protect (`v{ver}` | `{len(cams)}` กล้อง)**\n"
                 + "\n".join(rows)
             )
             await ctx.send(report[:1950])
@@ -1305,7 +1306,7 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
             raw_b, meta = await fetch_camera_snapshot_async(cam_obj["id"], high_quality=True)
             view = CameraSnapshotView(cam_obj, raw_b, ctx.channel.id, auto_start_peek=is_peek)
             note = (
-                f"👀 **Live Peek:** เริ่มรีเฟรชอัตโนมัติทุก `{int(LIVE_PEEK_INTERVAL_SEC)}s` (นาน `60s`)"
+                f"**Live Peek:** รีเฟรชอัตโนมัติทุก `{int(LIVE_PEEK_INTERVAL_SEC)}s` (นาน `60s`)"
                 if is_peek
                 else ""
             )

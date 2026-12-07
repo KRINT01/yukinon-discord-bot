@@ -283,5 +283,43 @@ class ProtectWatcherPhase2Tests(unittest.TestCase):
         self.assertIn("view", posted[0])
 
 
+    def test_owner_only_help_headers_button_label_and_vision_sanitizer(self):
+        # 1. Owner-only help headers across modules must NOT display `(เฉพาะเจ้าของบอท)`
+        self.assertNotIn("เฉพาะเจ้าของบอท", up.CAM_HELP_TEXT)
+        self.assertNotIn("เฉพาะเจ้าของบอท", pw.WATCH_HELP_TEXT)
+        self.assertNotIn("เฉพาะเจ้าของบอท", config._DEBUG_HELP_TEXT)
+
+        # 2. Rename "AI ตรวจภาพนี้" button -> natural Thai label without "AI"
+        self.assertNotIn("AI ตรวจภาพนี้", up.CAM_HELP_TEXT)
+        self.assertIn("ช่วยดูภาพนี้", up.CAM_HELP_TEXT)
+
+        # 3. Vision JSON summary_th passes through Yukino sanitizer (strips male particle / stiff apology)
+        raw = (
+            '{"human_detected": false, "human_count": 0, "foreign_object_detected": false, '
+            '"alert_categories": [], "severity": "none", '
+            '"summary_th": "ขออภัยครับ หน้าบ้านปกติครับ", "objects_seen": []}'
+        )
+        parsed = pw.parse_vision_detection_json(raw)
+        self.assertTrue(parsed["parse_ok"])
+        self.assertNotIn("ครับ", parsed["summary_th"])
+        self.assertNotIn("ขออภัย", parsed["summary_th"])
+
+        # 4. Non-owner interaction_check blocks CameraSnapshotView, GroupGridRefreshView, and ProtectAlertView
+        blocked_msgs = []
+
+        class _FakeResp:
+            async def send_message(self, msg, **kw):
+                blocked_msgs.append(msg)
+
+        non_owner_inter = types.SimpleNamespace(user=types.SimpleNamespace(id=999), response=_FakeResp())
+        v1 = up.CameraSnapshotView({"id": "c1", "name": "Front", "group": "outdoor", "state": "CONNECTED", "index": 1}, b"", 1)
+        v2 = up.GroupGridRefreshView("outdoor")
+        v3 = pw.ProtectAlertView({"id": "c1", "name": "Front", "group": "outdoor", "state": "CONNECTED", "index": 1}, b"", [])
+        self.assertFalse(asyncio.run(v1.interaction_check(non_owner_inter)))
+        self.assertFalse(asyncio.run(v2.interaction_check(non_owner_inter)))
+        self.assertFalse(asyncio.run(v3.interaction_check(non_owner_inter)))
+        self.assertEqual(len(blocked_msgs), 3)
+
+
 if __name__ == "__main__":
     unittest.main()

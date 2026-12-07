@@ -579,7 +579,7 @@ def format_channel_trace(
 
 
 _DEBUG_HELP_TEXT = (
-    "**`!debug` (เฉพาะเจ้าของบอท)**\n"
+    "**`!debug`**\n"
     "- `!debug` — สลับเปิด/ปิด Live `[DBG]` logs บน Render (เปิดค่าเริ่มต้นปิดอัตโนมัติใน 60 นาที)\n"
     "- `!debug [นาที]` หรือ `!debug on [นาที]` — เปิดแบบระบุเวลาปิดอัตโนมัติ (`0` = เปิดค้างจนกว่าจะปิดเอง)\n"
     "- `!debug off` — ปิด Live logs ทันที\n"

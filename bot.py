@@ -540,7 +540,7 @@ def _collect_health_metrics() -> dict:
             "tts_google_pitch": TTS_GOOGLE_PITCH,
             "tts_google_speed": TTS_GOOGLE_SPEED,
             "unifi_protect_enabled": is_protect_configured(),
-            "unifi_protect_watch": get_protect_watcher_health(),
+            "unifi_protect_watch_running": bool(get_protect_watcher_health().get("running")),
         },
     }
 
@@ -2228,7 +2228,7 @@ async def debug_command(ctx, *, args: str = ""):
 
 
 _LEXICON_HELP = (
-    "**`!lexicon` (เฉพาะเจ้าของบอท)**\n"
+    "**`!lexicon`**\n"
     "- `!lexicon` — ดูรายการ intent ทั้งหมด\n"
     "- `!lexicon show <intent>` — ดูคำทั้งหมดของ intent\n"
     "- `!lexicon add <intent> <คำ>` / `!lexicon remove <intent> <คำ>` — เพิ่ม/ลบคำ (มีผลทันที ไม่ต้องรีสตาร์ท)\n"
