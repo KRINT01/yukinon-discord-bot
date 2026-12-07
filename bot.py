@@ -178,6 +178,12 @@ from unifi_protect import (
     handle_cam_command,
     cancel_all_protect_peeks,
 )
+from protect_watcher import (
+    handle_watch_command,
+    start_protect_watcher,
+    stop_protect_watcher,
+    get_protect_watcher_health,
+)
 
 OT_REPORT_CHANNEL_ID = int(os.getenv("OT_REPORT_CHANNEL_ID", "0") or "0")
 
@@ -534,6 +540,7 @@ def _collect_health_metrics() -> dict:
             "tts_google_pitch": TTS_GOOGLE_PITCH,
             "tts_google_speed": TTS_GOOGLE_SPEED,
             "unifi_protect_enabled": is_protect_configured(),
+            "unifi_protect_watch": get_protect_watcher_health(),
         },
     }
 
@@ -837,6 +844,7 @@ class YukinonBot(commands.Bot):
         if reminder_dispatch_task.is_running():
             reminder_dispatch_task.cancel()
         cancel_all_protect_peeks()
+        stop_protect_watcher()
         await close_http_session()
         if self.web_runner:
             await self.web_runner.cleanup()
@@ -893,6 +901,8 @@ async def on_ready():
         monthly_ot_auto_report_task.start()
     if not reminder_dispatch_task.is_running():
         reminder_dispatch_task.start()
+    if is_protect_configured():
+        start_protect_watcher(bot)
     print(f"Logged in as {bot.user} on {platform.machine()} at {get_current_thai_datetime_str()}", flush=True)
 
 
@@ -2193,6 +2203,12 @@ async def remind_command(ctx, *, args: str = ""):
 async def cam_command(ctx, *, args: str = ""):
     """Owner-only UniFi Protect camera snapshots, groups, Live Peek, and on-demand Gemma 4 inspection."""
     await handle_cam_command(ctx, args)
+
+
+@bot.command(name="watch", aliases=["watcher", "guard", "monitor", "เฝ้าบ้าน", "เฝ้ากล้อง"])
+async def watch_command(ctx, *, args: str = ""):
+    """Owner-only UniFi Protect Phase 2 scheduled AI watch loop & alert configuration."""
+    await handle_watch_command(ctx, args)
 
 
 @bot.command(name="debug", aliases=["dbg"])

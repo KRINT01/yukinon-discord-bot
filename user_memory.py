@@ -731,21 +731,26 @@ PROTECT_CONFIG_META_FIELD = "unifi_protect"
 
 
 def get_protect_config() -> dict:
-    """Returns persisted UniFi Protect camera groups/aliases from `_meta` (survives Render restarts)."""
+    """Returns persisted UniFi Protect camera groups/aliases/watch settings from `_meta`."""
     raw = (user_profiles.get(META_KEY) or {}).get(PROTECT_CONFIG_META_FIELD)
     if not isinstance(raw, dict):
-        return {"groups": {}, "aliases": {}}
+        return {"groups": {}, "aliases": {}, "watch": {}}
     groups = dict(raw.get("groups") or {}) if isinstance(raw.get("groups"), dict) else {}
     aliases = dict(raw.get("aliases") or {}) if isinstance(raw.get("aliases"), dict) else {}
-    return {"groups": groups, "aliases": aliases}
+    watch = dict(raw.get("watch") or {}) if isinstance(raw.get("watch"), dict) else {}
+    return {"groups": groups, "aliases": aliases, "watch": watch}
 
 
 async def save_protect_config(cfg: dict) -> None:
-    """Persists UniFi Protect camera groups/aliases into `_meta` and syncs `#yukinon-memory`."""
+    """Persists UniFi Protect groups/aliases/watch settings into `_meta` without clobbering sibling keys."""
     global _DIRTY_SINCE_LAST_BACKUP
+    existing = (user_profiles.get(META_KEY) or {}).get(PROTECT_CONFIG_META_FIELD)
+    existing = existing if isinstance(existing, dict) else {}
+    cfg_d = cfg if isinstance(cfg, dict) else {}
     clean_cfg = {
-        "groups": dict(cfg.get("groups") or {}) if isinstance(cfg, dict) else {},
-        "aliases": dict(cfg.get("aliases") or {}) if isinstance(cfg, dict) else {},
+        "groups": dict(cfg_d["groups"]) if isinstance(cfg_d.get("groups"), dict) else dict(existing.get("groups") or {}),
+        "aliases": dict(cfg_d["aliases"]) if isinstance(cfg_d.get("aliases"), dict) else dict(existing.get("aliases") or {}),
+        "watch": dict(cfg_d["watch"]) if isinstance(cfg_d.get("watch"), dict) else dict(existing.get("watch") or {}),
     }
     user_profiles.setdefault(META_KEY, {})[PROTECT_CONFIG_META_FIELD] = clean_cfg
     _DIRTY_SINCE_LAST_BACKUP = True

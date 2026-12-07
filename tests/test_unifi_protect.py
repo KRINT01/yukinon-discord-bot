@@ -38,6 +38,7 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
         up._camera_list_cache = {"ts": 0.0, "cameras": []}
         up._hq_unsupported_camera_ids.clear()
         up._camera_snapshot_params_cache.clear()
+        up._gemma_vision_cooldown_until.clear()
         up._resolved_console_id_cache = ""
         up._snapshot_semaphore = None
         up.cancel_all_protect_peeks()

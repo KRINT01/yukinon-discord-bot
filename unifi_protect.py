@@ -51,6 +51,9 @@ _camera_snapshot_params_cache: dict[str, dict[str, str] | None] = {}
 _resolved_console_id_cache: str = ""
 _snapshot_semaphore: asyncio.Semaphore | None = None
 _active_peek_tasks: dict[tuple[int, str], asyncio.Task] = {}
+PROTECT_GEMMA_TIMEOUT_SEC = 8.0
+PROTECT_GEMMA_ERROR_COOLDOWN_SEC = 120.0
+_gemma_vision_cooldown_until: dict[str, float] = {}
 
 
 class ProtectApiError(RuntimeError):
@@ -324,6 +327,12 @@ def _normalize_camera_record(raw: dict, saved_cfg: dict) -> dict:
         "is_third_party": is_third_party,
         "group": grp,
         "alias": alias,
+        "is_ptz": bool(
+            (isinstance(raw.get("featureFlags"), dict) and (raw["featureFlags"].get("hasPtz") or raw["featureFlags"].get("isPtz")))
+            or raw.get("isPtz")
+            or "ptz" in cam_type.lower()
+            or "ptz" in model_key.lower()
+        ),
     }
 
 
@@ -623,19 +632,30 @@ def compose_camera_grid_jpeg_sync(
     return out_io.getvalue()
 
 
-async def inspect_camera_snapshot_with_gemma_async(
+async def call_protect_gemma_vision_async(
     img_bytes: bytes,
-    cam_name: str,
-    cam_group: str = "unassigned",
-) -> str:
+    prompt_text: str,
+    *,
+    cam_name: str = "camera",
+    max_output_tokens: int = 450,
+    max_dim: int = 1280,
+    provider_mode: str = "auto",
+    allow_cf_fallback: bool = True,
+    purpose: str = "ProtectVision",
+) -> tuple[str, str]:
     """
-    On-demand single-frame inspection via Gemma 4 Vision:
-      1. Google AI Studio (`GEMMA_PROTECT_VISION_MODEL` default `gemma-4-31b-it` -> `gemma-4-26b-a4b-it`)
-      2. Automatic Cloudflare Workers AI fallback (`@cf/google/gemma-4-26b-a4b-it`) when Google AI Studio 503s.
+    Shared Gemma 4 Vision caller for Phase 1 (`!cam`) and Phase 2 (`!watch`):
+      - Fast 8s per-model timeout on Google AI Studio (`gemma-4-31b-it` -> `gemma-4-26b-a4b-it`)
+        with 120s cooldown on HTTP 503/timeout (60s on HTTP 429).
+      - Rapid failover to Cloudflare Workers AI (`@cf/google/gemma-4-26b-a4b-it`).
+    Returns `(response_text, used_model_label)`.
     """
     api_key = getattr(config, "GEMINI_API_KEY", "").strip()
     has_cf = bool(getattr(config, "CF_ACCOUNT_ID", "").strip() and getattr(config, "CF_API_TOKEN", "").strip())
-    if not api_key and not has_cf:
+    mode = str(provider_mode or "auto").strip().lower()
+    use_google = bool(api_key and mode in ("auto", "google"))
+    use_cf = bool(has_cf and ((mode == "cloudflare") or (mode == "auto" and allow_cf_fallback)))
+    if not use_google and not use_cf:
         raise ProtectApiError("ยังไม่ได้ตั้งค่า `GEMINI_API_KEY` หรือ Cloudflare Workers AI สำหรับเรียก Gemma 4 Vision ค่ะ")
 
     send_bytes = img_bytes
@@ -646,10 +666,10 @@ async def inspect_camera_snapshot_with_gemma_async(
         def _prep_jpeg(raw_b: bytes) -> bytes:
             with Image.open(io.BytesIO(raw_b)) as im:
                 rgb = im.convert("RGB")
-                if max(rgb.size) > 1280:
-                    rgb.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+                if max(rgb.size) > max_dim:
+                    rgb.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
                 buf = io.BytesIO()
-                rgb.save(buf, format="JPEG", quality=82, optimize=True)
+                rgb.save(buf, format="JPEG", quality=80, optimize=True)
                 return buf.getvalue()
 
         send_bytes = await asyncio.to_thread(_prep_jpeg, img_bytes)
@@ -658,22 +678,12 @@ async def inspect_camera_snapshot_with_gemma_async(
             mime_type = "image/png"
 
     b64_img = base64.b64encode(send_bytes).decode("ascii")
-    primary_model = getattr(config, "GEMMA_PROTECT_VISION_MODEL", "gemma-4-31b-it").strip() or "gemma-4-31b-it"
-    fallback_model = getattr(config, "GEMMA_VISION_MODEL", "gemma-4-26b-a4b-it").strip() or "gemma-4-26b-a4b-it"
-    candidates = [primary_model] if primary_model == fallback_model else [primary_model, fallback_model]
-
-    zone_desc = GROUP_LABELS_TH.get(cam_group, cam_group)
-    prompt_text = (
-        f"You are inspecting a home security camera snapshot from '{cam_name}' (Zone: {zone_desc}).\n"
-        "Respond concisely in natural Thai (2–4 bullet points, polite female Yukino tone ending in ค่ะ/นะคะ):\n"
-        "1. คน / บุคคล (Human/Person): state clearly whether any person is visible, how many, where they are, and what they are doing (or state none visible).\n"
-        "2. วัตถุแปลกปลอม / พัสดุ / สัตว์ / ยานพาหนะ (Foreign objects / packages / animals / vehicles): note anything unusual, newly placed, or open doors/gates.\n"
-        "3. สภาพแสงและความคมชัด (Scene condition): day/night/IR, lighting, or obstructions.\n"
-        "Report ONLY what is actually visible in the pixels—never guess or invent objects."
-    )
-
     last_err = ""
-    if api_key:
+
+    if use_google:
+        primary_model = getattr(config, "GEMMA_PROTECT_VISION_MODEL", "gemma-4-31b-it").strip() or "gemma-4-31b-it"
+        fallback_model = getattr(config, "GEMMA_VISION_MODEL", "gemma-4-26b-a4b-it").strip() or "gemma-4-26b-a4b-it"
+        candidates = [primary_model] if primary_model == fallback_model else [primary_model, fallback_model]
         payload = {
             "contents": [
                 {
@@ -686,11 +696,15 @@ async def inspect_camera_snapshot_with_gemma_async(
             ],
             "generationConfig": {
                 "temperature": 0.1,
-                "maxOutputTokens": 450,
+                "maxOutputTokens": int(max_output_tokens),
             },
         }
         session = get_http_session()
+        now_m = time.monotonic()
         for mod in candidates:
+            if now_m < float(_gemma_vision_cooldown_until.get(mod, 0.0)):
+                last_err = f"{mod} cooldown"
+                continue
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
             t0 = time.monotonic()
             try:
@@ -698,12 +712,16 @@ async def inspect_camera_snapshot_with_gemma_async(
                     url,
                     headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
                     json=payload,
-                    timeout=aiohttp.ClientTimeout(total=24.0),
+                    timeout=aiohttp.ClientTimeout(total=PROTECT_GEMMA_TIMEOUT_SEC),
                 ) as resp:
                     elapsed = time.monotonic() - t0
                     if resp.status != 200:
                         last_err = f"{mod} HTTP {resp.status}"
-                        api_log(f"Gemma ProtectVision -> {mod} HTTP {resp.status} ({elapsed:.2f}s)")
+                        if resp.status == 429:
+                            _gemma_vision_cooldown_until[mod] = time.monotonic() + 60.0
+                        elif resp.status >= 500:
+                            _gemma_vision_cooldown_until[mod] = time.monotonic() + PROTECT_GEMMA_ERROR_COOLDOWN_SEC
+                        api_log(f"Gemma {purpose} -> {mod} HTTP {resp.status} ({elapsed:.2f}s)")
                         debug_log("protect", "GemmaInspectError", f"cam={cam_name} model={mod} status={resp.status}")
                         continue
                     data = await resp.json()
@@ -712,17 +730,17 @@ async def inspect_camera_snapshot_with_gemma_async(
                         p.get("text", "") for p in parts if p.get("text") and not p.get("thought", False)
                     ).strip()
                     if txt:
-                        api_log(f"Gemma ProtectVision -> {mod} 200 OK ({elapsed:.2f}s)")
+                        api_log(f"Gemma {purpose} -> {mod} 200 OK ({elapsed:.2f}s)")
                         config.state.record_provider_call("gemma_ai_studio")
                         debug_log("protect", "GemmaInspect", f"cam={cam_name} model={mod} chars={len(txt)}", preview=txt)
-                        return txt
+                        return txt, mod
                     last_err = f"{mod} empty output"
             except Exception as e:
+                _gemma_vision_cooldown_until[mod] = time.monotonic() + PROTECT_GEMMA_ERROR_COOLDOWN_SEC
                 last_err = f"{mod} {type(e).__name__}"
-                api_log(f"Gemma ProtectVision -> {mod} error ({type(e).__name__})")
+                api_log(f"Gemma {purpose} -> {mod} error ({type(e).__name__})")
 
-    # Cloudflare Workers AI Gemma 4 fallback (`@cf/google/gemma-4-26b-a4b-it`) during Google AI Studio 503 spikes
-    if has_cf:
+    if use_cf:
         try:
             from llm_providers import call_cloudflare_vision_chat
 
@@ -730,20 +748,49 @@ async def inspect_camera_snapshot_with_gemma_async(
                 prompt_text,
                 mime_type,
                 b64_img,
-                max_tokens=512,
-                purpose="ProtectVisionCF",
+                max_tokens=max(int(max_output_tokens), 512),
+                purpose=f"{purpose}CF",
                 enable_thinking=False,
             )
             if cf_out:
                 cf_mod = getattr(config, "CF_VISION_MODEL", "@cf/google/gemma-4-26b-a4b-it")
-                debug_log("protect", "GemmaInspect", f"cam={cam_name} model=cf/{cf_mod} chars={len(cf_out)}", preview=cf_out)
-                return cf_out
+                model_lbl = f"cf/{cf_mod}"
+                debug_log("protect", "GemmaInspect", f"cam={cam_name} model={model_lbl} chars={len(cf_out)}", preview=cf_out)
+                return cf_out, model_lbl
             last_err = f"{last_err} | CF empty" if last_err else "CF empty"
         except Exception as e:
             last_err = f"{last_err} | CF {type(e).__name__}" if last_err else f"CF {type(e).__name__}"
-            api_log(f"Gemma ProtectVision (CF Fallback) -> error ({type(e).__name__})")
+            api_log(f"Gemma {purpose} (CF Fallback) -> error ({type(e).__name__})")
 
     raise ProtectApiError(f"Gemma 4 Vision ตรวจภาพไม่สำเร็จชั่วคราวค่ะ ({last_err})")
+
+
+async def inspect_camera_snapshot_with_gemma_async(
+    img_bytes: bytes,
+    cam_name: str,
+    cam_group: str = "unassigned",
+) -> str:
+    """On-demand 3-point Thai inspection via shared fast-failover Gemma 4 Vision engine."""
+    zone_desc = GROUP_LABELS_TH.get(cam_group, cam_group)
+    prompt_text = (
+        f"You are inspecting a home security camera snapshot from '{cam_name}' (Zone: {zone_desc}).\n"
+        "Respond concisely in natural Thai (2–4 bullet points, polite female Yukino tone ending in ค่ะ/นะคะ):\n"
+        "1. คน / บุคคล (Human/Person): state clearly whether any person is visible, how many, where they are, and what they are doing (or state none visible).\n"
+        "2. วัตถุแปลกปลอม / พัสดุ / สัตว์ / ยานพาหนะ (Foreign objects / packages / animals / vehicles): note anything unusual, newly placed, or open doors/gates.\n"
+        "3. สภาพแสงและความคมชัด (Scene condition): day/night/IR, lighting, or obstructions.\n"
+        "Report ONLY what is actually visible in the pixels—never guess or invent objects."
+    )
+    txt, _ = await call_protect_gemma_vision_async(
+        img_bytes,
+        prompt_text,
+        cam_name=cam_name,
+        max_output_tokens=450,
+        max_dim=1280,
+        provider_mode="auto",
+        allow_cf_fallback=True,
+        purpose="ProtectVision",
+    )
+    return txt
 
 
 def cancel_all_protect_peeks() -> int:
@@ -980,7 +1027,7 @@ async def _build_group_grid_payload_async(group_name: str) -> tuple[str, bytes |
             raw_b, _ = await fetch_camera_snapshot_async(cam_obj["id"])
             return cam_obj, raw_b, ""
         except Exception as e:
-            return cam_obj, None, str(e)[:80]
+            return cam_obj, None, _sanitize_inline_code(str(e), 80)
 
     results = await asyncio.gather(*[_grab_one(c) for c in target_cams])
     frames: list[tuple[str, bytes]] = []
