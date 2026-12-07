@@ -47,6 +47,7 @@ MAX_SNAPSHOT_BYTES = 10 * 1024 * 1024  # Cloud Connector 10 MB ceiling
 # Transient in-RAM caches (cleared on restart; zero image bytes stored long-term)
 _camera_list_cache: dict = {"ts": 0.0, "cameras": []}
 _hq_unsupported_camera_ids: set[str] = set()
+_camera_snapshot_params_cache: dict[str, dict[str, str] | None] = {}
 _resolved_console_id_cache: str = ""
 _snapshot_semaphore: asyncio.Semaphore | None = None
 _active_peek_tasks: dict[tuple[int, str], asyncio.Task] = {}
@@ -330,9 +331,11 @@ def _enrich_and_sort_cameras(raw_cameras: list[dict], saved_cfg: dict | None = N
     cfg = saved_cfg if saved_cfg is not None else _get_saved_protect_cfg()
     group_order = {"outdoor": 0, "indoor": 1, "unassigned": 2}
     cams = [_normalize_camera_record(c, cfg) for c in raw_cameras if isinstance(c, dict) and c.get("id")]
-    cams.sort(key=lambda c: (group_order.get(c["group"], 9), c["name"].lower(), c["id"]))
+    # Assign stable 1-based `#index` strictly by (name, id) BEFORE grouping so `!cam setgroup` never shifts numbers
+    cams.sort(key=lambda c: (c["name"].lower(), c["id"]))
     for idx, c in enumerate(cams, 1):
         c["index"] = idx
+    cams.sort(key=lambda c: (group_order.get(c["group"], 9), c["index"]))
     return cams
 
 
@@ -439,6 +442,12 @@ def _inspect_snapshot_image_sync(raw_bytes: bytes) -> dict:
     return info
 
 
+def _sanitize_inline_code(text: str, max_len: int = 110) -> str:
+    """Strips backticks and collapses whitespace so Discord inline code blocks never break."""
+    cleaned = " ".join(str(text or "").split()).replace("`", "'")
+    return cleaned[:max_len]
+
+
 async def fetch_camera_snapshot_async(
     camera_id: str,
     *,
@@ -447,22 +456,40 @@ async def fetch_camera_snapshot_async(
 ) -> tuple[bytes, dict]:
     """
     Fetches a transient JPEG snapshot from `GET /v1/cameras/{id}/snapshot`.
-    Automatically falls back from `highQuality=true` to default quality on HTTP 400/422
-    (common on some third-party ONVIF cameras) and caches that capability per camera_id in RAM.
+    Automatically falls back from `highQuality=true` on HTTP 400/422/500/502/503
+    (ONVIF cameras and dual-lens doorbells) through standard snapshot, explicit
+    `highQuality=false`, and `channel=main&highQuality=false`, caching the working
+    parameter set per camera in RAM.
     """
     cid = str(camera_id or "").strip()
     if not cid:
         raise ProtectApiError("ไม่พบรหัสกล้อง (camera_id) ค่ะ")
 
     rel_path = f"cameras/{quote(cid, safe='')}/snapshot"
-    try_hq = bool(high_quality and cid not in _hq_unsupported_camera_ids)
-    attempts = [True, False] if try_hq else [False]
+    candidates: list[tuple[dict[str, str] | None, bool, str]] = []
+    if cid in _camera_snapshot_params_cache and (high_quality or _camera_snapshot_params_cache[cid] != {"highQuality": "true"}):
+        cached_p = _camera_snapshot_params_cache[cid]
+        is_cached_hq = bool(cached_p and cached_p.get("highQuality") == "true")
+        lbl_cached = "HQ" if is_cached_hq else ("Std-Main" if (cached_p and cached_p.get("channel") == "main") else "Std")
+        candidates.append((cached_p, is_cached_hq, lbl_cached))
+    if high_quality and cid not in _hq_unsupported_camera_ids:
+        candidates.append(({"highQuality": "true"}, True, "HQ"))
+    candidates.append((None, False, "Std"))
+    candidates.append(({"highQuality": "false"}, False, "Std-Explicit"))
+    candidates.append(({"channel": "main", "highQuality": "false"}, False, "Std-Main"))
+
+    seen_keys: set[tuple[tuple[str, str], ...]] = set()
+    attempts: list[tuple[dict[str, str] | None, bool, str]] = []
+    for p_dict, is_hq_flag, mode_lbl in candidates:
+        k_sig = tuple(sorted((p_dict or {}).items()))
+        if k_sig not in seen_keys:
+            seen_keys.add(k_sig)
+            attempts.append((p_dict, is_hq_flag, mode_lbl))
 
     sem = _get_snapshot_semaphore()
     async with sem:
         last_err: ProtectApiError | None = None
-        for use_hq in attempts:
-            params = {"highQuality": "true"} if use_hq else None
+        for idx_att, (params, use_hq, mode_lbl) in enumerate(attempts):
             t0 = time.monotonic()
             status, hdrs, body = await _protect_request_async(
                 "GET",
@@ -476,24 +503,53 @@ async def fetch_camera_snapshot_async(
             if status == 200 and _is_valid_image_bytes(body):
                 meta = await asyncio.to_thread(_inspect_snapshot_image_sync, body)
                 meta["hq_used"] = use_hq
+                meta["quality_label"] = mode_lbl
                 meta["elapsed_ms"] = elapsed_ms
                 meta["content_type"] = hdrs.get("content-type", "image/jpeg")
+                _camera_snapshot_params_cache[cid] = dict(params) if params else None
                 api_log(
                     f"UniFi Protect Snapshot (cam={cid[-6:]}) -> 200 OK "
-                    f"({meta['width']}x{meta['height']}, {meta['size_kb']} KB, hq={use_hq}, {elapsed_ms}ms)"
+                    f"({meta['width']}x{meta['height']}, {meta['size_kb']} KB, mode={mode_lbl}, {elapsed_ms}ms)"
                 )
                 debug_log(
                     "protect",
                     "Snapshot",
-                    f"cam={cid[-6:]} hq={use_hq} {meta['width']}x{meta['height']} {meta['size_kb']}KB blank={meta['is_blank_frame']} {elapsed_ms}ms",
+                    f"cam={cid[-6:]} mode={mode_lbl} hq={use_hq} {meta['width']}x{meta['height']} {meta['size_kb']}KB blank={meta['is_blank_frame']} {elapsed_ms}ms",
                 )
                 return body, meta
 
-            if use_hq and status in (400, 422, 200):
+            err_preview = _sanitize_inline_code(body.decode("utf-8", errors="replace"), 140) if body else ""
+            has_more = (idx_att + 1) < len(attempts)
+            if use_hq and status in (400, 422, 500, 502, 503, 200):
                 _hq_unsupported_camera_ids.add(cid)
-                debug_log("protect", "SnapshotHqFallback", f"cam={cid[-6:]} status={status} -> cached standard quality")
+                if _camera_snapshot_params_cache.get(cid) == {"highQuality": "true"}:
+                    _camera_snapshot_params_cache.pop(cid, None)
+                debug_log(
+                    "protect",
+                    "SnapshotHqFallback",
+                    f"cam={cid[-6:]} status={status} -> cached standard quality",
+                    preview=err_preview,
+                )
+                if has_more:
+                    continue
+
+            if (not use_hq) and has_more and status in (400, 422, 500, 502, 503):
+                if cid in _camera_snapshot_params_cache:
+                    _camera_snapshot_params_cache.pop(cid, None)
+                debug_log(
+                    "protect",
+                    "SnapshotFallback",
+                    f"cam={cid[-6:]} mode={mode_lbl} status={status} -> trying next snapshot params",
+                    preview=err_preview,
+                )
                 continue
 
+            debug_log(
+                "protect",
+                "SnapshotError",
+                f"cam={cid[-6:]} mode={mode_lbl} status={status} params={params}",
+                preview=err_preview,
+            )
             if status == 200 and not _is_valid_image_bytes(body):
                 last_err = ProtectApiError(f"กล้อง `{cid[-6:]}` ส่งข้อมูลที่ไม่ใช่ไฟล์ภาพ JPEG/PNG กลับมาค่ะ", status=502)
             else:
@@ -573,13 +629,14 @@ async def inspect_camera_snapshot_with_gemma_async(
     cam_group: str = "unassigned",
 ) -> str:
     """
-    On-demand single-frame inspection via Google AI Studio Gemma 4 Vision
-    (`GEMMA_PROTECT_VISION_MODEL` default `gemma-4-31b-it`, fallback `gemma-4-26b-a4b-it`).
-    Uses Gemma 4's dedicated 14.4k RPD bucket so it never touches Gemini chat/OCR quotas.
+    On-demand single-frame inspection via Gemma 4 Vision:
+      1. Google AI Studio (`GEMMA_PROTECT_VISION_MODEL` default `gemma-4-31b-it` -> `gemma-4-26b-a4b-it`)
+      2. Automatic Cloudflare Workers AI fallback (`@cf/google/gemma-4-26b-a4b-it`) when Google AI Studio 503s.
     """
     api_key = getattr(config, "GEMINI_API_KEY", "").strip()
-    if not api_key:
-        raise ProtectApiError("ยังไม่ได้ตั้งค่า `GEMINI_API_KEY` สำหรับเรียก Gemma 4 Vision ค่ะ")
+    has_cf = bool(getattr(config, "CF_ACCOUNT_ID", "").strip() and getattr(config, "CF_API_TOKEN", "").strip())
+    if not api_key and not has_cf:
+        raise ProtectApiError("ยังไม่ได้ตั้งค่า `GEMINI_API_KEY` หรือ Cloudflare Workers AI สำหรับเรียก Gemma 4 Vision ค่ะ")
 
     send_bytes = img_bytes
     mime_type = "image/jpeg"
@@ -615,53 +672,76 @@ async def inspect_camera_snapshot_with_gemma_async(
         "Report ONLY what is actually visible in the pixels—never guess or invent objects."
     )
 
-    payload = {
-        "contents": [
-            {
-                "role": "user",
-                "parts": [
-                    {"text": prompt_text},
-                    {"inlineData": {"mimeType": mime_type, "data": b64_img}},
-                ],
-            }
-        ],
-        "generationConfig": {
-            "temperature": 0.1,
-            "maxOutputTokens": 450,
-        },
-    }
-
-    session = get_http_session()
     last_err = ""
-    for mod in candidates:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-        t0 = time.monotonic()
+    if api_key:
+        payload = {
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {"text": prompt_text},
+                        {"inlineData": {"mimeType": mime_type, "data": b64_img}},
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "temperature": 0.1,
+                "maxOutputTokens": 450,
+            },
+        }
+        session = get_http_session()
+        for mod in candidates:
+            url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
+            t0 = time.monotonic()
+            try:
+                async with session.post(
+                    url,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                    json=payload,
+                    timeout=aiohttp.ClientTimeout(total=24.0),
+                ) as resp:
+                    elapsed = time.monotonic() - t0
+                    if resp.status != 200:
+                        last_err = f"{mod} HTTP {resp.status}"
+                        api_log(f"Gemma ProtectVision -> {mod} HTTP {resp.status} ({elapsed:.2f}s)")
+                        debug_log("protect", "GemmaInspectError", f"cam={cam_name} model={mod} status={resp.status}")
+                        continue
+                    data = await resp.json()
+                    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                    txt = "".join(
+                        p.get("text", "") for p in parts if p.get("text") and not p.get("thought", False)
+                    ).strip()
+                    if txt:
+                        api_log(f"Gemma ProtectVision -> {mod} 200 OK ({elapsed:.2f}s)")
+                        config.state.record_provider_call("gemma_ai_studio")
+                        debug_log("protect", "GemmaInspect", f"cam={cam_name} model={mod} chars={len(txt)}", preview=txt)
+                        return txt
+                    last_err = f"{mod} empty output"
+            except Exception as e:
+                last_err = f"{mod} {type(e).__name__}"
+                api_log(f"Gemma ProtectVision -> {mod} error ({type(e).__name__})")
+
+    # Cloudflare Workers AI Gemma 4 fallback (`@cf/google/gemma-4-26b-a4b-it`) during Google AI Studio 503 spikes
+    if has_cf:
         try:
-            async with session.post(
-                url,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                json=payload,
-                timeout=aiohttp.ClientTimeout(total=24.0),
-            ) as resp:
-                elapsed = time.monotonic() - t0
-                if resp.status != 200:
-                    last_err = f"{mod} HTTP {resp.status}"
-                    api_log(f"Gemma ProtectVision -> {mod} HTTP {resp.status} ({elapsed:.2f}s)")
-                    continue
-                data = await resp.json()
-                parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                txt = "".join(
-                    p.get("text", "") for p in parts if p.get("text") and not p.get("thought", False)
-                ).strip()
-                if txt:
-                    api_log(f"Gemma ProtectVision -> {mod} 200 OK ({elapsed:.2f}s)")
-                    config.state.record_provider_call("gemma_ai_studio")
-                    debug_log("protect", "GemmaInspect", f"cam={cam_name} model={mod} chars={len(txt)}", preview=txt)
-                    return txt
-                last_err = f"{mod} empty output"
+            from llm_providers import call_cloudflare_vision_chat
+
+            cf_out = await call_cloudflare_vision_chat(
+                prompt_text,
+                mime_type,
+                b64_img,
+                max_tokens=512,
+                purpose="ProtectVisionCF",
+                enable_thinking=False,
+            )
+            if cf_out:
+                cf_mod = getattr(config, "CF_VISION_MODEL", "@cf/google/gemma-4-26b-a4b-it")
+                debug_log("protect", "GemmaInspect", f"cam={cam_name} model=cf/{cf_mod} chars={len(cf_out)}", preview=cf_out)
+                return cf_out
+            last_err = f"{last_err} | CF empty" if last_err else "CF empty"
         except Exception as e:
-            last_err = f"{mod} {type(e).__name__}"
-            api_log(f"Gemma ProtectVision -> {mod} error ({type(e).__name__})")
+            last_err = f"{last_err} | CF {type(e).__name__}" if last_err else f"CF {type(e).__name__}"
+            api_log(f"Gemma ProtectVision (CF Fallback) -> error ({type(e).__name__})")
 
     raise ProtectApiError(f"Gemma 4 Vision ตรวจภาพไม่สำเร็จชั่วคราวค่ะ ({last_err})")
 
@@ -682,7 +762,7 @@ def _format_snapshot_embed(cam: dict, meta: dict, *, peek_note: str = "") -> dis
     title = f"📷 #{cam.get('index', '?')} {cam['name']}" + (f" ({cam['alias']})" if cam.get("alias") else "")
     color = discord.Color.green() if cam.get("state") == "CONNECTED" else discord.Color.orange()
     embed = discord.Embed(title=title, color=color)
-    qual_tag = "HQ" if meta.get("hq_used") else "Std"
+    qual_tag = str(meta.get("quality_label") or ("HQ" if meta.get("hq_used") else "Std"))
     res_str = f"{meta.get('width', 0)}×{meta.get('height', 0)}" if meta.get("width") else "JPEG"
     desc_lines = [
         f"**กลุ่ม:** `{grp_label}` | **สถานะ:** `{cam.get('state', 'UNKNOWN')}`",
@@ -798,6 +878,7 @@ class CameraSnapshotView(discord.ui.View):
     @discord.ui.button(label="รีเฟรช", emoji="🔄", style=discord.ButtonStyle.primary)
     async def refresh_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
+        begin_turn_trace(self.channel_id, f"[CamRefresh] {self.cam['name']}", kind="protect")
         try:
             raw_b, meta = await fetch_camera_snapshot_async(self.cam["id"])
             self.last_jpeg = raw_b
@@ -824,6 +905,7 @@ class CameraSnapshotView(discord.ui.View):
     @discord.ui.button(label="AI ตรวจภาพนี้", emoji="🔍", style=discord.ButtonStyle.success)
     async def ai_inspect_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(thinking=True)
+        begin_turn_trace(self.channel_id, f"[CamInspect] {self.cam['name']}", kind="protect")
         try:
             jpeg_to_check = self.last_jpeg
             if not jpeg_to_check:
@@ -1141,14 +1223,14 @@ async def handle_cam_command(ctx, raw_args: str = "") -> None:
                     return f"- 🔴 `#{c['index']} {c['name']}` — `{c['state']}` (ข้าม)"
                 try:
                     _, m = await fetch_camera_snapshot_async(c["id"], high_quality=True)
-                    q_lbl = "HQ" if m.get("hq_used") else "Std-Fallback"
+                    q_lbl = str(m.get("quality_label") or ("HQ" if m.get("hq_used") else "Std-Fallback"))
                     blank_s = " ⚠️ blank/dark" if m.get("is_blank_frame") else ""
                     return (
                         f"- 🟢 `#{c['index']} {c['name']}` [`{c['group']}`] — "
                         f"`{m['width']}×{m['height']}` · `{m['size_kb']} KB` · `{q_lbl}` · `{m['elapsed_ms']}ms`{blank_s}"
                     )
                 except Exception as e:
-                    return f"- ❌ `#{c['index']} {c['name']}` — ล้มเหลว: `{str(e)[:80]}`"
+                    return f"- ❌ `#{c['index']} {c['name']}` — ล้มเหลว: `{_sanitize_inline_code(str(e), 110)}`"
 
             rows = await asyncio.gather(*[_probe_cam(c) for c in cams])
             ver = meta_info.get("applicationVersion") or meta_info.get("version") or "unknown"

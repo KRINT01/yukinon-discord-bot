@@ -37,6 +37,7 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
     def setUp(self):
         up._camera_list_cache = {"ts": 0.0, "cameras": []}
         up._hq_unsupported_camera_ids.clear()
+        up._camera_snapshot_params_cache.clear()
         up._resolved_console_id_cache = ""
         up._snapshot_semaphore = None
         up.cancel_all_protect_peeks()
@@ -113,12 +114,18 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
             "aliases": {"c2": "หน้าบ้าน", "c1": "ห้องนั่งเล่น"},
         }
         cams = up._enrich_and_sort_cameras(raw_cams, saved_cfg=saved_cfg)
-        # Outdoor sorted first (#1 Front Gate, #2 Front Porch), then Indoor (#3 Living Room), then Unassigned (#4 Garage)
+        # Display sorted by group (Outdoor -> Indoor -> Unassigned), while Stable alphabetical #index NEVER shifts!
         self.assertEqual([c["name"] for c in cams], ["Front Gate", "Front Porch", "Living Room", "Garage"])
-        self.assertEqual([c["index"] for c in cams], [1, 2, 3, 4])
+        self.assertEqual([c["index"] for c in cams], [1, 2, 4, 3])
 
-        # Resolve by #index, Thai alias, exact name, and detect ambiguous substring
-        c_idx, err1 = up.resolve_camera_target("#3", cams)
+        # Changing groups must NOT change any camera's `#index`
+        cams_regrouped = up._enrich_and_sort_cameras(raw_cams, saved_cfg={"groups": {"c4": "outdoor"}, "aliases": {}})
+        idx_before = {c["id"]: c["index"] for c in cams}
+        idx_after = {c["id"]: c["index"] for c in cams_regrouped}
+        self.assertEqual(idx_before, idx_after)
+
+        # Resolve by #index (#4 = Living Room), Thai alias, exact name, and detect ambiguous substring
+        c_idx, err1 = up.resolve_camera_target("#4", cams)
         self.assertEqual(err1, "")
         self.assertEqual(c_idx["id"], "c1")
 
@@ -208,6 +215,97 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
         self.assertEqual(len(called_urls), 2)
         self.assertIn("gemma-4-31b-it", called_urls[0])
         self.assertIn("gemma-4-26b-a4b-it", called_urls[1])
+
+
+    def test_doorbell_http_500_falls_back_to_standard_and_channel_main_and_caches(self):
+        sample_jpg = _make_sample_jpeg(gradient=True)
+
+        # Case A: Doorbell rejects `highQuality=true` with HTTP 500, succeeds on standard snapshot
+        calls_a = []
+
+        async def _fake_req_a(method, rel_path, **kwargs):
+            p = kwargs.get("params")
+            calls_a.append(p)
+            if p and p.get("highQuality") == "true":
+                return 500, {"content-type": "application/json"}, b'{"error":"Unexpected error","name":"UNKNOWN_ERROR"}'
+            return 200, {"content-type": "image/jpeg"}, sample_jpg
+
+        with patch.object(up, "_protect_request_async", side_effect=_fake_req_a):
+            raw_a, meta_a = asyncio.run(up.fetch_camera_snapshot_async("cam-doorbell-a", high_quality=True))
+            self.assertEqual(raw_a, sample_jpg)
+            self.assertFalse(meta_a["hq_used"])
+            self.assertIn("cam-doorbell-a", up._hq_unsupported_camera_ids)
+            self.assertEqual(len(calls_a), 2)
+
+        # Case B: Doorbell fails HQ, omitted params, and explicit false with 500, succeeds on `channel=main`
+        calls_b = []
+
+        async def _fake_req_b(method, rel_path, **kwargs):
+            p = kwargs.get("params")
+            calls_b.append(p)
+            if p and p.get("channel") == "main":
+                return 200, {"content-type": "image/jpeg"}, sample_jpg
+            return 500, {"content-type": "application/json"}, b'{"error":"Unexpected error","name":"UNKNOWN_ERROR"}'
+
+        with patch.object(up, "_protect_request_async", side_effect=_fake_req_b):
+            raw_b1, meta_b1 = asyncio.run(up.fetch_camera_snapshot_async("cam-doorbell-b", high_quality=True))
+            self.assertEqual(raw_b1, sample_jpg)
+            self.assertEqual(meta_b1["quality_label"], "Std-Main")
+            self.assertEqual(
+                up._camera_snapshot_params_cache["cam-doorbell-b"],
+                {"channel": "main", "highQuality": "false"},
+            )
+            first_count = len(calls_b)
+            # Second call goes straight to cached `channel=main` in 1 request!
+            raw_b2, _ = asyncio.run(up.fetch_camera_snapshot_async("cam-doorbell-b", high_quality=True))
+            self.assertEqual(raw_b2, sample_jpg)
+            self.assertEqual(len(calls_b), first_count + 1)
+            self.assertEqual(calls_b[-1], {"channel": "main", "highQuality": "false"})
+
+    def test_gemma_inspect_falls_back_to_cloudflare_when_ai_studio_503s(self):
+        sample_jpg = _make_sample_jpeg(gradient=True)
+        cf_calls = []
+
+        class _Fail503Resp:
+            status = 503
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *a):
+                return False
+
+            async def json(self):
+                return {}
+
+        class _FailSession:
+            def post(self, url, **kwargs):
+                return _Fail503Resp()
+
+        async def _fake_cf_vision(prompt_text, mime_type, b64_img, **kwargs):
+            cf_calls.append((mime_type, kwargs.get("purpose")))
+            return "- ไม่พบบุคคลในภาพค่ะ (Cloudflare Gemma 4)"
+
+        import llm_providers
+
+        with (
+            patch.object(config, "GEMINI_API_KEY", "test-gemini-key"),
+            patch.object(config, "CF_ACCOUNT_ID", "cf-acc"),
+            patch.object(config, "CF_API_TOKEN", "cf-tok"),
+            patch.object(up, "get_http_session", return_value=_FailSession()),
+            patch.object(llm_providers, "call_cloudflare_vision_chat", side_effect=_fake_cf_vision),
+        ):
+            out = asyncio.run(up.inspect_camera_snapshot_with_gemma_async(sample_jpg, "Front Outdoor", "outdoor"))
+
+        self.assertIn("Cloudflare Gemma 4", out)
+        self.assertEqual(len(cf_calls), 1)
+        self.assertEqual(cf_calls[0][1], "ProtectVisionCF")
+
+    def test_sanitize_inline_code_removes_backticks_and_newlines(self):
+        dirty = 'Snapshot cam=001265 `HTTP 500`: {"error":"bad"}\nnext line'
+        clean = up._sanitize_inline_code(dirty, 80)
+        self.assertNotIn("`", clean)
+        self.assertNotIn("\n", clean)
 
 
 if __name__ == "__main__":
