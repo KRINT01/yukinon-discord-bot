@@ -384,5 +384,26 @@ class ProtectWatcherPhase2Tests(unittest.TestCase):
         self.assertEqual(untouched, src_jpg)
 
 
+    @unittest.skipUnless(_HAS_REAL_PIL, "Pillow not installed in local test environment")
+    def test_unifi_protect_blue_corner_brackets_and_white_pill_style(self):
+        from PIL import Image
+
+        # Neutral dark-gray test frame so drawn UniFi blue corners & white badge text stand out cleanly
+        src_jpg = _make_frame_jpeg(base_rgb=(70, 72, 75), size=(640, 360))
+        dets = [{"label": "human", "confidence": 0.96, "box_2d": [300, 350, 820, 560], "source": "vision"}]
+
+        out_jpg = pw.render_detection_overlay_jpeg_sync(src_jpg, dets, matched_categories=["human"])
+        self.assertEqual(pw.OVERLAY_BOX_COLORS["human"], pw.OVERLAY_UNIFI_BLUE)
+        with Image.open(io.BytesIO(out_jpg)) as im:
+            self.assertEqual(im.size, (640, 360))
+            px = im.load()
+            # Top-left corner bracket pixel (x1=224, y1=108) must be UniFi sky-blue (B > R + 60)
+            r_c, g_c, b_c = px[224, 108]
+            self.assertGreater(b_c, r_c + 60)
+            # Midpoint of top edge (x=291, y=108) must NOT have a closed line (corner brackets only!)
+            r_m, g_m, b_m = px[291, 108]
+            self.assertLess(abs(b_m - r_m), 25)
+
+
 if __name__ == "__main__":
     unittest.main()

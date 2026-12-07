@@ -620,11 +620,14 @@ def _build_detection_prompt(
     return "\n".join(lines)
 
 
+OVERLAY_UNIFI_BLUE = (60, 180, 255)       # UniFi Protect sky-blue corners
+OVERLAY_UNIFI_PILL_BG = (52, 164, 242, 218)  # Semi-transparent UniFi Protect blue badge
+OVERLAY_UNIFI_CORNER_RGBA = (72, 188, 255, 232)
 OVERLAY_BOX_COLORS = {
-    "human": (255, 77, 79),          # coral red
-    "foreign_object": (245, 158, 11), # amber
-    "vehicle": (56, 189, 248),       # sky cyan
-    "animal": (74, 222, 128),        # soft green
+    "human": OVERLAY_UNIFI_BLUE,
+    "foreign_object": OVERLAY_UNIFI_BLUE,
+    "vehicle": OVERLAY_UNIFI_BLUE,
+    "animal": OVERLAY_UNIFI_BLUE,
 }
 OVERLAY_LABEL_NAMES = {
     "human": "Human",
@@ -707,6 +710,82 @@ def _normalize_detection_boxes(raw_dets, allowed_categories: set[str] | None = N
     return out
 
 
+def _draw_unifi_category_icon(draw, lbl_key: str, ix: int, iy: int, size: int) -> None:
+    """Draws a crisp minimal white vector icon inside the UniFi Protect-style blue pill."""
+    white = (255, 255, 255, 255)
+    s = max(8, int(size))
+    cx = ix + s // 2
+    lw = max(1, s // 7)
+
+    if lbl_key == "human":
+        # Head circle
+        hr = max(2, int(round(s * 0.16)))
+        hy = iy + hr + 1
+        draw.ellipse([cx - hr, hy - hr, cx + hr, hy + hr], fill=white)
+        # Torso + stride legs (UniFi Protect walking-person cue)
+        neck_y = hy + hr + 1
+        hip_y = iy + int(round(s * 0.64))
+        foot_y = iy + s - 1
+        draw.line([cx, neck_y, cx, hip_y], fill=white, width=max(2, lw + 1))
+        # Arms
+        arm_y = neck_y + max(1, int(round(s * 0.12)))
+        arm_dx = max(2, int(round(s * 0.28)))
+        draw.line([cx - arm_dx, arm_y + 1, cx, arm_y, cx + arm_dx, arm_y + 2], fill=white, width=lw)
+        # Legs
+        leg_dx = max(2, int(round(s * 0.24)))
+        draw.line([cx, hip_y, cx - leg_dx, foot_y], fill=white, width=lw)
+        draw.line([cx, hip_y, cx + leg_dx, foot_y], fill=white, width=lw)
+    elif lbl_key == "vehicle":
+        # Minimal compact car silhouette
+        top_y = iy + int(round(s * 0.22))
+        mid_y = iy + int(round(s * 0.48))
+        bot_y = iy + int(round(s * 0.76))
+        draw.polygon(
+            [(ix + 2, mid_y), (ix + max(3, s // 4), top_y), (ix + s - max(3, s // 4), top_y), (ix + s - 2, mid_y)],
+            fill=white,
+        )
+        draw.rectangle([ix + 1, mid_y, ix + s - 1, bot_y], fill=white)
+        wr = max(1, s // 7)
+        draw.ellipse([ix + 2, bot_y - wr, ix + 2 + wr * 2, bot_y + wr], fill=white)
+        draw.ellipse([ix + s - 2 - wr * 2, bot_y - wr, ix + s - 2, bot_y + wr], fill=white)
+    elif lbl_key == "animal":
+        # Minimal paw icon (main pad + 3 toes)
+        pr = max(2, int(round(s * 0.22)))
+        py = iy + int(round(s * 0.66))
+        draw.ellipse([cx - pr, py - pr, cx + pr, py + pr], fill=white)
+        tr = max(1, int(round(s * 0.12)))
+        for dx, dy in ((-int(round(s * 0.26)), -int(round(s * 0.18))), (0, -int(round(s * 0.30))), (int(round(s * 0.26)), -int(round(s * 0.18)))):
+            tx, ty = cx + dx, py + dy
+            draw.ellipse([tx - tr, ty - tr, tx + tr, ty + tr], fill=white)
+    else:
+        # Minimal package / object box outline
+        pad = max(1, s // 8)
+        draw.rectangle([ix + pad, iy + pad, ix + s - pad, iy + s - pad], outline=white, width=lw)
+        draw.line([ix + pad, iy + s // 2, ix + s - pad, iy + s // 2], fill=white, width=1)
+
+
+def _draw_unifi_corner_brackets(draw, x1: int, y1: int, x2: int, y2: int, color_rgba: tuple[int, int, int, int], stroke_w: int) -> None:
+    """Draws UniFi Protect-style L-shaped corner brackets at all 4 corners of a detection box."""
+    bw = max(1, x2 - x1)
+    bh = max(1, y2 - y1)
+    arm_x = max(8, min(34, int(round(bw * 0.24)), max(6, bw // 3)))
+    arm_y = max(8, min(34, int(round(bh * 0.24)), max(6, bh // 3)))
+    w = max(2, int(stroke_w))
+
+    # Top-left corner
+    draw.rectangle([x1, y1, x1 + arm_x, y1 + w - 1], fill=color_rgba)
+    draw.rectangle([x1, y1, x1 + w - 1, y1 + arm_y], fill=color_rgba)
+    # Top-right corner
+    draw.rectangle([x2 - arm_x, y1, x2, y1 + w - 1], fill=color_rgba)
+    draw.rectangle([x2 - w + 1, y1, x2, y1 + arm_y], fill=color_rgba)
+    # Bottom-left corner
+    draw.rectangle([x1, y2 - w + 1, x1 + arm_x, y2], fill=color_rgba)
+    draw.rectangle([x1, y2 - arm_y, x1 + w - 1, y2], fill=color_rgba)
+    # Bottom-right corner
+    draw.rectangle([x2 - arm_x, y2 - w + 1, x2, y2], fill=color_rgba)
+    draw.rectangle([x2 - w + 1, y2 - arm_y, x2, y2], fill=color_rgba)
+
+
 def render_detection_overlay_jpeg_sync(
     jpeg_bytes: bytes,
     detections: list[dict] | None,
@@ -716,8 +795,9 @@ def render_detection_overlay_jpeg_sync(
     jpeg_quality: int = 86,
 ) -> bytes:
     """
-    Draws minimal, high-contrast bounding boxes + compact label/confidence tags onto
-    an alert JPEG in RAM (returns original `jpeg_bytes` if Pillow is unavailable or no boxes apply).
+    Draws UniFi Protect-style minimal sky-blue L-shaped corner brackets and a translucent
+    blue rounded pill with crisp white icon + white label/confidence text onto an alert JPEG
+    in RAM (returns original `jpeg_bytes` if Pillow is unavailable or no boxes apply).
     """
     if not jpeg_bytes:
         return jpeg_bytes
@@ -743,15 +823,16 @@ def render_detection_overlay_jpeg_sync(
 
     try:
         with Image.open(io.BytesIO(jpeg_bytes)) as im:
-            rgb = im.convert("RGB")
-        w, h = rgb.size
+            base_rgba = im.convert("RGBA")
+        w, h = base_rgba.size
         if w < 64 or h < 64:
-            rgb.close()
+            base_rgba.close()
             return jpeg_bytes
 
-        draw = ImageDraw.Draw(rgb)
-        stroke_w = max(2, min(4, int(round(max(w, h) / 640.0 * 2.0))))
-        font_sz = max(12, min(26, int(round(h / 28.0))))
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        stroke_w = max(2, min(4, int(round(max(w, h) / 640.0 * 1.8))))
+        font_sz = max(12, min(28, int(round(h / 29.0))))
         font = None
         for fpath in getattr(config, "FONT_CANDIDATES", ()):
             try:
@@ -764,17 +845,20 @@ def render_detection_overlay_jpeg_sync(
 
         for det in boxes[:5]:
             lbl_key = str(det.get("label") or "foreign_object")
-            color = OVERLAY_BOX_COLORS.get(lbl_key, (245, 158, 11))
+            base_rgb = OVERLAY_BOX_COLORS.get(lbl_key, OVERLAY_UNIFI_BLUE)
+            corner_rgba = (base_rgb[0], base_rgb[1], base_rgb[2], OVERLAY_UNIFI_CORNER_RGBA[3])
+            pill_bg = OVERLAY_UNIFI_PILL_BG if base_rgb == OVERLAY_UNIFI_BLUE else (base_rgb[0], base_rgb[1], base_rgb[2], 218)
+
             y1_n, x1_n, y2_n, x2_n = det["box_2d"]
-            x1 = max(1, min(w - 2, int(round((x1_n / 1000.0) * w))))
-            y1 = max(1, min(h - 2, int(round((y1_n / 1000.0) * h))))
-            x2 = max(x1 + 4, min(w - 1, int(round((x2_n / 1000.0) * w))))
-            y2 = max(y1 + 4, min(h - 1, int(round((y2_n / 1000.0) * h))))
+            x1 = max(2, min(w - 6, int(round((x1_n / 1000.0) * w))))
+            y1 = max(2, min(h - 6, int(round((y1_n / 1000.0) * h))))
+            x2 = max(x1 + 12, min(w - 2, int(round((x2_n / 1000.0) * w))))
+            y2 = max(y1 + 12, min(h - 2, int(round((y2_n / 1000.0) * h))))
 
-            # Subtle dark outer border for legibility on bright concrete & night IR
-            draw.rectangle([max(0, x1 - 1), max(0, y1 - 1), min(w - 1, x2 + 1), min(h - 1, y2 + 1)], outline=(12, 14, 18), width=stroke_w + 2)
-            draw.rectangle([x1, y1, x2, y2], outline=color, width=stroke_w)
+            # 1. UniFi Protect-style L-shaped corner brackets
+            _draw_unifi_corner_brackets(draw, x1, y1, x2, y2, corner_rgba, stroke_w)
 
+            # 2. Label text (white) + compact white vector icon inside rounded translucent blue pill
             base_name = OVERLAY_LABEL_NAMES.get(lbl_key, lbl_key.title())
             conf = det.get("confidence")
             if conf is not None:
@@ -784,35 +868,55 @@ def render_detection_overlay_jpeg_sync(
             else:
                 tag_txt = base_name
 
-            pad_x = max(5, font_sz // 3)
-            pad_y = max(2, font_sz // 5)
             try:
                 tb = draw.textbbox((0, 0), tag_txt, font=font)
                 tw = tb[2] - tb[0]
                 th = tb[3] - tb[1]
+                t_off_x, t_off_y = tb[0], tb[1]
             except Exception:
                 tw = len(tag_txt) * max(6, font_sz // 2)
                 th = font_sz
+                t_off_x, t_off_y = 0, 0
 
-            pill_w = tw + pad_x * 2
-            pill_h = th + pad_y * 2
-            px1 = min(max(0, x1), max(0, w - pill_w - 1))
-            py1 = y1 - pill_h - 2
-            if py1 < 0:
-                py1 = min(y1 + stroke_w, max(0, h - pill_h - 1))
-            px2 = min(w - 1, px1 + pill_w)
-            py2 = min(h - 1, py1 + pill_h)
+            icon_sz = max(9, min(20, int(round(th * 0.95))))
+            icon_gap = max(4, font_sz // 4)
+            pad_x = max(6, font_sz // 2)
+            pad_y = max(3, font_sz // 4)
 
-            draw.rectangle([px1, py1, px2, py2], fill=(16, 18, 24), outline=color, width=1)
-            draw.text((px1 + pad_x, py1 + pad_y), tag_txt, fill=(248, 250, 252), font=font)
+            pill_w = pad_x + icon_sz + icon_gap + tw + pad_x
+            pill_h = max(th, icon_sz) + pad_y * 2
+            gap_above = max(3, stroke_w + 1)
 
+            px1 = min(max(2, x1), max(2, w - pill_w - 2))
+            py1 = y1 - pill_h - gap_above
+            if py1 < 2:
+                py1 = min(y1 + stroke_w + 2, max(2, h - pill_h - 2))
+            px2 = min(w - 2, px1 + pill_w)
+            py2 = min(h - 2, py1 + pill_h)
+            radius = max(3, min(8, pill_h // 4))
+
+            if hasattr(draw, "rounded_rectangle"):
+                draw.rounded_rectangle([px1, py1, px2, py2], radius=radius, fill=pill_bg)
+            else:
+                draw.rectangle([px1, py1, px2, py2], fill=pill_bg)
+
+            icon_x = px1 + pad_x
+            icon_y = py1 + (pill_h - icon_sz) // 2
+            _draw_unifi_category_icon(draw, lbl_key, icon_x, icon_y, icon_sz)
+
+            text_x = icon_x + icon_sz + icon_gap - t_off_x
+            text_y = py1 + (pill_h - th) // 2 - t_off_y
+            draw.text((text_x, text_y), tag_txt, fill=(255, 255, 255, 255), font=font)
+
+        composited = Image.alpha_composite(base_rgba, overlay).convert("RGB")
+        base_rgba.close()
+        overlay.close()
         out_buf = io.BytesIO()
-        rgb.save(out_buf, format="JPEG", quality=jpeg_quality, optimize=True)
-        rgb.close()
+        composited.save(out_buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        composited.close()
         return out_buf.getvalue()
     except Exception:
         return jpeg_bytes
-
 
 def parse_vision_detection_json(raw_text: str) -> dict:
     """Safely parses Gemma 4 Vision JSON detection output into a normalized dict."""
