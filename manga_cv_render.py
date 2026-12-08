@@ -1493,7 +1493,7 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         # to pure white while shielding colored artwork, large dark art blobs, AND (for Pass A5
         # radial flash bubbles) any border-touching radiating flash spokes!
         safe_tx1, safe_ty1, safe_tx2, safe_ty2 = x1, y1, x2, y2
-        if p75_g >= 245.0 and white_bg_ratio >= 0.52:
+        if p75_g >= (235.0 if is_flash_open else 245.0) and white_bg_ratio >= (0.42 if is_flash_open else 0.52):
             pad_w = 2 if is_flash_open else 4
             ex1, ey1 = max(0, x1 - pad_w), max(0, y1 - pad_w)
             ex2, ey2 = min(width, x2 + pad_w), min(height, y2 + pad_w)
@@ -1562,7 +1562,22 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             is_hi_e = max(width, height) > 1400
             k_e = _CV2_K7 if is_hi_e else _CV2_K5
 
-            if is_halo_whisper:
+            did_direct_dark_fill = False
+            if is_halo_whisper and is_very_dark_bg and p50_e < 110.0:
+                # v35: Pitch-black cloud/aura bubble — erase ALL white text, halos, furigana & `!!!` cleanly
+                wp_dk = in_sub & (sub_g >= 145) & (sub_ch <= 38)
+                e_dil = cv2.dilate(np.where(wp_dk, np.uint8(255), np.uint8(0)), _CV2_K5, iterations=1)
+                erase_bool = (_fill_mask_holes_cv2(e_dil) > 0) & in_sub
+                if np.any(erase_bool):
+                    dark_bg_m = in_sub & (~erase_bool) & (sub_g <= 90)
+                    if int(np.count_nonzero(dark_bg_m)) >= 16:
+                        med_dk = np.median(sub_bgr[dark_bg_m], axis=0)
+                        fill_dk = (int(med_dk[0]), int(med_dk[1]), int(med_dk[2]))
+                    else:
+                        fill_dk = (12, 12, 12)
+                    sub_bgr[erase_bool] = fill_dk
+                    did_direct_dark_fill = True
+            elif is_halo_whisper:
                 # v28: Adaptive chroma-safe white-halo stroke-only erasure for Pass A5b whispers
                 # (keeps colored polka dots, hair, and panel borders 100% untouched!)
                 w_thr_e = 165.0 if is_very_dark_bg else min(215.0, max(175.0, p50_e + 28.0))
@@ -1600,7 +1615,7 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                 erase_u8 = cv2.morphologyEx(erase_u8, cv2.MORPH_CLOSE, _CV2_K5)
                 erase_bool = erase_u8 > 0
 
-            if np.any(erase_bool):
+            if np.any(erase_bool) and not did_direct_dark_fill:
                 inp_m = np.where(erase_bool, np.uint8(255), np.uint8(0))
                 inp_scale = min(0.5, 420.0 / float(max(ebw, ebh)))
                 if ebw >= 40 and ebh >= 40 and inp_scale < 1.0:

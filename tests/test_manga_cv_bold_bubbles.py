@@ -237,5 +237,52 @@ class MangaCvCase3RimShieldAndSplitLobeTests(unittest.TestCase):
         self.assertLess(int(cv2.cvtColor(out_bgr[770:790, 24:38], cv2.COLOR_BGR2GRAY).min()), 70)
 
 
+class MangaCvV35DarkAuraAndSparkleTests(unittest.TestCase):
+    def test_version_at_least_v35(self):
+        ver_num = int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v"))
+        self.assertGreaterEqual(ver_num, 35)
+
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_detects_and_cleans_bw_dark_aura_white_halo_bubble_completely(self):
+        # 668x1024 B&W manga page with 1 standard white bubble + 1 solid black cloud aura bubble
+        # containing crisp white-outlined dark text strokes + pure white exclamation strokes.
+        vis_bgr = np.full((1024, 668, 3), 230, dtype=np.uint8)
+        # Standard white oval on top-left so has_classic_bubble=True
+        cv2.ellipse(vis_bgr, (140, 180), (70, 95), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(vis_bgr, (140, 180), (70, 95), 0, 0, 360, (15, 15, 15), 3)
+        for gy in range(115, 245, 20):
+            cv2.rectangle(vis_bgr, (115, gy), (132, gy + 11), (15, 15, 15), -1)
+            cv2.rectangle(vis_bgr, (148, gy), (165, gy + 11), (15, 15, 15), -1)
+
+        # Solid black cloud aura bubble on top-right (pitch-black interior `0` + white-halo dark glyphs)
+        cv2.ellipse(vis_bgr, (530, 150), (75, 105), 0, 0, 360, (5, 5, 5), -1)
+        for col_x in (495, 530, 560):
+            for gy in range(80, 205, 22):
+                cv2.rectangle(vis_bgr, (col_x - 8, gy - 6), (col_x + 8, gy + 10), (250, 250, 250), -1)
+                cv2.rectangle(vis_bgr, (col_x - 4, gy - 2), (col_x + 4, gy + 6), (12, 12, 12), -1)
+        # Pure-white `!!!` mark at bottom of black cloud
+        cv2.rectangle(vis_bgr, (515, 212), (521, 232), (252, 252, 252), -1)
+        cv2.rectangle(vis_bgr, (528, 212), (534, 232), (252, 252, 252), -1)
+
+        ok, enc = cv2.imencode(".jpg", vis_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
+        self.assertTrue(ok)
+        _, detected = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), 1280, 90)
+        dark_halo = [d for d in detected if d.get("is_halo_whisper") and d["bbox_norm"][1] > 500]
+        self.assertEqual(len(dark_halo), 1)
+
+        # Rendering erases 100% of white halos & white `!!!` inside the black cloud
+        img_bgr = cv2.imdecode(np.frombuffer(enc.tobytes(), dtype=np.uint8), cv2.IMREAD_COLOR)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, dark_halo[0], "พลังเวทลดลง"
+        )
+        self.assertEqual(len(slots), 1)
+        # Foreground text must be crisp white on dark cloud
+        self.assertEqual(slots[0][4], (252, 252, 252))
+        # Old white kanji halos inside (y=80..205, x=495..565) are cleanly erased to dark cloud (<60)
+        cleaned_patch = cv2.cvtColor(img_bgr[90:200, 495:565], cv2.COLOR_BGR2GRAY)
+        self.assertLess(float(np.percentile(cleaned_patch, 95)), 60.0)
+
+
 if __name__ == "__main__":
     unittest.main()

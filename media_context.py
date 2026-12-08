@@ -1066,6 +1066,7 @@ async def fetch_x_thread_continuation_after_part_async(
     existing_dedup_keys: set[str] | None = None,
     max_extra_parts: int = 6,
     max_extra_images: int = 24,
+    root_tweet_id: str = "",
 ) -> tuple[list[tuple[bytes, str, str]], list[str]]:
     """
     Fetches ONLY the remaining X/Twitter thread parts after `tail_tweet_id` (e.g. Parts 7..12)
@@ -1086,7 +1087,7 @@ async def fetch_x_thread_continuation_after_part_async(
     thread_pool = await _fetch_x_thread_candidates_from_fxembed_v2(
         anchor["id"], author_handle, include_profile_scan=False
     )
-    root_conv_id = anchor.get("conversation_id") or anchor["id"]
+    root_conv_id = anchor.get("conversation_id") or str(root_tweet_id or "").strip() or anchor["id"]
     if author_handle and not _find_next_x_thread_children(
         thread_pool, anchor, visited_ids, author_handle, root_conv_id
     ):
@@ -2257,7 +2258,7 @@ async def _extract_multi_images_single_vision_batch(
             " - If the franchise or character names are not 100% certain from the visuals or caption, write 'Unknown / Unconfirmed Series' "
             "and describe the characters strictly by appearance rather than guessing.\n"
             " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script from metadata (NEVER translate or transliterate artist/author names into Thai).\n"
-            " - [Canonical Character Names & Terms]: Record all Japanese character names (using official character readings / standard Japanese surname kanji readings / visible furigana — NEVER literal verb readings) and specific anime/manga terms "
+            " - [Canonical Character Names & Terms]: Record all Japanese character names (whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS use the printed furigana pronunciation — NEVER translate Kanji names literally or guess a conflicting reading) and specific anime/manga terms "
             "in canonical `Japanese / Romaji / accurate Japanese-phonetic Thai` form (e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`; NEVER translate proper names literally). (Thai phonetic rule: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว — and つ [tsu] as สึ/ซึ.)\n"
             "2. [Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX (Right-to-Left, Top-to-Bottom)]:\n"
             " - For each page (Page 1, Page 2, ...), state the exact panel count and summarize only what is literally drawn inside the frame "

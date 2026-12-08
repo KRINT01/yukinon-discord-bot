@@ -175,6 +175,56 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 34)
 
 
+    def test_v17_27_batch_model_chain_uncapped_zero_recovery_and_degraded_glossary_filter(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 27))
+
+        # 1) `_discover_manga_batch_models` includes healthy Flash preview/code models & puts 26B before 31B
+        with (
+            patch.object(mt, "GEMINI_API_KEY", "test-key"),
+            patch.object(mt, "GEMINI_PREVIEW_MODEL", "gemini-3-flash-preview"),
+            patch.object(mt, "GEMINI_CODE_FLASH_MODEL", "gemini-3.6-flash"),
+            patch.object(mt, "_fetch_google_ai_studio_model_names", return_value=[]),
+        ):
+            chain = asyncio.run(mt._discover_manga_batch_models())
+        names = [m[0] for m in chain]
+        self.assertIn("gemini-3-flash-preview", names)
+        self.assertIn("gemini-3.6-flash", names)
+        self.assertLess(names.index("gemini-3-flash-preview"), names.index("gemma-4-26b-a4b-it"))
+        self.assertLess(names.index("gemma-4-26b-a4b-it"), names.index("gemma-4-31b-it"))
+
+        # 2) Uncapped zero-bubble recovery rescues ALL 5/5 pages (including 1-bubble pages!)
+        recovered_calls = []
+
+        async def _fake_single_page(src, fn, lang, series_context_hint="", req_id=""):
+            recovered_calls.append(fn)
+            return [{"bubble_id": 1, "translated_text": f"ok-{fn}"}], f"sum-{fn}", [{"bubble_id": 1}]
+
+        pages_5 = [(f"/tmp/p{i}.bin", f"p{i}.jpg") for i in range(1, 6)]
+        empty_res = [([], "") for _ in range(5)]
+        cv_5 = [[{"bubble_id": 1, "glyph_count": 8}] for _ in range(5)]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_single_page):
+            new_res, _ = asyncio.run(
+                mt._recover_omitted_pages_async(pages_5, empty_res, cv_5, "Thai", req_id="req-z5", max_pages_to_recover=4)
+            )
+        self.assertEqual(len(recovered_calls), 5)
+        self.assertTrue(all(len(b) == 1 for b, _ in new_res))
+
+        # 3) Degraded Nemotron fallback pages do NOT poison the cross-chapter carryover glossary
+        good_page = ([{"speaker_or_note": "Girl", "source_text": "明乃ちゃん", "translated_text": "อาเกโนะจัง"}], "ฉากดี")
+        bad_page = ([{"speaker_or_note": "Boy", "source_text": "魂ちゃん", "translated_text": "วิญญาณจัง"}], "ฉากเพี้ยน")
+        hint = mt._build_cross_batch_manga_carryover_hint(
+            [good_page, bad_page], "Thai", degraded_flags=[False, True]
+        )
+        self.assertIn("อาเกโนะ", hint)
+        self.assertNotIn("วิญญาณ", hint)
+
+        # 4) Generic shortened-nickname rule present in prompt without hardcoded manga names
+        rule_th = mt._build_english_preservation_prompt_rule("Thai")
+        self.assertIn("NICKNAME", rule_th)
+        self.assertNotIn("โคโคโระ", rule_th)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

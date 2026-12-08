@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v34"
+MANGA_CV_RENDER_VERSION = "v35"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1084,7 +1084,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
         else np.zeros((vh, vw), dtype=np.uint8)
     )
 
-    white_px = (vis_gray >= 232) & (vis_chroma <= 22)
+    white_px = (vis_gray >= 216) & (vis_chroma <= 24)
     col_art_px = (vis_chroma >= 28)
     dark_ink = (vis_gray <= 135) & (vis_chroma <= 26)
     white_near = cv2.dilate(white_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
@@ -1097,9 +1097,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
         return []
 
     g_scale = vh / 1024.0
-    max_gw = int(round(32 * g_scale))
-    max_gh = int(round(34 * g_scale))
-    max_ga = int(round(460 * g_scale * g_scale))
+    max_gw = int(round(36 * g_scale))
+    max_gh = int(round(38 * g_scale))
+    max_ga = int(round(520 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
     for k in range(1, n_cc):
@@ -1129,14 +1129,15 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
     # Barrier mask of solid black panel borders so clusters never bridge across neighboring panels
     panel_dark = np.where((vis_gray <= 85) & (vis_chroma <= 25), np.uint8(255), np.uint8(0))
+    solid_dark = cv2.dilate(cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((12, 12), np.uint8)), _CV2_K3, iterations=1)
     p_h = cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8))
     p_v = cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8))
-    p_borders = cv2.dilate(p_h | p_v, _CV2_K3, iterations=1)
-    del panel_dark, p_h, p_v
+    p_borders = cv2.dilate((p_h | p_v) & cv2.bitwise_not(solid_dark), _CV2_K3, iterations=1)
+    del panel_dark, solid_dark, p_h, p_v
 
     k_grp = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
-        (max(19, int(vw * 0.028)) | 1, max(17, int(vh * 0.022)) | 1),
+        (max(23, int(vw * 0.036)) | 1, max(21, int(vh * 0.026)) | 1),
     )
     grp = cv2.dilate(glyph_mask, k_grp, iterations=1)
     grp[p_borders > 0] = 0
@@ -1172,19 +1173,19 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
         sg = vis_gray[ty1:ty2, tx1:tx2]
         sc_ = vis_chroma[ty1:ty2, tx1:tx2]
-        w_cnt = int(np.count_nonzero((sg >= 225) & (sc_ <= 24)))
+        w_cnt = int(np.count_nonzero((sg >= 216) & (sc_ <= 24)))
         non_ink_cnt = max(1, int(np.count_nonzero(sg >= 150)))
         w_box = float(w_cnt) / float(max(1, sg.size))
         w_bg = float(w_cnt) / float(non_ink_cnt)
         c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
         gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
-        if w_box < 0.55 or w_bg < 0.80 or c_box > 0.08 or gly_fill < 0.038:
+        if w_box < 0.48 or w_bg < 0.60 or c_box > 0.08 or gly_fill < 0.038:
             continue
-        # v30: Solid black printed-ink purity guard (rejects light-gray hollow SFX like `ドタ` [0.25],
-        # while keeping 100% of crisp black flash-bubble dialogue [>= 0.55] across all resolutions!)
+        # v30/v35: Solid black printed-ink purity guard (rejects light-gray hollow SFX like `ドタ` [0.25],
+        # while keeping 100% of crisp black flash & soft-sparkle dialogue [>= 0.50] across all resolutions!)
         dk135_cnt = int(np.count_nonzero((sg <= 135) & (sc_ <= 26)))
         dk65_cnt = int(np.count_nonzero((sg <= 65) & (sc_ <= 26)))
-        if (dk65_cnt / float(max(1, dk135_cnt))) < 0.42:
+        if (dk65_cnt / float(max(1, dk135_cnt))) < 0.45:
             continue
 
         ms_w = max(8, min(96, tw // 2))
@@ -1248,10 +1249,11 @@ def _detect_uncovered_white_halo_whispers_cv2(
 
     # Panel border barrier so whisper clusters never cross black panel frames
     p_dk = np.where((vis_gray <= 85) & (vis_chroma <= 25), np.uint8(255), np.uint8(0))
+    solid_dark_b = cv2.dilate(cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((12, 12), np.uint8)), _CV2_K3, iterations=1)
     p_h = cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8))
     p_v = cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8))
-    p_bar = cv2.dilate(p_h | p_v, _CV2_K3, iterations=1)
-    del p_dk, p_h, p_v
+    p_bar = cv2.dilate((p_h | p_v) & cv2.bitwise_not(solid_dark_b), _CV2_K3, iterations=1)
+    del p_dk, solid_dark_b, p_h, p_v
 
     loc_bg = cv2.medianBlur(vis_gray, 21)
     halo_px = (
@@ -1262,7 +1264,10 @@ def _detect_uncovered_white_halo_whispers_cv2(
     dk_px = (
         (vis_gray <= 125)
         & (vis_chroma <= 34)
-        & (vis_gray.astype(np.int16) <= loc_bg.astype(np.int16) - 6)
+        & (
+            (vis_gray.astype(np.int16) <= loc_bg.astype(np.int16) - 6)
+            | ((loc_bg <= 40) & (vis_gray <= 65))
+        )
     )
     if not np.any(halo_px) or not np.any(dk_px):
         return []
@@ -1306,7 +1311,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
     if not np.any(gly_m):
         return []
 
-    k_grp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17, 25))
+    k_grp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17 if is_color else 21, 25))
     grp = cv2.dilate(gly_m, k_grp, iterations=1)
     grp[p_bar > 0] = 0
     grp[cov_vis > 0] = 0

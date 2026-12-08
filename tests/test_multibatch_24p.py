@@ -237,5 +237,67 @@ class MangaAckMessageTests(unittest.TestCase):
         self.assertIn("Extended X (Twitter) Thread Continuation", extra_meta[0])
 
 
+    def test_root_tweet_id_fallback_and_accounted_bids_alignment_when_batch1_fails(self):
+        # 1) Root tweet ID extracted from [Part 1/6 — ...] is used as conversation_id fallback on Part 6!
+        meta_6p = [
+            "=== Embedded X (Twitter) Post Metadata & Caption ===\n"
+            "Platform: X (Twitter) Multi-Part Thread (6 Connected Parts) | Root URL: https://x.com/artist/status/9001\n"
+            "[Part 1/6 — https://x.com/artist/status/9001 (4 photo(s))]\nCaption: 1/11\n"
+            "[Part 6/6 — https://x.com/artist/status/9006 (4 photo(s))]\nCaption: 6/11"
+        ]
+        self.assertEqual(mt._extract_root_tweet_id_from_embed_meta(meta_6p), "9001")
+
+        # Anchor Part 6 omits `conversation_id`, Part 7 has `conversation_id="9001"` (not "9006")
+        fake_tweets = {
+            "9006": {"id": "9006", "conversation_id": "", "author_name": "Art", "author_handle": "artist", "text": "6/11", "url": "https://x.com/artist/status/9006", "created_timestamp": 106, "replying_to": "artist", "replying_to_status": "9005", "photos": ["https://pbs.twimg.com/media/OLD6.jpg"]},
+            "9007": {"id": "9007", "conversation_id": "9001", "author_name": "Art", "author_handle": "artist", "text": "", "url": "https://x.com/artist/status/9007", "created_timestamp": 107, "replying_to": "artist", "replying_to_status": "", "photos": ["https://pbs.twimg.com/media/NEW7.jpg"]},
+        }
+
+        async def _fake_single(sn, t_id):
+            return fake_tweets.get(t_id)
+
+        async def _fake_pool(t_id, author, include_profile_scan=False):
+            return [fake_tweets["9007"]]
+
+        async def _fake_dl(u, referer=""):
+            return b"JPEGDATA", u.rsplit("/", 1)[-1]
+
+        with (
+            patch.object(mc, "_fetch_single_x_tweet_normalized", side_effect=_fake_single),
+            patch.object(mc, "_fetch_x_thread_candidates_from_fxembed_v2", side_effect=_fake_pool),
+            patch.object(mc, "_download_remote_image_safe", side_effect=_fake_dl),
+        ):
+            extra_imgs, _ = asyncio.run(
+                mc.fetch_x_thread_continuation_after_part_async(
+                    "artist", "9006", existing_dedup_keys={"twimg:OLD6"}, max_extra_parts=6, max_extra_images=24, root_tweet_id="9001"
+                )
+            )
+        self.assertEqual(len(extra_imgs), 1)
+        self.assertEqual(extra_imgs[0][1], "NEW7.jpg")
+
+        # 2) If Sub-Batch 1 fails (0 bubbles, no accounted bids) and Sub-Batch 2 succeeds,
+        # `_LAST_BATCH_ACCOUNTED_BIDS[req_id]` MUST align Sub-Batch 2 at indices 5..9 (NOT 0..4)!
+        call_n = {"n": 0}
+
+        async def _fake_sub(pages_in, lang, series_context_hint="", req_id="", progress_cb=None, batch_label=""):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                return [([], "") for _ in pages_in], [[{"bubble_id": 1}] for _ in pages_in], True
+            mt._LAST_BATCH_ACCOUNTED_BIDS[req_id] = [{1, 2} for _ in pages_in]
+            return [([{"bubble_id": 1, "translated_text": "โอเค"}], "s") for _ in pages_in], [[{"bubble_id": 1}] for _ in pages_in], False
+
+        pages_10 = [(f"/tmp/p{i}.bin", f"p{i}.jpg") for i in range(1, 11)]
+        with (
+            patch.object(mt, "_extract_and_translate_manga_single_batch", side_effect=_fake_sub),
+            patch.object(mt, "release_unused_memory", return_value=(100.0, 100.0)),
+        ):
+            asyncio.run(mt.extract_and_translate_manga_pages_batch(pages_10, "Thai", req_id="mb-align"))
+        acc = mt._LAST_BATCH_ACCOUNTED_BIDS.pop("mb-align", [])
+        mt._LAST_BATCH_DEGRADED_PAGES.pop("mb-align", None)
+        self.assertEqual(len(acc), 10)
+        self.assertEqual(acc[:5], [set(), set(), set(), set(), set()])
+        self.assertEqual(acc[5:], [{1, 2}] * 5)
+
+
 if __name__ == "__main__":
     unittest.main()
