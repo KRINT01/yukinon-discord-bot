@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v33"
+MANGA_CV_RENDER_VERSION = "v34"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -564,6 +564,9 @@ def _extract_and_filter_white_components_cv2(
                 if is_thought_cloud_cand:
                     enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
                     if not (enc_ratio >= 0.88 and glyph_count >= 5 and max_ink_span_v <= 30 and gly_per_k >= 6.0):
+                        continue
+                if is_secondary_pass and not is_pastel_pass:
+                    if rect_fill < 0.70 or glyph_count < 8 or max_ink_span_v > 40:
                         continue
                 min_glyphs = 1 if is_compact_excl_oval else (2 if is_bold_display_oval else (6 if (rect_fill < 0.62 or solidity < 0.86) else 3))
                 if glyph_count < min_glyphs:
@@ -1213,6 +1216,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
     vis_chroma: "np.ndarray",
     already_covered: "np.ndarray",
     existing_detected: list[dict],
+    is_color: bool = True,
 ) -> list[dict]:
     """
     Pass A5b (v28 — Uncovered White-Halo Outlined Whisper & Caption Recovery):
@@ -1317,7 +1321,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
         sub_g = gly_m[gy1 : gy1 + gh, gx1 : gx1 + gw] & ((gl[gy1 : gy1 + gh, gx1 : gx1 + gw] == k).astype(np.uint8) * 255)
         n_sg, _, st_sg, _ = cv2.connectedComponentsWithStats(sub_g, connectivity=8)
         ng = n_sg - 1
-        if ng < 3:
+        if ng < (3 if is_color else 8):
             continue
         big_g = sum(1 for j in range(1, n_sg) if int(st_sg[j, cv2.CC_STAT_AREA]) >= 10)
         if big_g < 2:
@@ -1347,6 +1351,10 @@ def _detect_uncovered_white_halo_whispers_cv2(
             avg_w = sum(g[2] for g in cl_pts) / float(len(cl_pts))
             avg_c = sum(g[3] for g in cl_pts) / float(len(cl_pts))
             if avg_w < 0.50 or avg_c > 0.28:
+                continue
+        if not is_color:
+            mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
+            if mean_loc_bg > 95.0:
                 continue
 
         raw_clusters.append({"x1": tx1, "y1": ty1, "x2": tx2, "y2": ty2, "ng": int(ng)})
@@ -2376,6 +2384,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                 vis_chroma,
                 already_covered,
                 detected,
+                is_color=page_is_color,
             )
         )
     elif not page_is_color:
@@ -2396,6 +2405,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                     vis_chroma,
                     already_covered,
                     detected,
+                    is_color=page_is_color,
                 )
             )
         else:

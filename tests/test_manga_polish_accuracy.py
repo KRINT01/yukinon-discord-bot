@@ -141,6 +141,40 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(b_m[0], "แปลแล้ว")
 
 
+    def test_furigana_rule_badge_number_echo_guard_and_sequential_shift_detector(self):
+        rule_th = mt._build_english_preservation_prompt_rule("Thai")
+        rule_en = mt._build_english_preservation_prompt_rule("English")
+        self.assertIn("FURIGANA", rule_th)
+        self.assertIn("ฟูริคานะ", rule_th)
+        self.assertIn("FURIGANA", rule_en)
+        self.assertNotIn("โคโคโระ", rule_th)
+        self.assertNotIn("Soul", rule_en)
+
+        # Bare badge-number echoes (e.g. OpenRouter Nemotron reading badge '3', '6', '10') are rejected!
+        raw_bubs = [
+            {"id": 1, "bubble_id": 1, "should_translate": True, "speaker_or_note": "Girl", "source_text": "魔力が落ちて", "translated_text": "พลังเวทลดลง"},
+            {"id": 3, "bubble_id": 3, "should_translate": True, "speaker_or_note": "Girl", "source_text": "3", "translated_text": "3"},
+            {"id": 6, "bubble_id": 6, "should_translate": True, "speaker_or_note": "Girl", "source_text": "6", "translated_text": "6"},
+        ]
+        cleaned = mt._normalize_and_validate_bubbles(raw_bubs, target_lang_name="Thai")
+        self.assertEqual(len(cleaned), 1)
+        self.assertEqual(cleaned[0]["bubble_id"], 1)
+
+        # Sequential shift detector catches 1..6 returned out of 12 CV bubbles when trailing badges have >=6 glyphs
+        page_cv = [{"bubble_id": i, "glyph_count": 12} for i in range(1, 13)]
+        shifted_bubs = [{"bubble_id": i, "translated_text": f"line {i}"} for i in range(1, 7)]
+        is_sh, missing = mt._detect_sequential_badge_shift(shifted_bubs, page_cv)
+        self.assertTrue(is_sh)
+        self.assertEqual(missing, [7, 8, 9, 10, 11, 12])
+
+        # Properly accounted false positives (via `should_translate: false`) do NOT trigger false shift
+        is_sh2, _ = mt._detect_sequential_badge_shift(shifted_bubs, page_cv, accounted_bids=set(range(1, 13)))
+        self.assertFalse(is_sh2)
+
+        import manga_cv_detect as mcd
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 34)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

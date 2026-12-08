@@ -50,10 +50,10 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.25"
+MANGA_TRANSLATOR_VERSION = "v17.26"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
-MAX_MANGA_VISION_BATCH_PAGES = 12  # Max pages per single Vision API call (<=12p stays 1 batch: 0 overhead)
-MAX_MANGA_BATCH_PAGES = 24  # Total pages supported across 20-image X posts & multi-part threads (auto multi-batched)
+MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
+MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
 # Dynamic parallel hedge tuned to avoid premature duplicate Vision quota burn on normal 15-19s 2-4p batches
 MANGA_BATCH_HEDGE_DELAY_SMALL_SEC = 22.0
 MANGA_BATCH_HEDGE_DELAY_LARGE_SEC = 32.0
@@ -635,6 +635,48 @@ def _dedupe_hallucinated_page_bubbles(
     return cleaned_results
 
 
+_LAST_BATCH_ACCOUNTED_BIDS: dict[str, list[set[int]]] = {}
+
+
+def _detect_sequential_badge_shift(
+    raw_bubbles_or_cleaned: list[dict],
+    page_cv: list[dict],
+    accounted_bids: set[int] | None = None,
+) -> tuple[bool, list[int]]:
+    """
+    Detects when a multi-page Vision call fell into sequential `1..M` numbering (`M < K`)
+    because of false-positive CV badges, leaving trailing high-glyph CV badges `M+1..K`
+    unaccounted for (causing every bubble after the first false positive to shift by 1-3 slots).
+    Returns `(is_shifted, missing_badge_ids)`.
+    """
+    if len(page_cv) < 4:
+        return False, []
+    translated_bids = sorted({
+        int(b["bubble_id"])
+        for b in raw_bubbles_or_cleaned
+        if isinstance(b, dict) and b.get("bubble_id") is not None
+    })
+    m = len(translated_bids)
+    if m < 3 or m >= len(page_cv):
+        return False, []
+    if translated_bids != list(range(1, m + 1)):
+        return False, []
+    acc = set(accounted_bids) if accounted_bids is not None else set(translated_bids)
+    unaccounted_trailing = [
+        int(c["bubble_id"])
+        for c in page_cv
+        if int(c["bubble_id"]) > m
+        and int(c["bubble_id"]) not in acc
+        and int(c.get("glyph_count") or 0) >= 6
+        and not c.get("is_ui_banner")
+        and not c.get("is_pastel_label")
+    ]
+    if unaccounted_trailing:
+        all_missing = [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc]
+        return True, all_missing
+    return False, []
+
+
 async def _recover_omitted_pages_async(
     pages_input: list[tuple[bytes | str, str]],
     batch_results: list[tuple[list[dict], str]],
@@ -642,19 +684,22 @@ async def _recover_omitted_pages_async(
     target_lang_name: str,
     series_context_hint: str = "",
     req_id: str = "",
-    max_pages_to_recover: int = 2,
+    max_pages_to_recover: int = 4,
+    accounted_bids_per_page: list[set[int]] | None = None,
 ) -> tuple[list[tuple[list[dict], str]], list[list[dict]]]:
     """
-    Automatic safeguard for multi-page batches: if a page had >=2 CV bubbles and Gemini
-    omitted >=50% of them OR skipped a high-confidence rectangular narration box (`rect_fill >= 0.90`),
-    re-runs ONLY that single page (up to `max_pages_to_recover` pages, ~2-3s each) so white
-    caption boxes (e.g. Page 1 narration or Pass A4b gapped boxes) are never silently lost!
+    Automatic safeguard for multi-page batches: re-runs single-page 1280px extraction when a page:
+      1) Omitted >= 50% of CV bubbles, OR
+      2) Skipped a high-confidence rectangular narration box (`rect_fill >= 0.90`), OR
+      3) Exhibited a sequential `1..M` badge-shift leaving trailing high-glyph badges unaccounted.
     """
     num_pages = len(pages_input)
+    stored_acc = _LAST_BATCH_ACCOUNTED_BIDS.pop(req_id, None) if req_id else None
+    eff_acc_per_page = accounted_bids_per_page if accounted_bids_per_page is not None else stored_acc
     if num_pages <= 1:
         return batch_results, cv_bubbles_per_page
 
-    suspect_indices: list[tuple[int, list[int]]] = []
+    suspect_indices: list[tuple[int, list[int], str]] = []
     for p_idx in range(num_pages):
         page_cv = cv_bubbles_per_page[p_idx] if p_idx < len(cv_bubbles_per_page) else []
         if not page_cv:
@@ -663,8 +708,11 @@ async def _recover_omitted_pages_async(
         returned_bids = {
             int(b["bubble_id"]) for b in bubbles if b.get("bubble_id") is not None
         }
-        # Exclude character-sheet UI banners / pastel labels / white-paper clusters so intentionally-preserved
-        # English labels (e.g. `Character Profile`, `170cm`, `HP 100`) never trigger unnecessary retries!
+        acc_bids = (
+            eff_acc_per_page[p_idx]
+            if (eff_acc_per_page and p_idx < len(eff_acc_per_page))
+            else returned_bids
+        )
         missing_rect_boxes = [
             int(c["bubble_id"])
             for c in page_cv
@@ -674,23 +722,25 @@ async def _recover_omitted_pages_async(
             and (not c.get("is_pastel_label"))
             and (not c.get("is_outlined_text"))
             and float(c.get("rect_fill") or 0.0) >= 0.90
-            and int(c["bubble_id"]) not in returned_bids
+            and int(c["bubble_id"]) not in acc_bids
         ]
         severe_drop = (len(page_cv) >= 2 and len(bubbles) < max(2, int(len(page_cv) * 0.55)))
-        if missing_rect_boxes or severe_drop:
-            missing_all = [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in returned_bids]
-            suspect_indices.append((p_idx, missing_all))
+        is_shifted, shift_missing = _detect_sequential_badge_shift(bubbles, page_cv, acc_bids)
+        if is_shifted or missing_rect_boxes or severe_drop:
+            missing_all = shift_missing or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
+            reason_tag = "sequential_shift" if is_shifted else ("missing_rect" if missing_rect_boxes else "severe_drop")
+            suspect_indices.append((p_idx, missing_all, reason_tag))
 
     if not suspect_indices:
         return batch_results, cv_bubbles_per_page
 
     recovered_pages = 0
-    for p_idx, missing_ids in suspect_indices[:max_pages_to_recover]:
+    for p_idx, missing_ids, reason_tag in suspect_indices[:max_pages_to_recover]:
         page_src, fname = pages_input[p_idx]
         old_bubbles, old_summary = batch_results[p_idx]
         api_log(
             f"MangaPageRecover [req={req_id}] -> Page {p_idx + 1}/{num_pages} ({fname}) "
-            f"returned {len(old_bubbles)}/{len(cv_bubbles_per_page[p_idx])} bubbles (omitted={missing_ids}); re-translating single page"
+            f"reason={reason_tag} ({len(old_bubbles)}/{len(cv_bubbles_per_page[p_idx])} bubbles, omitted={missing_ids}); re-translating single page"
         )
         try:
             new_bubbles, new_summary, new_cv = await extract_and_translate_manga_bubbles(
@@ -700,7 +750,7 @@ async def _recover_omitted_pages_async(
                 series_context_hint=series_context_hint,
                 req_id=f"{req_id}-p{p_idx + 1}",
             )
-            if len(new_bubbles) > len(old_bubbles):
+            if len(new_bubbles) > len(old_bubbles) or (reason_tag == "sequential_shift" and len(new_bubbles) >= len(old_bubbles)):
                 _release_cv_page_masks(cv_bubbles_per_page[p_idx])
                 cv_bubbles_per_page[p_idx] = new_cv
                 batch_results[p_idx] = (new_bubbles, new_summary or old_summary)
@@ -717,7 +767,6 @@ async def _recover_omitted_pages_async(
     if recovered_pages:
         api_log(f"MangaPageRecover [req={req_id}] -> recovered {recovered_pages} page(s) cleanly")
     return batch_results, cv_bubbles_per_page
-
 
 def _unwrap_polish_text_value(val, depth: int = 0) -> str:
     """
@@ -1266,7 +1315,8 @@ async def _polish_single_chunk_gemma_async(
 
     if target_lang_name.lower() == "thai":
         lang_guidance = (
-            "- แปลและเกลาทุกช่องให้เป็นภาษาไทยธรรมชาติ ลื่นไหล สะกดถูกต้อง 100% (ไม่มีคำสะกดผิด ไม่มีสระ/วรรณยุกต์สลับตำแหน่ง)\n"
+            "- แปลและเกลาทุกช่องให้เป็นภาษาไทยธรรมชาติ ลื่นไหล สะกดถูกต้อง 100% (ไม่มีคำสะกดผิด ไม่มีสระ/วรรณยุกต์สลับตำแหน่ง และห้ามตัดพยางค์สำคัญของคำไทยขาด)\n"
+            "- ยึดเสียงอ่านฟูริคานะของชื่อตัวละครจาก `draft` เป็นหลัก (`<คันจิ>(<ฟูริคานะ>)` -> `<ชื่อภาษาไทยตามเสียงฟูริคานะ>`) ห้ามแปลความหมายคันจิของชื่อตัวละครเป็นคำสามัญหรือคำภาษาอังกฤษเด็ดขาด\n"
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
@@ -1327,41 +1377,42 @@ async def _polish_single_chunk_gemma_async(
     # Tier 2: Text-only Gemini Flash-Lite (LOW thinking) — faster and far stronger on Japanese Kanji
     # nuance & Thai verb mood than quantized anti-thinking Cloudflare Gemma when AI Studio Gemma 503s.
     if GEMINI_API_KEY:
-        t_fb = time.monotonic()
-        fb_payload = {
-            "systemInstruction": {"parts": [{"text": system_rules}]},
-            "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 8192,
-                "responseMimeType": "application/json",
-                "thinkingConfig": {"thinkingLevel": "LOW"},
-            },
-        }
-        try:
-            data = await call_gemini_generate_content_self_healing(
-                fb_payload,
-                timeout_sec=18,
-                purpose=f"MangaPolishFL[{chunk_tag}]",
-                max_models=2,
-                max_wall_sec=24.0,
-                preferred_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
-            )
-            if data:
-                r_parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                raw_out_fl = "".join(
-                    p.get("text", "") for p in r_parts
-                    if p.get("text") and not p.get("thought", False)
-                ).strip()
-                s_m, b_m = _parse_polish_json_response(raw_out_fl)
-                if len(b_m) >= min_accept:
-                    return s_m, b_m, "gemini-flash-lite-polish", time.monotonic() - t_fb
-                api_log(
-                    f"MangaPolish [req={chunk_tag}] -> gemini-flash-lite-polish incomplete "
-                    f"({len(b_m)}/{chunk_bubble_cnt}); trying Cloudflare Gemma fallback"
+        async with cf_sem:
+            t_fb = time.monotonic()
+            fb_payload = {
+                "systemInstruction": {"parts": [{"text": system_rules}]},
+                "contents": [{"role": "user", "parts": [{"text": user_payload}]}],
+                "generationConfig": {
+                    "temperature": 0.0,
+                    "maxOutputTokens": 8192,
+                    "responseMimeType": "application/json",
+                    "thinkingConfig": {"thinkingLevel": "LOW"},
+                },
+            }
+            try:
+                data = await call_gemini_generate_content_self_healing(
+                    fb_payload,
+                    timeout_sec=18,
+                    purpose=f"MangaPolishFL[{chunk_tag}]",
+                    max_models=2,
+                    max_wall_sec=24.0,
+                    preferred_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
                 )
-        except Exception as e:
-            api_log(f"MangaPolish [req={chunk_tag}] Flash-Lite fallback note ({type(e).__name__})")
+                if data:
+                    r_parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                    raw_out_fl = "".join(
+                        p.get("text", "") for p in r_parts
+                        if p.get("text") and not p.get("thought", False)
+                    ).strip()
+                    s_m, b_m = _parse_polish_json_response(raw_out_fl)
+                    if len(b_m) >= min_accept:
+                        return s_m, b_m, "gemini-flash-lite-polish", time.monotonic() - t_fb
+                    api_log(
+                        f"MangaPolish [req={chunk_tag}] -> gemini-flash-lite-polish incomplete "
+                        f"({len(b_m)}/{chunk_bubble_cnt}); trying Cloudflare Gemma fallback"
+                    )
+            except Exception as e:
+                api_log(f"MangaPolish [req={chunk_tag}] Flash-Lite fallback note ({type(e).__name__})")
 
     # Tier 3: Cloudflare Workers AI Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`, independent provider failover)
     # Passing an explicit `system` role activates `llm.py`'s anti-thinking directive.
@@ -1776,6 +1827,10 @@ def _normalize_and_validate_bubbles(
                     bubble_id = bid_int
             except Exception:
                 bubble_id = None
+        # Reject fallback hallucinations where model echoed the red CV badge number itself (e.g. src='3', tr='3')
+        if bubble_id is not None and re.fullmatch(r"\d{1,2}", src_txt) and int(src_txt) == bubble_id:
+            if re.fullmatch(r"\d{1,2}", tr_txt):
+                continue
 
         raw_box = (
             item.get("box_2d")
@@ -1821,6 +1876,7 @@ def _parse_manga_pages_batch_json(
     raw_text: str,
     expected_pages: int,
     target_lang_name: str = "",
+    req_id: str = "",
 ) -> list[tuple[list[dict], str]]:
     if not raw_text:
         return [([], "") for _ in range(expected_pages)]
@@ -1853,18 +1909,28 @@ def _parse_manga_pages_batch_json(
         raw_pages = parsed.get("pages")
         if isinstance(raw_pages, list) and raw_pages:
             results = [([], "") for _ in range(expected_pages)]
+            acc_per_page: list[set[int]] = [set() for _ in range(expected_pages)]
             for idx, p_obj in enumerate(raw_pages):
                 if not isinstance(p_obj, dict):
                     continue
                 p_idx = int(p_obj.get("page_index") or (idx + 1)) - 1
                 if not (0 <= p_idx < expected_pages):
                     p_idx = min(idx, expected_pages - 1)
+                raw_p_bubs = p_obj.get("bubbles") or []
+                for rb in raw_p_bubs:
+                    if isinstance(rb, dict) and rb.get("bubble_id") is not None:
+                        try:
+                            acc_per_page[p_idx].add(int(rb["bubble_id"]))
+                        except Exception:
+                            pass
                 bubbles = _normalize_and_validate_bubbles(
-                    p_obj.get("bubbles") or [], target_lang_name=target_lang_name
+                    raw_p_bubs, target_lang_name=target_lang_name
                 )
                 summary = _sanitize_text_for_manga_font(str(p_obj.get("summary") or "").strip())
                 results[p_idx] = (bubbles, summary)
             if any(b or s for b, s in results):
+                if req_id:
+                    _LAST_BATCH_ACCOUNTED_BIDS[req_id] = acc_per_page
                 return results
 
     if expected_pages == 1 and isinstance(parsed, dict) and "bubbles" in parsed:
@@ -2089,7 +2155,7 @@ async def _invoke_manga_batch_single_model(
                 if p.get("text") and not p.get("thought", False)
             ).strip()
             batch_results = _parse_manga_pages_batch_json(
-                raw_json_str, num_pages, target_lang_name=target_lang_name
+                raw_json_str, num_pages, target_lang_name=target_lang_name, req_id=req_id
             )
             total_b = sum(len(b) for b, _ in batch_results)
             total_anchored = sum(
@@ -2167,6 +2233,9 @@ async def _invoke_manga_batch_single_model(
 def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
     if target_lang_name.lower() == "english":
         return (
+            "  - FURIGANA / RUBY READING PRIORITY: Whenever small ruby kana (furigana) is printed beside/above a character's Kanji name "
+            "(`<Kanji>(<furigana>)`), ALWAYS use the exact printed furigana pronunciation — "
+            "NEVER translate the Kanji's literal dictionary meaning into an English word and NEVER guess a different Kanji reading!\n"
             "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
             "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
             "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
@@ -2177,6 +2246,9 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
             "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `Huge` or `Large`, NEVER `Tall`!). Put a brief visual cue in `speaker_or_note` for detail zooms OR dialogue reacting to a visible physical pose/action (e.g. `Detail: chest/bust close-up`, `Friend (male, watching character bend down)`) so downstream proofreading preserves the exact visual meaning and grammatical mood!\n"
         )
     return (
+        "  - FURIGANA / RUBY READING PRIORITY: Whenever small ruby kana (furigana) is printed beside/above a character's Kanji name "
+        "(`<คันจิ>(<ฟูริคานะ>)`), ให้ยึดเสียงอ่านตามฟูริคานะเป็นชื่อตัวละครเสมอ — "
+        "ห้ามแปลความหมายคันจิของชื่อตัวละครเป็นคำสามัญหรือคำภาษาอังกฤษ และห้ามเดาเสียงอ่านคันจิอื่นที่ขัดกับฟูริคานะเด็ดขาด!\n"
         "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
         "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
@@ -2299,6 +2371,11 @@ async def extract_and_translate_manga_pages_batch(
             any_succeeded = True
         all_results.extend(c_res)
         all_cv.extend(c_cv)
+        sub_acc = _LAST_BATCH_ACCOUNTED_BIDS.pop(f"{req_id}-b{b_idx}", None)
+        if sub_acc is not None:
+            _LAST_BATCH_ACCOUNTED_BIDS.setdefault(req_id, []).extend(sub_acc)
+        elif req_id in _LAST_BATCH_ACCOUNTED_BIDS:
+            _LAST_BATCH_ACCOUNTED_BIDS[req_id].extend([set() for _ in chunk_pages])
         page_offset += len(chunk_pages)
         if b_idx < total_batches:
             release_unused_memory()
@@ -2355,7 +2432,7 @@ async def _extract_and_translate_manga_single_batch(
     if num_pages >= 9:
         batch_dim, batch_q = 1024, 84
     elif num_pages >= 5:
-        batch_dim, batch_q = 1120, 86
+        batch_dim, batch_q = 1280, 88
     else:
         batch_dim, batch_q = 1280, 90
 
@@ -2562,8 +2639,52 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
             if fb_m is not None and fallback_text_only_results is None:
                 fallback_text_only_results = fb_m
 
+        # Tier 2.5: Cloudflare Workers AI Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`) Multi-Image Batch Failover
+        # Runs before OpenRouter Nemotron because Gemma 4 26B reads Japanese Kanji/Furigana far more accurately.
+        try:
+            from config import CF_ACCOUNT_ID, CF_API_TOKEN, CF_VISION_MODEL
+            if CF_ACCOUNT_ID and CF_API_TOKEN and num_pages <= 6:
+                await _notify("🌐 **2/3** ฝั่ง Google ขัดข้องชั่วคราว กำลังสลับไปแปลผ่าน Cloudflare Gemma 4 ให้นะคะ...")
+                cf_url = f"{HTTPS}api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
+                cf_content: list[dict] = []
+                for p_i, (b64_i, fn_i, cv_c) in enumerate(b64_pages, 1):
+                    cf_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_i}"}})
+                    cf_content.append({"type": "text", "text": f"[Above: PAGE {p_i}/{num_pages} ({fn_i}, badges=1..{cv_c})]"})
+                cf_content.append({"type": "text", "text": manga_batch_instruction})
+                cf_payload = {
+                    "model": CF_VISION_MODEL,
+                    "messages": [
+                        {"role": "system", "content": "Respond ONLY with the requested valid JSON object. Do NOT output thinking steps."},
+                        {"role": "user", "content": cf_content},
+                    ],
+                    "temperature": 0.0,
+                    "max_tokens": min(8192, max(3072, 1100 * num_pages)),
+                    "chat_template_kwargs": {"enable_thinking": False},
+                }
+                cf_t0 = time.monotonic()
+                sess_cf = get_http_session()
+                async with sess_cf.post(
+                    cf_url,
+                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
+                    json=cf_payload,
+                    timeout=aiohttp.ClientTimeout(total=min(65.0, 28.0 + 5.0 * num_pages)),
+                ) as cf_resp:
+                    if cf_resp.status == 200:
+                        cf_data = await cf_resp.json()
+                        cf_raw = (((cf_data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                        if cf_raw:
+                            state.record_provider_call("cloudflare")
+                            cf_res = _parse_manga_pages_batch_json(cf_raw, num_pages, target_lang_name=target_lang_name, req_id=req_id)
+                            cf_b = sum(len(b) for b, _ in cf_res)
+                            cf_anc = sum(1 for bl, _ in cf_res for b in bl if b.get("bubble_id") is not None or (isinstance(b.get("box_2d"), list) and len(b["box_2d"]) == 4))
+                            if cf_b > 0 and cf_anc > 0:
+                                api_log(f"{label_prefix}/{MANGA_TRANSLATOR_VERSION} [req={req_id}] RESPONSE -> model=cf/{CF_VISION_MODEL} HTTP 200 OK ({time.monotonic() - cf_t0:.2f}s, {cf_b} bubbles)")
+                                return cf_res, cv_bubbles_per_page, False
+        except Exception as cf_err:
+            api_log(f"{label_prefix} [req={req_id}] Cloudflare batch fallback note ({type(cf_err).__name__})")
+
         # Emergency Multi-Page Fallback via OpenRouter (`nvidia/nemotron-3.5-super-vl:free`, 1M ctx)
-        # Fires ONLY when all Google AI Studio batch models fail/timeout (single multi-page batch, no per-page split!)
+        # Fires ONLY when Google AI Studio AND Cloudflare Gemma 4 fail/timeout
         if (
             OPENROUTER_API_KEY
             and OPENROUTER_MANGA_MODEL
@@ -2611,7 +2732,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
             if raw_or_json:
                 or_elapsed = time.monotonic() - or_t0
                 or_results = _parse_manga_pages_batch_json(
-                    raw_or_json, num_pages, target_lang_name=target_lang_name
+                    raw_or_json, num_pages, target_lang_name=target_lang_name, req_id=req_id
                 )
                 total_b = sum(len(b) for b, _ in or_results)
                 total_anchored = sum(
@@ -2936,22 +3057,41 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
     return [], "", cv_bubbles
 
 
+async def _extract_tail_tweet_from_embed_meta(
+    embed_meta_sections: list[str],
+    msg,
+    ref_msg,
+) -> tuple[str, str]:
+    """
+    Extracts `(screen_name, tail_tweet_id)` when an X/Twitter thread hit the 6-part
+    summary cap (`[Part 6/6 — https://x.com/<user>/status/<id> ...]`), so manga translation
+    can seamlessly continue fetching Parts 7..12 without re-downloading Parts 1..6.
+    """
+    joined = "\n".join(embed_meta_sections or [])
+    part_matches = re.findall(
+        r"\[Part\s+(\d+)/(\d+)\s+—\s+https?://(?:www\.|mobile\.)?(?:x\.com|twitter\.com)/([^/\s]+)/status/(\d+)",
+        joined,
+        flags=re.IGNORECASE,
+    )
+    if part_matches:
+        last_num, total_num, handle, tid = part_matches[-1]
+        if int(last_num) >= 6:
+            return handle, tid
+    return "", ""
+
+
 async def process_manga_translation_request(ctx_or_message, user_prompt: str):
     """
-    Translates 1 to 24 manga pages (auto multi-batched >12p; Color & Black-and-White, Thai & English) from direct
-    Discord attachments, zero-RAM `/tmp` image cache (instant on In-Bubble follow-ups!), OR
-    embedded links using:
-    - `manga_semaphore` (`Semaphore(1)`) OOM guard with queue waiting notice
-    - Disk-backed `/tmp` job page streaming (input & rendered output pages stay on disk, keeping
-      raw 1-12p buffers out of container RAM during 20-60s Vision API waits and Stage 3 uploads)
-    - Vectorized OpenCV + NumPy CV Set-of-Mark (SoM) detection (white, pastel, corner, dark,
-      gapped narration boxes, radial-line flash bubbles, UI banners/labels) & render masking
-    - Shared `llm.py` Google AI Studio catalog & cooldowns + dynamic `22s`/`32s` `3.5-flash-lite` -> `3.1-flash-lite` hedge
-    - Adaptive Stage 2 Gemma 4 text-only localization polish (auto-skips on clean <=4-bubble 1p strips;
-      always-on parallel-chunked for multi-page batches & dense pages)
-    - Throttled live Discord progress messages (1/3 -> 2/3 -> 3/3 -> auto-delete)
+    Translates 1 to 48 manga pages (up to 12-part X threads; 6-page Vision batches at
+    1120px/1280px; progressive 10-page Discord delivery with cross-chapter glossary carryover
+    and per-chapter `/tmp` + RAM cleanup).
     """
-    from media_context import resolve_referenced_message, collect_embedded_images_and_metadata
+    from media_context import (
+        _normalize_image_dedup_key,
+        resolve_referenced_message,
+        collect_embedded_images_and_metadata,
+        fetch_x_thread_continuation_after_part_async,
+    )
     from image_engine import _send_or_reply, send_chunked_response
 
     msg = ctx_or_message.message if hasattr(ctx_or_message, "message") else ctx_or_message
@@ -2967,7 +3107,6 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
     try:
         job_seed_id = f"mjob-{uuid.uuid4().hex[:6]}"
-        # 1. Check zero-RAM `/tmp` image cache first (instant hit when clicking 'แปลลงภาพ (In-Bubble)'!)
         cached_hit = None
         for candidate_m in (msg, ref_msg):
             m_id = getattr(candidate_m, "id", 0) if candidate_m is not None else 0
@@ -2982,6 +3121,36 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
             job_dir, disk_pages = await asyncio.to_thread(_spill_pages_to_job_dir_sync, raw_pages, job_seed_id)
             raw_pages.clear()
             api_log(f"MangaCache HIT -> streamed {len(disk_pages)} page(s) to job /tmp (skipped re-download)")
+
+            tail_handle, tail_tid = await _extract_tail_tweet_from_embed_meta(embed_meta_sections, msg, ref_msg)
+            if tail_tid and len(disk_pages) < MAX_MANGA_BATCH_PAGES:
+                existing_keys: set[str] = set()
+                for _, fn in disk_pages:
+                    stem = os.path.splitext(fn)[0]
+                    if stem:
+                        existing_keys.add(f"twimg:{stem}")
+                        existing_keys.add(_normalize_image_dedup_key(fn))
+                extra_imgs, extra_meta = await fetch_x_thread_continuation_after_part_async(
+                    tail_handle,
+                    tail_tid,
+                    existing_dedup_keys=existing_keys,
+                    max_extra_parts=6,
+                    max_extra_images=MAX_MANGA_BATCH_PAGES - len(disk_pages),
+                )
+                if extra_imgs:
+                    start_idx = len(disk_pages) + 1
+                    for offset_i, (eb, efn, _) in enumerate(extra_imgs):
+                        p_path = await asyncio.to_thread(
+                            _write_manga_page_to_job_dir_sync, job_dir, start_idx + offset_i, eb
+                        )
+                        disk_pages.append((p_path, efn))
+                    extra_imgs.clear()
+                    if extra_meta:
+                        embed_meta_sections = list(embed_meta_sections) + extra_meta
+                    api_log(
+                        f"MangaThreadExtend -> appended {len(disk_pages) - start_idx + 1} extra page(s) "
+                        f"from Parts 7..12 (total={len(disk_pages)} pages)"
+                    )
         else:
             image_attachments = [
                 a for a in (getattr(msg, "attachments", None) or [])
@@ -3004,7 +3173,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
             if not disk_pages:
                 embedded_imgs, embed_meta_sections, _ = await collect_embedded_images_and_metadata(
-                    msg, ref_msg=ref_msg, max_images=MAX_MANGA_BATCH_PAGES
+                    msg, ref_msg=ref_msg, max_images=MAX_MANGA_BATCH_PAGES, max_parts=12
                 )
                 if embedded_imgs:
                     raw_embed_pairs = [(emb_bytes, emb_fname) for emb_bytes, emb_fname, _ in embedded_imgs[:MAX_MANGA_BATCH_PAGES]]
@@ -3019,20 +3188,14 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
             )
             return
 
-        # Reclaim upload/download buffers immediately before entering queued API waits
         release_unused_memory()
 
         context_hints = []
         if embed_meta_sections:
             context_hints.append("\n".join(embed_meta_sections)[:800])
-        # v17.20: Only reuse `channel_last_attachment` OCR identification when `cached_hit` matched
-        # THIS exact message/reply (e.g. clicking 'แปลลงภาพ (In-Bubble)' on a just-inspected post).
-        # For fresh `!manga` / `/manga` uploads or new links, NEVER pull stale character rosters
-        # from an unrelated earlier post in the same channel!
         if cached_hit and channel and getattr(channel, "id", None):
             cached_ocr = get_cached_channel_attachments(channel.id, ttl_sec=1800, max_total_chars=5000)
             if cached_ocr:
-                # Match the LATEST identification block from single-image Gemini, single-image Gemma, OR multi-image OCR
                 id_matches = re.findall(
                     r"((?:1\.\s*\[(?:Series\s*/\s*Franchise|Identification\s*&\s*Visual\s*Context)|2\.\s*\[Deduced\s*Character\s*/\s*Franchise)[\s\S]{0,800}?(?=\n(?:2\.\s*\[Ordered|3\.\s*\[Verbatim|2\.\s*\[Page-by-Page|===)|\Z))",
                     cached_ocr,
@@ -3102,152 +3265,198 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
             async with channel.typing():
                 try:
-                    await _update_progress(
-                        "🔍 **1/3** กำลังหาช่องคำพูด...",
-                        force=True,
-                    )
+                    await _update_progress("🔍 **1/3** กำลังหาช่องคำพูด...", force=True)
 
-                    batch_results, cv_bubbles_per_page, is_unavailable = await extract_and_translate_manga_pages_batch(
-                        disk_pages,
-                        target_lang_name,
-                        series_context_hint=series_context_hint,
-                        req_id=req_id,
-                        progress_cb=lambda txt: _update_progress(txt, force=False),
-                    )
+                    delivery_chapters = [
+                        disk_pages[i : i + 10] for i in range(0, num_pages, 10)
+                    ]
+                    total_chapters = len(delivery_chapters)
+                    prior_results: list[tuple[list[dict], str]] = []
+                    any_chapter_succeeded = False
+                    global_page_offset = 0
 
-                    if is_unavailable:
-                        await _cleanup_status(
-                            replace_with="ตอนนี้ฝั่งแปลหลายหน้าขัดข้องชั่วคราวค่ะ ลองใหม่อีกสักครู่นะคะ"
+                    for ch_idx, ch_pages in enumerate(delivery_chapters, 1):
+                        ch_len = len(ch_pages)
+                        ch_req_id = f"{req_id}-ch{ch_idx}" if total_chapters > 1 else req_id
+                        ch_prefix_note = (
+                            f"(ช่วงที่ {ch_idx}/{total_chapters}: หน้า {global_page_offset + 1}-{global_page_offset + ch_len}) "
+                            if total_chapters > 1
+                            else ""
                         )
-                        return
-
-                    if not any(bubbles or summary for bubbles, summary in batch_results):
-                        await _cleanup_status(
-                            replace_with="อ่านข้อความในภาพไม่ได้เลยค่ะ ลองเช็คดูหน่อยนะคะว่าภาพชัดพอไหม"
+                        carry_hint = _build_cross_batch_manga_carryover_hint(prior_results, target_lang_name)
+                        ch_ctx = (
+                            f"{series_context_hint}\n\n{carry_hint}".strip()[:1600]
+                            if carry_hint
+                            else series_context_hint
                         )
-                        return
 
-                    batch_results = _dedupe_hallucinated_page_bubbles(
-                        batch_results, cv_bubbles_per_page, req_id=req_id
-                    )
-                    batch_results, cv_bubbles_per_page = await _recover_omitted_pages_async(
-                        disk_pages,
-                        batch_results,
-                        cv_bubbles_per_page,
-                        target_lang_name,
-                        series_context_hint=series_context_hint,
-                        req_id=req_id,
-                    )
-                    batch_results = await _polish_manga_translations_gemma_async(
-                        batch_results,
-                        target_lang_name,
-                        series_context_hint=series_context_hint,
-                        req_id=req_id,
-                        progress_cb=lambda txt: _update_progress(txt, force=True),
-                    )
+                        async def _ch_prog(txt: str, _p=ch_prefix_note):
+                            await _update_progress(f"{_p}{txt}", force=False)
 
-                    header_title = (
-                        f"**📖 คำแปลมังงะ {num_pages} หน้า ตามลำดับช่องอ่าน ขวาไปซ้าย ({target_lang_name}):**"
-                        if num_pages > 1
-                        else f"**📖 คำแปลมังงะตามลำดับช่องอ่าน ขวาไปซ้าย ({target_lang_name}):**"
-                    )
-                    transcript_lines = [header_title]
-                    render_t0 = time.monotonic()
-                    api_log(
-                        f"MangaRender [req={req_id}] START ({'cv2' if HAS_CV2 else 'pil'}/{MANGA_CV_VER}, disk-stream) -> rendering {num_pages} page(s)..."
-                    )
-                    await _update_progress(
-                        f"🎨 **3/3** กำลังใส่คำแปลลงภาพ (`0/{num_pages}` หน้า)...",
-                        force=True,
-                    )
+                        batch_results, cv_bubbles_per_page, is_unavailable = await extract_and_translate_manga_pages_batch(
+                            ch_pages,
+                            target_lang_name,
+                            series_context_hint=ch_ctx,
+                            req_id=ch_req_id,
+                            progress_cb=_ch_prog,
+                        )
 
-                    for page_idx in range(1, num_pages + 1):
-                        page_path, fname = disk_pages[page_idx - 1]
-                        bubbles, scene_summary = batch_results[page_idx - 1]
-                        page_cv = cv_bubbles_per_page[page_idx - 1] if (page_idx - 1) < len(cv_bubbles_per_page) else []
-
-                        if num_pages > 1:
-                            transcript_lines.append(f"\n__**📄 หน้าที่ {page_idx}/{num_pages} (`{fname}`)**__")
-                        if scene_summary:
-                            clean_sum = re.sub(r"\s+", " ", scene_summary).strip()
-                            transcript_lines.append(f"-# *บริบทของฉาก: {clean_sum}*")
-
-                        if not bubbles:
-                            transcript_lines.append("*(ไม่พบช่องคำพูดในหน้านี้)*")
-                            _release_cv_page_masks(page_cv)
-                            continue
-
-                        for idx, b in enumerate(bubbles, 1):
-                            speaker = re.sub(r"\s+", " ", (b.get("speaker_or_note") or f"ช่องคำพูด {idx}")).strip()
-                            src_txt = re.sub(r"\s+", " ", (b.get("source_text") or "")).strip()
-                            tr_txt = re.sub(r"\s+", " ", (b.get("translated_text") or "")).strip()
-                            if tr_txt:
-                                transcript_lines.append(f"**[#{idx} | {speaker}]** `{src_txt}`\n ↳ **{tr_txt}**")
-
-                        try:
-                            out_jpg_path = os.path.join(job_dir, f"out_p{page_idx:02d}.jpg")
-                            page_rstats: dict = {}
-                            rendered_ok = await asyncio.to_thread(
-                                _render_manga_page_to_disk_sync,
-                                page_path,
-                                bubbles,
-                                page_cv,
-                                out_jpg_path,
-                                page_rstats,
-                            )
-                            if rendered_ok:
-                                base_name = os.path.splitext(fname)[0]
-                                discord_files.append(
-                                    discord.File(
-                                        out_jpg_path,
-                                        filename=f"translated_p{page_idx}_{base_name}.jpg",
+                        if is_unavailable or not any(bubbles or summary for bubbles, summary in batch_results):
+                            if not any_chapter_succeeded:
+                                await _cleanup_status(
+                                    replace_with=(
+                                        "ตอนนี้ฝั่งแปลหลายหน้าขัดข้องชั่วคราวค่ะ ลองใหม่อีกสักครู่นะคะ"
+                                        if is_unavailable
+                                        else "อ่านข้อความในภาพไม่ได้เลยค่ะ ลองเช็คดูหน่อยนะคะว่าภาพชัดพอไหม"
                                     )
                                 )
-                                r_cnt = page_rstats.get("rendered_bubbles")
-                                t_cnt = page_rstats.get("total_bubbles")
-                                if r_cnt is not None and t_cnt is not None and r_cnt < t_cnt:
+                                return
+                            break
+
+                        any_chapter_succeeded = True
+                        batch_results = _dedupe_hallucinated_page_bubbles(
+                            batch_results, cv_bubbles_per_page, req_id=ch_req_id
+                        )
+                        batch_results, cv_bubbles_per_page = await _recover_omitted_pages_async(
+                            ch_pages,
+                            batch_results,
+                            cv_bubbles_per_page,
+                            target_lang_name,
+                            series_context_hint=ch_ctx,
+                            req_id=ch_req_id,
+                        )
+                        batch_results = await _polish_manga_translations_gemma_async(
+                            batch_results,
+                            target_lang_name,
+                            series_context_hint=ch_ctx,
+                            req_id=ch_req_id,
+                            progress_cb=lambda txt, _p=ch_prefix_note: _update_progress(f"{_p}{txt}", force=True),
+                        )
+                        prior_results.extend(batch_results)
+
+                        if ch_idx == 1:
+                            header_title = (
+                                f"**📖 คำแปลมังงะ {num_pages} หน้า ตามลำดับช่องอ่าน ขวาไปซ้าย ({target_lang_name}):**"
+                                if num_pages > 1
+                                else f"**📖 คำแปลมังงะตามลำดับช่องอ่าน ขวาไปซ้าย ({target_lang_name}):**"
+                            )
+                            transcript_lines = [header_title]
+                        else:
+                            transcript_lines = [
+                                f"**📖 คำแปลมังงะต่อ (หน้าที่ {global_page_offset + 1}-{global_page_offset + ch_len}/{num_pages} · {target_lang_name}):**"
+                            ]
+
+                        render_t0 = time.monotonic()
+                        api_log(
+                            f"MangaRender [req={ch_req_id}] START ({'cv2' if HAS_CV2 else 'pil'}/{MANGA_CV_VER}, disk-stream) -> rendering {ch_len} page(s)..."
+                        )
+                        await _update_progress(
+                            f"{ch_prefix_note}🎨 **3/3** กำลังใส่คำแปลลงภาพ (`0/{ch_len}` หน้า)...",
+                            force=True,
+                        )
+
+                        for local_idx in range(1, ch_len + 1):
+                            global_idx = global_page_offset + local_idx
+                            page_path, fname = ch_pages[local_idx - 1]
+                            bubbles, scene_summary = batch_results[local_idx - 1]
+                            page_cv = cv_bubbles_per_page[local_idx - 1] if (local_idx - 1) < len(cv_bubbles_per_page) else []
+
+                            if num_pages > 1:
+                                transcript_lines.append(f"\n__**📄 หน้าที่ {global_idx}/{num_pages} (`{fname}`)**__")
+                            if scene_summary:
+                                clean_sum = re.sub(r"\s+", " ", scene_summary).strip()
+                                transcript_lines.append(f"-# *บริบทของฉาก: {clean_sum}*")
+
+                            if not bubbles:
+                                transcript_lines.append("*(ไม่พบช่องคำพูดในหน้านี้)*")
+                                _release_cv_page_masks(page_cv)
+                                continue
+
+                            for idx, b in enumerate(bubbles, 1):
+                                speaker = re.sub(r"\s+", " ", (b.get("speaker_or_note") or f"ช่องคำพูด {idx}")).strip()
+                                src_txt = re.sub(r"\s+", " ", (b.get("source_text") or "")).strip()
+                                tr_txt = re.sub(r"\s+", " ", (b.get("translated_text") or "")).strip()
+                                if tr_txt:
+                                    transcript_lines.append(f"**[#{idx} | {speaker}]** `{src_txt}`\n ↳ **{tr_txt}**")
+
+                            try:
+                                out_jpg_path = os.path.join(job_dir, f"out_p{global_idx:02d}.jpg")
+                                page_rstats: dict = {}
+                                rendered_ok = await asyncio.to_thread(
+                                    _render_manga_page_to_disk_sync,
+                                    page_path,
+                                    bubbles,
+                                    page_cv,
+                                    out_jpg_path,
+                                    page_rstats,
+                                )
+                                if rendered_ok:
+                                    base_name = os.path.splitext(fname)[0]
+                                    discord_files.append(
+                                        discord.File(
+                                            out_jpg_path,
+                                            filename=f"translated_p{global_idx}_{base_name}.jpg",
+                                        )
+                                    )
+                                    r_cnt = page_rstats.get("rendered_bubbles")
+                                    t_cnt = page_rstats.get("total_bubbles")
+                                    if r_cnt is not None and t_cnt is not None and r_cnt < t_cnt:
+                                        api_log(
+                                            f"MangaRender [req={ch_req_id}] page {global_idx}/{num_pages} ({fname}) "
+                                            f"rendered {r_cnt}/{t_cnt} bubble(s) (cv={len(page_cv)})"
+                                        )
+                                else:
                                     api_log(
-                                        f"MangaRender [req={req_id}] page {page_idx}/{num_pages} ({fname}) "
-                                        f"rendered {r_cnt}/{t_cnt} bubble(s) (cv={len(page_cv)})"
+                                        f"MangaRender [req={ch_req_id}] page {global_idx}/{num_pages} ({fname}) returned None "
+                                        f"(cv={len(page_cv)}, llm={len(bubbles)})"
                                     )
-                            else:
-                                api_log(
-                                    f"MangaRender [req={req_id}] page {page_idx}/{num_pages} ({fname}) returned None "
-                                    f"(cv={len(page_cv)}, llm={len(bubbles)})"
-                                )
-                        except Exception as e:
-                            api_log(f"MangaRender [req={req_id}] page {page_idx} fallback to text-only: {e}")
-                        finally:
-                            _release_cv_page_masks(page_cv)
+                            except Exception as e:
+                                api_log(f"MangaRender [req={ch_req_id}] page {global_idx} fallback to text-only: {e}")
+                            finally:
+                                _release_cv_page_masks(page_cv)
 
-                        if num_pages > 1 and page_idx < num_pages:
-                            await _update_progress(
-                                f"🎨 **3/3** กำลังใส่คำแปลลงภาพ (`{page_idx}/{num_pages}` หน้า)...",
-                                force=False,
-                            )
+                            if ch_len > 1 and local_idx < ch_len:
+                                await _update_progress(
+                                    f"{ch_prefix_note}🎨 **3/3** กำลังใส่คำแปลลงภาพ (`{local_idx}/{ch_len}` หน้า)...",
+                                    force=False,
+                                )
                             await asyncio.sleep(0.05)
 
-                    render_elapsed = time.monotonic() - render_t0
-                    api_log(
-                        f"MangaRender [req={req_id}] DONE ({'cv2' if HAS_CV2 else 'pil'}) -> "
-                        f"rendered {len(discord_files)}/{num_pages} page(s) in {render_elapsed:.2f}s"
-                    )
-                    transcript_text = "\n".join(transcript_lines)
+                        render_elapsed = time.monotonic() - render_t0
+                        api_log(
+                            f"MangaRender [req={ch_req_id}] DONE ({'cv2' if HAS_CV2 else 'pil'}) -> "
+                            f"rendered {len(discord_files)}/{ch_len} page(s) in {render_elapsed:.2f}s"
+                        )
+                        transcript_text = "\n".join(transcript_lines)
 
-                    await _cleanup_status()
+                        if ch_idx == total_chapters:
+                            await _cleanup_status()
 
-                    if discord_files:
-                        file_chunks = [discord_files[i : i + 10] for i in range(0, len(discord_files), 10)]
-                        if len(transcript_text) <= 1950:
-                            await _send_or_reply(channel, msg, content=transcript_text, files=file_chunks[0])
-                            for extra_files in file_chunks[1:]:
-                                await _send_or_reply(channel, None, files=extra_files)
+                        reply_target = msg if ch_idx == 1 else None
+                        if discord_files:
+                            if len(transcript_text) <= 1950:
+                                await _send_or_reply(channel, reply_target, content=transcript_text, files=discord_files)
+                            else:
+                                await _send_or_reply(channel, reply_target, files=discord_files)
+                                await send_chunked_response(channel, transcript_text, reply_to=None)
                         else:
-                            for idx_fc, fc in enumerate(file_chunks):
-                                await _send_or_reply(channel, msg if idx_fc == 0 else None, files=fc)
-                            await send_chunked_response(channel, transcript_text, reply_to=None)
-                    else:
-                        await send_chunked_response(channel, transcript_text, reply_to=msg)
+                            await send_chunked_response(channel, transcript_text, reply_to=reply_target)
+
+                        for df in discord_files:
+                            try:
+                                fp_df = getattr(df.fp, "name", "")
+                                df.close()
+                                if fp_df and os.path.exists(fp_df):
+                                    os.remove(fp_df)
+                            except Exception:
+                                pass
+                        discord_files.clear()
+                        for p_cv in cv_bubbles_per_page:
+                            _release_cv_page_masks(p_cv)
+                        cv_bubbles_per_page.clear()
+                        global_page_offset += ch_len
+                        if ch_idx < total_chapters:
+                            release_unused_memory()
                 finally:
                     await _cleanup_status()
     finally:

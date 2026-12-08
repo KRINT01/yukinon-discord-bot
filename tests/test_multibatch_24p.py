@@ -42,8 +42,8 @@ class MultiBatchSplittingTests(unittest.TestCase):
         self.assertGreaterEqual(config.TEMP_IMG_CACHE_MAX_BYTES, 50 * 1024 * 1024)
         self.assertEqual(mc.MAX_BATCH_IMAGES, 24)
         self.assertEqual(mc.MAX_VISION_OCR_BATCH_SIZE, 12)
-        self.assertEqual(mt.MAX_MANGA_BATCH_PAGES, 24)
-        self.assertEqual(mt.MAX_MANGA_VISION_BATCH_PAGES, 12)
+        self.assertEqual(mt.MAX_MANGA_BATCH_PAGES, 48)
+        self.assertEqual(mt.MAX_MANGA_VISION_BATCH_PAGES, 6)
         ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
         self.assertGreaterEqual(ver, (17, 23))
 
@@ -137,12 +137,11 @@ class MultiBatchMangaExecutionTests(unittest.TestCase):
         self.assertFalse(unavail)
         self.assertEqual(len(all_res), 20)
         self.assertEqual(len(all_cv), 20)
-        self.assertEqual(len(calls), 2)
-        self.assertEqual(calls[0][0], 10)
-        self.assertEqual(calls[1][0], 10)
+        self.assertEqual(len(calls), 4)
+        self.assertEqual([c[0] for c in calls], [5, 5, 5, 5])
         # Batch 2 receives carryover Thai character name + recent page summaries from Batch 1
         self.assertIn("อาเกโนะ", calls[1][1])
-        self.assertIn("สรุปฉาก p10.jpg", calls[1][1])
+        self.assertIn("สรุปฉาก p05.jpg", calls[1][1])
 
 
 class MangaAckMessageTests(unittest.TestCase):
@@ -185,6 +184,57 @@ class MangaAckMessageTests(unittest.TestCase):
         ctx_multi = "=== Unified Multi-Image Visual & OCR Analysis (16 Images, 2 Batches) ===\n..."
         with patch.object(ui, "get_temp_image_cache_count", return_value=0):
             self.assertEqual(ui._estimate_manga_page_count_for_ack(source_ctx=ctx_multi), 16)
+
+
+    def test_48_page_12_part_limits_and_tail_continuation_skips_cached_parts(self):
+        self.assertEqual(mt.MAX_MANGA_BATCH_PAGES, 48)
+        self.assertEqual(mt.MAX_MANGA_VISION_BATCH_PAGES, 6)
+        # 24 pages splits into 4 balanced 6-page Vision batches (sharp 1120px furigana!)
+        m_chunks = mt._split_pages_into_balanced_vision_batches(list(range(24)), mt.MAX_MANGA_VISION_BATCH_PAGES)
+        self.assertEqual([len(c) for c in m_chunks], [6, 6, 6, 6])
+
+        # Extract Part 6 tail tweet ID from 6-part cached embed metadata
+        meta_6p = [
+            "=== Embedded X (Twitter) Post Metadata & Caption ===\n"
+            "Platform: X (Twitter) Multi-Part Thread (6 Connected Parts) | Root URL: https://x.com/artist/status/1001\n"
+            "[Part 1/6 — https://x.com/artist/status/1001 (4 photo(s))]\nCaption: 1/11\n"
+            "[Part 6/6 — https://x.com/artist/status/1006 (4 photo(s))]\nCaption: 6/11"
+        ]
+        h, tid = asyncio.run(mt._extract_tail_tweet_from_embed_meta(meta_6p, None, None))
+        self.assertEqual((h, tid), ("artist", "1006"))
+
+        # Continuation fetches ONLY Parts 7..8 and skips already-cached image dedup keys
+        fake_tweets = {
+            "1006": {"id": "1006", "conversation_id": "1001", "author_name": "Art", "author_handle": "artist", "text": "6/11", "url": "https://x.com/artist/status/1006", "created_timestamp": 106, "replying_to": "artist", "replying_to_status": "1005", "photos": ["https://pbs.twimg.com/media/OLD1.jpg"]},
+            "1007": {"id": "1007", "conversation_id": "1001", "author_name": "Art", "author_handle": "artist", "text": "7/11", "url": "https://x.com/artist/status/1007", "created_timestamp": 107, "replying_to": "artist", "replying_to_status": "1006", "photos": ["https://pbs.twimg.com/media/OLD1.jpg", "https://pbs.twimg.com/media/NEW1.jpg"]},
+            "1008": {"id": "1008", "conversation_id": "1001", "author_name": "Art", "author_handle": "artist", "text": "8/11", "url": "https://x.com/artist/status/1008", "created_timestamp": 108, "replying_to": "artist", "replying_to_status": "1007", "photos": ["https://pbs.twimg.com/media/NEW2.jpg"]},
+        }
+
+        async def _fake_single(sn, t_id):
+            return fake_tweets.get(t_id)
+
+        async def _fake_pool(t_id, author, include_profile_scan=False):
+            return [fake_tweets["1007"], fake_tweets["1008"]]
+
+        downloaded_urls = []
+
+        async def _fake_dl(u, referer=""):
+            downloaded_urls.append(u)
+            return b"JPEGDATA", u.rsplit("/", 1)[-1]
+
+        with (
+            patch.object(mc, "_fetch_single_x_tweet_normalized", side_effect=_fake_single),
+            patch.object(mc, "_fetch_x_thread_candidates_from_fxembed_v2", side_effect=_fake_pool),
+            patch.object(mc, "_download_remote_image_safe", side_effect=_fake_dl),
+        ):
+            extra_imgs, extra_meta = asyncio.run(
+                mc.fetch_x_thread_continuation_after_part_async(
+                    "artist", "1006", existing_dedup_keys={"twimg:OLD1"}, max_extra_parts=6, max_extra_images=24
+                )
+            )
+        self.assertEqual(len(extra_imgs), 2)
+        self.assertEqual(downloaded_urls, ["https://pbs.twimg.com/media/NEW1.jpg", "https://pbs.twimg.com/media/NEW2.jpg"])
+        self.assertIn("Extended X (Twitter) Thread Continuation", extra_meta[0])
 
 
 if __name__ == "__main__":

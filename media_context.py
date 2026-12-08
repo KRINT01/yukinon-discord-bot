@@ -178,7 +178,7 @@ def _extract_x_page_range_bounds(text: str) -> tuple[int, int] | None:
     try:
         s_num = int(m.group(1).translate(_FULLWIDTH_DIGIT_TRANS))
         e_num = int(m.group(2).translate(_FULLWIDTH_DIGIT_TRANS))
-        if 1 <= s_num <= e_num <= 20:
+        if 1 <= s_num <= e_num <= 60:
             return s_num, e_num
     except Exception:
         pass
@@ -885,7 +885,12 @@ def _find_next_x_thread_children(
     return direct_children
 
 
-async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[str, list[str]]:
+async def _fetch_x_twitter_post_info(
+    screen_name: str,
+    tweet_id: str,
+    max_parts: int = 6,
+    max_images: int = MAX_BATCH_IMAGES,
+) -> tuple[str, list[str]]:
     t0 = time.monotonic()
     anchor_tweet = await _fetch_single_x_tweet_normalized(screen_name, tweet_id)
     if not anchor_tweet:
@@ -923,7 +928,9 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
     )
     did_profile_scan = False
 
-    if has_forward_signal and len(ordered_tweets) < 6:
+    effective_max_parts = max(1, int(max_parts or 6))
+    effective_max_imgs = max(1, int(max_images or MAX_BATCH_IMAGES))
+    if has_forward_signal and len(ordered_tweets) < effective_max_parts:
         # Stage 1: Lightweight thread + conversation lookup ONLY (never hits author /profile yet!)
         thread_pool = await _fetch_x_thread_candidates_from_fxembed_v2(
             tail_tweet["id"], author_handle, include_profile_scan=False
@@ -952,14 +959,25 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
                     if item["id"] not in existing_ids:
                         thread_pool.append(item)
 
-        for _ in range(5):
-            if len(ordered_tweets) >= 6:
+        for _ in range(max(5, effective_max_parts - 1)):
+            if len(ordered_tweets) >= effective_max_parts:
                 break
             curr_tail = ordered_tweets[-1]
             curr_range = _extract_x_page_range_bounds(curr_tail["text"])
             direct_children = _find_next_x_thread_children(
                 thread_pool, curr_tail, visited_ids, author_handle, root_conv_id
             )
+            if not direct_children and effective_max_parts > 6 and author_handle:
+                hop_pool = await _fetch_x_thread_candidates_from_fxembed_v2(
+                    curr_tail["id"], author_handle, include_profile_scan=False
+                )
+                existing_ids = {x["id"] for x in thread_pool}
+                for item in hop_pool:
+                    if item["id"] not in existing_ids:
+                        thread_pool.append(item)
+                direct_children = _find_next_x_thread_children(
+                    thread_pool, curr_tail, visited_ids, author_handle, root_conv_id
+                )
             if not direct_children:
                 break
 
@@ -994,7 +1012,7 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
             if pu and dkey not in seen_photo_keys:
                 seen_photo_keys.add(dkey)
                 total_unique_photos += 1
-                if len(merged_photo_urls) < MAX_BATCH_IMAGES:
+                if len(merged_photo_urls) < effective_max_imgs:
                     merged_photo_urls.append(pu)
 
     primary = ordered_tweets[0]
@@ -1021,7 +1039,7 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
         lines = [
             f"Platform: X (Twitter) Multi-Part Thread ({len(ordered_tweets)} Connected Parts) | Root URL: {primary['url']}",
             f"Author / Artist: {a_disp}",
-            f"Total Collected Images Across Thread: {len(merged_photo_urls)} (capped at {MAX_BATCH_IMAGES})",
+            f"Total Collected Images Across Thread: {len(merged_photo_urls)} (capped at {effective_max_imgs})",
         ]
         for idx, tw in enumerate(ordered_tweets, 1):
             cap_disp = tw["text"] or "(Image-only continuation reply — no text caption)"
@@ -1040,6 +1058,124 @@ async def _fetch_x_twitter_post_info(screen_name: str, tweet_id: str) -> tuple[s
         f"photos={len(merged_photo_urls)}, profile_scan={did_profile_scan} ({time.monotonic() - t0:.2f}s)"
     )
     return "\n".join(lines), merged_photo_urls
+
+
+async def fetch_x_thread_continuation_after_part_async(
+    screen_name: str,
+    tail_tweet_id: str,
+    existing_dedup_keys: set[str] | None = None,
+    max_extra_parts: int = 6,
+    max_extra_images: int = 24,
+) -> tuple[list[tuple[bytes, str, str]], list[str]]:
+    """
+    Fetches ONLY the remaining X/Twitter thread parts after `tail_tweet_id` (e.g. Parts 7..12)
+    when in-bubble manga translation runs on a 6-part-capped thread, skipping any image URLs
+    already present in `existing_dedup_keys` so Parts 1..6 are never re-downloaded.
+    Returns `(new_downloaded_images, extra_meta_sections)`.
+    """
+    if not tail_tweet_id or max_extra_parts <= 0 or max_extra_images <= 0:
+        return [], []
+    t0 = time.monotonic()
+    seen_img_keys: set[str] = set(existing_dedup_keys or set())
+    visited_ids: set[str] = {str(tail_tweet_id).strip()}
+    anchor = await _fetch_single_x_tweet_normalized(screen_name or "i", str(tail_tweet_id).strip())
+    if not anchor:
+        return [], []
+
+    author_handle = anchor["author_handle"] or screen_name
+    thread_pool = await _fetch_x_thread_candidates_from_fxembed_v2(
+        anchor["id"], author_handle, include_profile_scan=False
+    )
+    root_conv_id = anchor.get("conversation_id") or anchor["id"]
+    if author_handle and not _find_next_x_thread_children(
+        thread_pool, anchor, visited_ids, author_handle, root_conv_id
+    ):
+        profile_pool = await _fetch_x_author_profile_candidates_from_fxembed_v2(author_handle)
+        existing_ids = {x["id"] for x in thread_pool}
+        for item in profile_pool:
+            if item["id"] not in existing_ids:
+                thread_pool.append(item)
+
+    extra_tweets: list[dict] = []
+    curr_tail = anchor
+    for _ in range(max_extra_parts):
+        curr_range = _extract_x_page_range_bounds(curr_tail["text"])
+        direct_children = _find_next_x_thread_children(
+            thread_pool, curr_tail, visited_ids, author_handle, root_conv_id
+        )
+        if not direct_children and author_handle:
+            more_pool = await _fetch_x_thread_candidates_from_fxembed_v2(
+                curr_tail["id"], author_handle, include_profile_scan=False
+            )
+            existing_ids = {x["id"] for x in thread_pool}
+            for item in more_pool:
+                if item["id"] not in existing_ids:
+                    thread_pool.append(item)
+            direct_children = _find_next_x_thread_children(
+                thread_pool, curr_tail, visited_ids, author_handle, root_conv_id
+            )
+        if not direct_children:
+            break
+
+        def _child_sort_key(c: dict):
+            range_bonus = 1
+            if curr_range:
+                c_range = _extract_x_page_range_bounds(c["text"])
+                if c_range and c_range[0] == curr_range[1] + 1:
+                    range_bonus = 0
+            img_bonus = 0 if c.get("photos") else 1
+            return (
+                range_bonus,
+                img_bonus,
+                c.get("created_timestamp") or 0,
+                int(c["id"]) if c["id"].isdigit() else 0,
+            )
+
+        direct_children.sort(key=_child_sort_key)
+        next_part = direct_children[0]
+        visited_ids.add(next_part["id"])
+        extra_tweets.append(next_part)
+        curr_tail = next_part
+
+    if not extra_tweets:
+        return [], []
+
+    candidate_urls: list[str] = []
+    meta_lines: list[str] = [
+        f"=== Extended X (Twitter) Thread Continuation (+{len(extra_tweets)} Additional Part(s)) ==="
+    ]
+    for idx, tw in enumerate(extra_tweets, 1):
+        cap_disp = tw["text"] or "(Image-only continuation reply — no text caption)"
+        meta_lines.append(
+            f"[Extra Part +{idx} — {tw['url']} ({len(tw['photos'])} photo(s))]\nCaption: {cap_disp}"
+        )
+        p_list = list(tw["photos"])
+        if not p_list and tw.get("quote") and tw["quote"].get("photos"):
+            p_list = list(tw["quote"]["photos"])
+        for pu in p_list:
+            dkey = _normalize_image_dedup_key(pu)
+            if pu and dkey not in seen_img_keys and len(candidate_urls) < max_extra_images:
+                seen_img_keys.add(dkey)
+                candidate_urls.append(pu)
+
+    downloaded_extra: list[tuple[bytes, str, str]] = []
+    if candidate_urls:
+        dl_sem = asyncio.Semaphore(6)
+
+        async def _bounded_dl(img_u: str):
+            async with dl_sem:
+                return await _download_remote_image_safe(img_u)
+
+        results = await asyncio.gather(*[_bounded_dl(u) for u in candidate_urls], return_exceptions=True)
+        for img_u, res in zip(candidate_urls, results):
+            if isinstance(res, tuple) and len(res) == 2:
+                downloaded_extra.append((res[0], res[1], img_u))
+
+    api_log(
+        f"Embed Link (FxTwitter Continuation) -> tail={tail_tweet_id}, "
+        f"extra_parts={len(extra_tweets)}, extra_photos={len(downloaded_extra)} ({time.monotonic() - t0:.2f}s)"
+    )
+    return downloaded_extra, ["\n".join(meta_lines)]
 
 
 async def _fetch_pixiv_artwork_info(illust_id: str) -> tuple[str, list[str]]:
@@ -1204,12 +1340,14 @@ async def collect_embedded_images_and_metadata(
     message: discord.Message,
     ref_msg: discord.Message | None = None,
     max_images: int = MAX_BATCH_IMAGES,
+    max_parts: int = 6,
 ) -> tuple[list[tuple[bytes, str, str]], list[str], set[str]]:
     """
     Resolves X/Twitter (with multi-part thread continuation), Pixiv, Bluesky, direct image URLs,
     and Discord native embeds with ZERO unnecessary 1.0s embed sleep on API-handled social links.
     """
-    effective_cap = min(MAX_BATCH_IMAGES, max(1, max_images))
+    ceiling_cap = max(MAX_BATCH_IMAGES, int(max_images or MAX_BATCH_IMAGES))
+    effective_cap = min(ceiling_cap, max(1, int(max_images or MAX_BATCH_IMAGES)))
     downloaded_images: list[tuple[bytes, str, str]] = []
     metadata_sections: list[str] = []
     handled_urls: set[str] = set()
@@ -1247,7 +1385,9 @@ async def collect_embedded_images_and_metadata(
         if tw_m:
             handled_urls.add(url)
             screen_name, tweet_id = tw_m.group(1), tw_m.group(2)
-            tw_meta, tw_photos = await _fetch_x_twitter_post_info(screen_name, tweet_id)
+            tw_meta, tw_photos = await _fetch_x_twitter_post_info(
+                screen_name, tweet_id, max_parts=max_parts, max_images=effective_cap
+            )
             if tw_meta:
                 resolved_social_api_post = True
                 metadata_sections.append(f"=== Embedded X (Twitter) Post Metadata & Caption ===\n{tw_meta}")
