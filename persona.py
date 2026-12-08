@@ -70,9 +70,17 @@ _TOFU_PUA_REGEX = re.compile(r"[\uE000-\uF8FF\uFFFD]")
 _INLINE_CODE_OR_LINK_MASK_REGEX = re.compile(
     r"```[\s\S]*?```|`[^`\n]+`|\[[^\]]*\]\([^)]+\)|https?://\S+|<a?:[A-Za-z0-9_]+:\d+>|<[@#][!&]?\d+>|@[A-Za-z0-9_.-]+"
 )
+_THAI_LETTER_CLASS = r"[\u0E01-\u0E3A\u0E40-\u0E4E]"
 _THAI_LATIN_HYBRID_REGEX = re.compile(
-    r"(?:[\u0E01-\u0E4E]+[a-z]{2,12}(?![A-Za-z0-9_./:-])|[a-z]{2,12}[\u0E01-\u0E4E]+)"
+    rf"(?:{_THAI_LETTER_CLASS}+[a-z]{{1,12}}(?![A-Za-z0-9_./:-])|(?<![A-Za-z0-9_./:])[a-z]{{1,12}}{_THAI_LETTER_CLASS}+)"
 )
+_SPACING_SHIELD_REGEX = re.compile(
+    r"(\x00\x01\d+\x01\x00|\[[^\]\n]*\]\([^)\s]+\)|https?://\S+|<a?:[A-Za-z0-9_]+:\d+>|<[@#][!&]?\d+>|@[A-Za-z0-9_.-]+)"
+)
+_THAI_DIGIT_RIGHT_RE = re.compile(rf"({_THAI_LETTER_CLASS})([0-9])")
+_DIGIT_THAI_RIGHT_RE = re.compile(rf"([0-9])({_THAI_LETTER_CLASS})")
+_THAI_LATIN_RIGHT_RE = re.compile(rf"({_THAI_LETTER_CLASS})([A-Z]|[a-z][A-Za-z])")
+_LATIN_THAI_RIGHT_RE = re.compile(rf"([A-Z]|(?<![\u0E01-\u0E3A\u0E40-\u0E4E])[A-Za-z0-9]{{2,}})({_THAI_LETTER_CLASS})")
 _TRUSTED_METADATA_LINE_REGEX = re.compile(
     r"^(?:Author\s*/\s*Artist|Artist\s*/\s*Illustrator|Author|Embed Title|Page Title|"
     r"Post Caption\s*/\s*Title Text|Artwork Title\s*/\s*Caption|Caption|Site|Genre\s*/\s*Tags|"
@@ -784,6 +792,28 @@ def get_speaker_volatile_context(user=None) -> str:
     return get_speaker_volatile_memory_context(user)
 
 
+def _normalize_thai_script_spacing(segment: str) -> str:
+    """
+    Inserts clean spaces between directly adjacent Thai letters and ASCII digits or
+    Latin words (e.g. `เกรดA` -> `เกรด A`, `วิตามินC` -> `วิตามิน C`, `10เมตร` -> `10 เมตร`,
+    `ใช้eSIMบนiOS` -> `ใช้ eSIM บน iOS`) while shielding inline code, URLs, Markdown links,
+    Discord mentions/emojis, `@handles`, and `฿` (`\u0E3F`).
+    """
+    if not segment:
+        return segment
+    parts = _SPACING_SHIELD_REGEX.split(segment)
+    for idx in range(0, len(parts), 2):
+        chunk = parts[idx]
+        if not chunk:
+            continue
+        chunk = _THAI_DIGIT_RIGHT_RE.sub(r"\1 \2", chunk)
+        chunk = _DIGIT_THAI_RIGHT_RE.sub(r"\1 \2", chunk)
+        chunk = _THAI_LATIN_RIGHT_RE.sub(r"\1 \2", chunk)
+        chunk = _LATIN_THAI_RIGHT_RE.sub(r"\1 \2", chunk)
+        parts[idx] = chunk
+    return "".join(parts)
+
+
 def _sanitize_prose_segment(
     segment: str,
     allow_cjk: bool,
@@ -927,6 +957,8 @@ def _sanitize_prose_segment(
             s,
         )
     s = re.sub(r"(?:^|\n)\s*\*\*\s*สรุป\s*:\*\*\s*", "\n\n", s)
+    # Insert clean spacing between adjacent Thai letters and ASCII Latin/digits
+    s = _normalize_thai_script_spacing(s)
     # Collapse consecutive spaces inside prose lines without touching indentation or newlines
     s = re.sub(r"(?<=[^\n ]) {2,}", " ", s)
     if _inline_code_spans:

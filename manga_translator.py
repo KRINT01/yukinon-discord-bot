@@ -2844,7 +2844,25 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
     except Exception as e:
         api_log(f"MangaSingle [req={req_id}] Tier 2 AI Studio Gemma 4 warning: {e}")
 
-    # Tier 2.5: OpenRouter Vision Fallback (`nvidia/nemotron-3.5-super-vl:free`) when Google AI Studio is down
+    # Tier 3: Cloudflare Gemma 4 Vision (fast & reliable single-page failover ahead of OpenRouter)
+    try:
+        cf_content = await call_cloudflare_vision_chat(
+            manga_system_instruction,
+            mime_type,
+            b64_img,
+            max_tokens=4096,
+            purpose=f"MangaSingleCF[{req_id}]",
+        )
+        if cf_content:
+            bubbles, summary = _parse_manga_bubbles_json(
+                cf_content, target_lang_name=target_lang_name
+            )
+            if bubbles and _consider_candidate("Tier 3 Cloudflare Gemma 4", bubbles, summary):
+                return bubbles, summary, cv_bubbles
+    except Exception as e:
+        api_log(f"MangaSingle [req={req_id}] Tier 3 Cloudflare Gemma 4 warning: {e}")
+
+    # Tier 3.5: OpenRouter Vision Fallback (`nvidia/nemotron-3.5-super-vl:free`)
     if (
         OPENROUTER_API_KEY
         and OPENROUTER_MANGA_MODEL
@@ -2863,27 +2881,10 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                 bubbles, summary = _parse_manga_bubbles_json(
                     or_content, target_lang_name=target_lang_name
                 )
-                if bubbles and _consider_candidate("Tier 2.5 OpenRouter Nemotron", bubbles, summary):
+                if bubbles and _consider_candidate("Tier 3.5 OpenRouter Nemotron", bubbles, summary):
                     return bubbles, summary, cv_bubbles
         except Exception as e:
-            api_log(f"MangaSingle [req={req_id}] Tier 2.5 OpenRouter warning: {e}")
-
-    try:
-        cf_content = await call_cloudflare_vision_chat(
-            manga_system_instruction,
-            mime_type,
-            b64_img,
-            max_tokens=4096,
-            purpose=f"MangaSingleCF[{req_id}]",
-        )
-        if cf_content:
-            bubbles, summary = _parse_manga_bubbles_json(
-                cf_content, target_lang_name=target_lang_name
-            )
-            if bubbles and _consider_candidate("Tier 3 Cloudflare Gemma 4", bubbles, summary):
-                return bubbles, summary, cv_bubbles
-    except Exception as e:
-        api_log(f"MangaSingle [req={req_id}] Tier 3 Cloudflare Gemma 4 warning: {e}")
+            api_log(f"MangaSingle [req={req_id}] Tier 3.5 OpenRouter warning: {e}")
 
     # Tier 4: Groq Qwen 3.8 27B Vision (`qwen/qwen3.8-27b`)
     if GROQ_API_KEY:

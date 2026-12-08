@@ -2146,7 +2146,7 @@ async def call_openrouter_multi_image_manga_batch(
         "temperature": 0.1,
         "max_tokens": int(max_tokens),
         "response_format": {"type": "json_object"},
-        "reasoning": {"effort": "low", "exclude": True},
+        "reasoning": {"enabled": False},
     }
 
     session = get_http_session()
@@ -2187,7 +2187,8 @@ async def call_openrouter_multi_image_manga_batch(
                 state.record_provider_call("openrouter")
                 api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} 200 OK ({elapsed:.2f}s)")
                 return content
-            api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} HTTP 200 empty output ({elapsed:.2f}s)")
+            state.openrouter_manga_cooldown_until = time.time() + 120.0
+            api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} HTTP 200 empty output ({elapsed:.2f}s); cooldown 120s")
             return ""
 
         if status == 400 and attempt == 0:
@@ -2266,7 +2267,7 @@ async def call_openrouter_multi_image_vision(
         "messages": [{"role": "user", "content": user_content}],
         "temperature": 0.1,
         "max_tokens": int(max_tokens),
-        "reasoning": {"effort": "low", "exclude": True},
+        "reasoning": {"enabled": False},
     }
 
     session = get_http_session()
@@ -2307,6 +2308,8 @@ async def call_openrouter_multi_image_vision(
                 state.record_provider_call("openrouter")
                 api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} 200 OK ({elapsed:.2f}s)")
                 return content
+            state.openrouter_manga_cooldown_until = time.time() + 120.0
+            api_log(f"OpenRouter ({purpose}) -> {OPENROUTER_MANGA_MODEL} HTTP 200 empty output ({elapsed:.2f}s); cooldown 120s")
             return ""
 
         if status == 400 and attempt == 0 and "reasoning" in payload:

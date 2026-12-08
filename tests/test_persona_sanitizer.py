@@ -207,5 +207,33 @@ class UniversalUnicodeScriptValidatorTests(unittest.TestCase):
         self.assertAlmostEqual(plan["foreign_script_prob"], 0.93)
 
 
+    def test_single_letter_thai_latin_bpe_leak_detected_and_thai_spacing_normalized(self):
+        # 1. Single lowercase Latin char glued inside/after Thai (e.g. `เสียงรบเรี้ยvขอ...`) MUST be flagged
+        self.assertTrue(
+            persona.detect_mixed_script_corruption("ทั้งเสียงทักเรื่องหน้าอก เสียงรบเรี้ยvขอคำแนะนำเรื่องลามก")
+        )
+        self.assertTrue(persona.detect_mixed_script_corruption("เสียงรบเรี้ยv"))
+
+        # 2. Normal unspaced Thai+Uppercase/Digits/Brand words do NOT trigger LLM ScriptRepair...
+        self.assertEqual(
+            persona.detect_mixed_script_corruption("เกรดA, วิตามินC, ไซส์M, รุ่นX, 10เมตร, ใช้eSIMกับiPhone16Pro"),
+            [],
+        )
+
+        # 3. ...and are deterministically spaced by sanitize_yukino_output() while preserving 500฿, URLs, backticks, @handles
+        self.assertEqual(
+            clean("เกรดA, วิตามินC, ไซส์M, รุ่นX, 10เมตร"),
+            "เกรด A, วิตามิน C, ไซส์ M, รุ่น X, 10 เมตร",
+        )
+        self.assertEqual(
+            clean("ใช้eSIMบนiOSกับiPhone16Pro ราคา500บาท หรือ 500฿ ใน 10Ω 5μs"),
+            "ใช้ eSIM บน iOS กับ iPhone16Pro ราคา 500 บาท หรือ 500฿ ใน 10Ω 5μs",
+        )
+        self.assertEqual(
+            clean("เช็ค `10เมตร` และ https://x.com/test/10เมตร กับ @ai_TSF_ui ค่ะ"),
+            "เช็ค `10เมตร` และ https://x.com/test/10เมตร กับ @ai_TSF_ui ค่ะ",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

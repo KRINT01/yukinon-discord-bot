@@ -2378,6 +2378,36 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                 detected,
             )
         )
+    elif not page_is_color:
+        # B&W pages with 0 classic enclosed bubbles (e.g. radial-line flash bubbles or
+        # figure-8 fused edge bubbles) run Pass A5 first (filters thin radial spokes &
+        # verifies solid printed ink) before falling back to Pass C.
+        detected.extend(
+            _detect_uncovered_flash_and_open_text_cv2(
+                vis_gray,
+                vis_chroma,
+                already_covered,
+            )
+        )
+        if detected:
+            detected.extend(
+                _detect_uncovered_white_halo_whispers_cv2(
+                    vis_gray,
+                    vis_chroma,
+                    already_covered,
+                    detected,
+                )
+            )
+        else:
+            detected.extend(
+                _detect_white_outlined_text_clusters_cv2(
+                    vis_gray,
+                    vis_chroma,
+                    is_color=False,
+                    covered_vis_mask=None,
+                    has_sheet_ui=False,
+                )
+            )
     elif (not detected) or (page_is_color and not has_classic_bubble):
         cov_vis = (
             cv2.dilate(
