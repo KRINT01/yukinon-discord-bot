@@ -176,7 +176,7 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
         self.assertIsNotNone(grid)
         self.assertTrue(grid.startswith(b"\xff\xd8"))
 
-    def test_gemma_4_on_demand_inspect_uses_31b_primary_and_falls_back_to_26b(self):
+    def test_gemma_4_on_demand_inspect_uses_26b_primary_and_falls_back_to_31b(self):
         sample_jpg = _make_sample_jpeg(gradient=True)
         called_urls = []
 
@@ -197,7 +197,7 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
         class _FakeSession:
             def post(self, url, **kwargs):
                 called_urls.append(url)
-                if "gemma-4-31b-it" in url:
+                if "gemma-4-26b-a4b-it" in url:
                     return _FakeResp(503, {})
                 return _FakeResp(
                     200,
@@ -214,8 +214,8 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
 
         self.assertIn("ไม่พบบุคคล", out)
         self.assertEqual(len(called_urls), 2)
-        self.assertIn("gemma-4-31b-it", called_urls[0])
-        self.assertIn("gemma-4-26b-a4b-it", called_urls[1])
+        self.assertIn("gemma-4-26b-a4b-it", called_urls[0])
+        self.assertIn("gemma-4-31b-it", called_urls[1])
 
 
     def test_doorbell_http_500_falls_back_to_standard_and_channel_main_and_caches(self):

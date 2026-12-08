@@ -42,7 +42,7 @@ def _make_frame_jpeg(
     dr = ImageDraw.Draw(im)
     for x in range(0, size[0], 32):
         dr.rectangle([x, 30, x + 12, 145], fill=(base_rgb[0] + 15, base_rgb[1] + 15, base_rgb[2] + 15))
-    dr.rectangle([4, 4, 150, 18], fill=top_clock_rgb)
+    dr.rectangle([4, 4, 110, 16], fill=top_clock_rgb)
     if object_box:
         dr.rectangle(object_box, fill=object_rgb)
     buf = io.BytesIO()
@@ -53,6 +53,9 @@ def _make_frame_jpeg(
 class ProtectWatcherPhase2Tests(unittest.TestCase):
     def setUp(self):
         pw._prev_gray_frames.clear()
+        pw._clear_gray_frames.clear()
+        pw._camera_had_target.clear()
+        pw._last_poll_ts.clear()
         pw._last_sweep_ts.clear()
         pw._last_alert_state.clear()
         pw._camera_snoozed_until.clear()
@@ -403,6 +406,183 @@ class ProtectWatcherPhase2Tests(unittest.TestCase):
             # Midpoint of top edge (x=291, y=108) must NOT have a closed line (corner brackets only!)
             r_m, g_m, b_m = px[291, 108]
             self.assertLess(abs(b_m - r_m), 25)
+
+
+    def test_schedule_overnight_repeat_weekdays_and_once_expiration(self):
+        tz = ZoneInfo("Asia/Bangkok")
+        # 1. Overnight 08.00-05.30 daily
+        self.assertEqual(pw.normalize_schedule_spec("08.00-05.30"), "08.00-05.30")
+        self.assertTrue(pw.is_time_in_schedule("08.00-05.30", datetime(2026, 12, 8, 8, 0, tzinfo=tz)))
+        self.assertTrue(pw.is_time_in_schedule("08.00-05.30", datetime(2026, 12, 8, 23, 59, tzinfo=tz)))
+        self.assertTrue(pw.is_time_in_schedule("08.00-05.30", datetime(2026, 12, 9, 5, 29, tzinfo=tz)))
+        self.assertFalse(pw.is_time_in_schedule("08.00-05.30", datetime(2026, 12, 9, 5, 30, tzinfo=tz)))
+        self.assertFalse(pw.is_time_in_schedule("08.00-05.30", datetime(2026, 12, 9, 7, 59, tzinfo=tz)))
+
+        # 2. Overnight weekdays: Fri 08.00 -> Sat 05.30 finishes on Saturday morning, then rests all weekend!
+        # 2026-12-11 is Friday, 2026-12-12 is Saturday, 2026-12-13 is Sunday, 2026-12-14 is Monday
+        spec_wd = pw.normalize_schedule_spec("08.00-05.30 weekdays")
+        self.assertEqual(spec_wd, "08.00-05.30 weekdays")
+        self.assertTrue(pw.is_time_in_schedule(spec_wd, datetime(2026, 12, 11, 22, 0, tzinfo=tz)))
+        self.assertTrue(pw.is_time_in_schedule(spec_wd, datetime(2026, 12, 12, 4, 30, tzinfo=tz)))
+        self.assertFalse(pw.is_time_in_schedule(spec_wd, datetime(2026, 12, 12, 5, 30, tzinfo=tz)))
+        self.assertFalse(pw.is_time_in_schedule(spec_wd, datetime(2026, 12, 12, 14, 0, tzinfo=tz)))
+        self.assertFalse(pw.is_time_in_schedule(spec_wd, datetime(2026, 12, 13, 3, 0, tzinfo=tz)))
+        self.assertTrue(pw.is_time_in_schedule(spec_wd, datetime(2026, 12, 14, 8, 5, tzinfo=tz)))
+
+        # 3. Non-repeating `once`: created Tue 19:00 -> active until Wed 05:30, then expires and prunes!
+        t_set = datetime(2026, 12, 8, 19, 0, tzinfo=tz)
+        spec_once = pw.normalize_schedule_spec("08.00-05.30 once", now_dt=t_set)
+        self.assertEqual(spec_once, "08.00-05.30 once@2026-12-08")
+        self.assertTrue(pw.is_time_in_schedule(spec_once, datetime(2026, 12, 8, 20, 0, tzinfo=tz)))
+        self.assertTrue(pw.is_time_in_schedule(spec_once, datetime(2026, 12, 9, 5, 25, tzinfo=tz)))
+        self.assertFalse(pw.is_time_in_schedule(spec_once, datetime(2026, 12, 9, 5, 30, tzinfo=tz)))
+        self.assertTrue(pw.is_schedule_expired(spec_once, datetime(2026, 12, 9, 5, 30, tzinfo=tz)))
+
+        cfg = pw.normalize_watch_config({"mode": "home", "camera_settings": {"c9": {"schedule": spec_once, "interval_sec": 10}}})
+        self.assertTrue(pw.prune_expired_once_schedules(cfg, datetime(2026, 12, 9, 5, 35, tzinfo=tz)))
+        self.assertNotIn("schedule", cfg["camera_settings"]["c9"])
+        self.assertEqual(cfg["camera_settings"]["c9"]["interval_sec"], 10)
+
+    def test_per_camera_settings_inheritance_and_independent_polling(self):
+        cam9 = {"id": "c9", "index": 9, "name": "Rear Side", "group": "outdoor", "state": "CONNECTED"}
+        cam6 = {"id": "c6", "index": 6, "name": "Front Outdoor", "group": "outdoor", "state": "CONNECTED"}
+        wcfg = pw.normalize_watch_config({
+            "mode": "away",
+            "alert_channel_id": 555666,
+            "interval_sec": 60,
+            "sensitivity": "normal",
+            "camera_settings": {
+                "c9": {"interval_sec": 10, "sensitivity": "high", "zone": [25, 0, 58, 38], "cooldown_min": 2},
+            },
+        })
+        eff9 = pw.get_effective_camera_settings(cam9, wcfg)
+        eff6 = pw.get_effective_camera_settings(cam6, wcfg)
+        self.assertEqual(eff9["interval_sec"], 10)
+        self.assertEqual(eff9["sensitivity"], "high")
+        self.assertEqual(eff9["zone"], [25, 0, 58, 38])
+        self.assertEqual(eff9["cooldown_min"], 2)
+        self.assertEqual(eff6["interval_sec"], 60)
+        self.assertEqual(eff6["sensitivity"], "normal")
+        self.assertIsNone(eff6["zone"])
+
+        # Independent polling: after first poll, advancing 12s polls ONLY cam9 (10s), skipping cam6 (60s)!
+        polled_ids = []
+
+        async def _fake_eval(cam, cfg, **kw):
+            polled_ids.append(cam["id"])
+            return {"cam": cam, "status": "still", "should_alert": False}
+
+        class _FakeBot:
+            def get_channel(self, cid):
+                return types.SimpleNamespace(id=cid)
+
+        pw._last_poll_ts.clear()
+        with (
+            patch.object(pw, "is_protect_configured", return_value=True),
+            patch.object(pw, "get_watch_config", return_value=wcfg),
+            patch.object(pw, "_should_skip_tick_for_resources", return_value=""),
+            patch.object(pw, "list_cameras_async", return_value=[cam9, cam6]),
+            patch.object(pw, "evaluate_camera_once_async", side_effect=_fake_eval),
+        ):
+            r1 = asyncio.run(pw.run_watch_tick_async(_FakeBot(), respect_per_camera_interval=True))
+            self.assertEqual(r1["polled"], 2)
+            # Simulate 12 seconds elapsed since both were polled
+            now_m = pw.time.monotonic()
+            pw._last_poll_ts["c9"] = now_m - 12.0
+            pw._last_poll_ts["c6"] = now_m - 12.0
+            polled_ids.clear()
+            r2 = asyncio.run(pw.run_watch_tick_async(_FakeBot(), respect_per_camera_interval=True))
+            self.assertEqual(r2["polled"], 1)
+            self.assertEqual(polled_ids, ["c9"])
+
+    @unittest.skipUnless(_HAS_REAL_PIL and _HAS_REAL_CV2, "Requires Pillow + OpenCV")
+    def test_top_left_osd_mask_roi_zone_and_empty_scene_departure_skip(self):
+        # 1. Motion in top-center door area (x=125..170, y=4..42) is NO LONGER masked by top-left OSD clock!
+        empty = _make_frame_jpeg(base_rgb=(90, 100, 110), top_clock_rgb=(250, 250, 250))
+        door_person = _make_frame_jpeg(
+            base_rgb=(90, 100, 110),
+            top_clock_rgb=(20, 20, 20),
+            object_box=[125, 4, 165, 48],
+            object_rgb=(245, 245, 245),
+        )
+        # Inside door ROI [35, 0, 58, 35], that small door person is a HUGE fraction of the ROI -> motion!
+        pw._clear_gray_frames.clear()
+        pw._camera_had_target.clear()
+        r_init = pw.analyze_motion_diff_sync("c9", empty, cam_group="outdoor", sensitivity="normal", roi_zone=[35, 0, 58, 35])
+        self.assertEqual(r_init["status"], "baseline_init")
+        r_enter = pw.analyze_motion_diff_sync("c9", door_person, cam_group="outdoor", sensitivity="normal", roi_zone=[35, 0, 58, 35])
+        self.assertEqual(r_enter["status"], "motion")
+        self.assertTrue(r_enter["has_motion"])
+
+        # 2. Simulate Vision confirmed target present, then person walks out (returns to `empty`) -> departure_clear!
+        pw._camera_had_target["c9"] = True
+        r_leave = pw.analyze_motion_diff_sync("c9", empty, cam_group="outdoor", sensitivity="normal", roi_zone=[35, 0, 58, 35])
+        self.assertEqual(r_leave["status"], "departure_clear")
+        self.assertFalse(r_leave["has_motion"])
+
+        # 3. Motion OUTSIDE the ROI (right side x=240..300) is ignored completely!
+        outside = _make_frame_jpeg(base_rgb=(90, 100, 110), object_box=[240, 60, 305, 140], object_rgb=(245, 245, 245))
+        r_out = pw.analyze_motion_diff_sync("c9", outside, cam_group="outdoor", sensitivity="normal", roi_zone=[35, 0, 58, 35])
+        self.assertEqual(r_out["status"], "still")
+        self.assertFalse(r_out["has_motion"])
+
+    @unittest.skipUnless(_HAS_REAL_PIL, "Pillow not installed in local test environment")
+    def test_supersampled_small_icon_pill_stacking_distant_box_and_zone_preview(self):
+        from PIL import Image
+
+        # Distant small human box (width 10/1000) is now preserved instead of discarded!
+        raw = '{"human_detected": true, "human_count": 1, "alert_categories": ["human"], "detections": [{"label": "human", "confidence": 0.90, "box_2d": [290, 585, 385, 595]}]}'
+        parsed = pw.parse_vision_detection_json(raw)
+        self.assertEqual(len(parsed["detections"]), 1)
+
+        # Two closely overlapping humans render cleanly on 640x360 without crashing or corrupting dimensions
+        src = _make_frame_jpeg(base_rgb=(75, 78, 82), size=(640, 360))
+        close_dets = [
+            {"label": "human", "confidence": 0.95, "box_2d": [260, 510, 590, 560], "source": "vision"},
+            {"label": "human", "confidence": 0.92, "box_2d": [270, 540, 590, 600], "source": "vision"},
+        ]
+        out = pw.render_detection_overlay_jpeg_sync(src, close_dets, matched_categories=["human"])
+        with Image.open(io.BytesIO(out)) as im:
+            self.assertEqual(im.size, (640, 360))
+
+        # Oversized tree/shadow motion fallback (>24% width) is ignored cleanly
+        untouched = pw.render_detection_overlay_jpeg_sync(
+            src, [], matched_categories=["human"], fallback_motion_box_2d=[100, 500, 550, 820]
+        )
+        self.assertEqual(untouched, src)
+
+        # Zone preview helper renders valid JPEG with identical dimensions
+        zp = pw.render_zone_preview_jpeg_sync(src, [25, 0, 58, 38], cam_label="Rear Side")
+        self.assertNotEqual(zp, src)
+        with Image.open(io.BytesIO(zp)) as im:
+            self.assertEqual(im.size, (640, 360))
+
+    def test_gemma_vision_sends_minimal_thinking_and_26b_first(self):
+        captured = []
+
+        class _FakeResp:
+            status = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def json(self):
+                return {"candidates": [{"content": {"parts": [{"text": '{"human_detected": false}'}]}}]}
+
+        class _FakeSession:
+            def post(self, url, **kwargs):
+                captured.append((url, kwargs.get("json"), kwargs.get("timeout")))
+                return _FakeResp()
+
+        with (
+            patch.object(config, "GEMINI_API_KEY", "test-key"),
+            patch.object(up, "get_http_session", return_value=_FakeSession()),
+        ):
+            txt, mod = asyncio.run(
+                up.call_protect_gemma_vision_async(_make_frame_jpeg(), "check", provider_mode="google")
+            )
+        self.assertIn("human_detected", txt)
+        self.assertEqual(mod, "gemma-4-26b-a4b-it")
+        self.assertEqual(captured[0][1]["generationConfig"]["thinkingConfig"]["thinkingLevel"], "MINIMAL")
+        self.assertIn("inlineData", captured[0][1]["contents"][0]["parts"][0])
 
 
 if __name__ == "__main__":

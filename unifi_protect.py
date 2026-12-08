@@ -51,8 +51,8 @@ _camera_snapshot_params_cache: dict[str, dict[str, str] | None] = {}
 _resolved_console_id_cache: str = ""
 _snapshot_semaphore: asyncio.Semaphore | None = None
 _active_peek_tasks: dict[tuple[int, str], asyncio.Task] = {}
-PROTECT_GEMMA_TIMEOUT_SEC = 8.0
-PROTECT_GEMMA_ERROR_COOLDOWN_SEC = 120.0
+PROTECT_GEMMA_TIMEOUT_SEC = 12.0
+PROTECT_GEMMA_ERROR_COOLDOWN_SEC = 300.0
 _gemma_vision_cooldown_until: dict[str, float] = {}
 
 
@@ -681,64 +681,71 @@ async def call_protect_gemma_vision_async(
     last_err = ""
 
     if use_google:
-        primary_model = getattr(config, "GEMMA_PROTECT_VISION_MODEL", "gemma-4-31b-it").strip() or "gemma-4-31b-it"
-        fallback_model = getattr(config, "GEMMA_VISION_MODEL", "gemma-4-26b-a4b-it").strip() or "gemma-4-26b-a4b-it"
-        candidates = [primary_model] if primary_model == fallback_model else [primary_model, fallback_model]
-        payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"text": prompt_text},
-                        {"inlineData": {"mimeType": mime_type, "data": b64_img}},
-                    ],
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.1,
-                "maxOutputTokens": int(max_output_tokens),
-            },
-        }
+        fast_model = getattr(config, "GEMMA_VISION_MODEL", "gemma-4-26b-a4b-it").strip() or "gemma-4-26b-a4b-it"
+        dense_model = getattr(config, "GEMMA_PROTECT_VISION_MODEL", "gemma-4-31b-it").strip() or "gemma-4-31b-it"
+        candidates = [fast_model] if fast_model == dense_model else [fast_model, dense_model]
         session = get_http_session()
         now_m = time.monotonic()
         for mod in candidates:
             if now_m < float(_gemma_vision_cooldown_until.get(mod, 0.0)):
                 last_err = f"{mod} cooldown"
                 continue
+            payload = {
+                "contents": [
+                    {
+                        "role": "user",
+                        "parts": [
+                            {"inlineData": {"mimeType": mime_type, "data": b64_img}},
+                            {"text": prompt_text},
+                        ],
+                    }
+                ],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "maxOutputTokens": int(max_output_tokens),
+                    "thinkingConfig": {"thinkingLevel": "MINIMAL"},
+                },
+            }
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
-            t0 = time.monotonic()
-            try:
-                async with session.post(
-                    url,
-                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-                    json=payload,
-                    timeout=aiohttp.ClientTimeout(total=PROTECT_GEMMA_TIMEOUT_SEC),
-                ) as resp:
-                    elapsed = time.monotonic() - t0
-                    if resp.status != 200:
-                        last_err = f"{mod} HTTP {resp.status}"
-                        if resp.status == 429:
-                            _gemma_vision_cooldown_until[mod] = time.monotonic() + 60.0
-                        elif resp.status >= 500:
-                            _gemma_vision_cooldown_until[mod] = time.monotonic() + PROTECT_GEMMA_ERROR_COOLDOWN_SEC
-                        api_log(f"Gemma {purpose} -> {mod} HTTP {resp.status} ({elapsed:.2f}s)")
-                        debug_log("protect", "GemmaInspectError", f"cam={cam_name} model={mod} status={resp.status}")
-                        continue
-                    data = await resp.json()
-                    parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
-                    txt = "".join(
-                        p.get("text", "") for p in parts if p.get("text") and not p.get("thought", False)
-                    ).strip()
-                    if txt:
-                        api_log(f"Gemma {purpose} -> {mod} 200 OK ({elapsed:.2f}s)")
-                        config.state.record_provider_call("gemma_ai_studio")
-                        debug_log("protect", "GemmaInspect", f"cam={cam_name} model={mod} chars={len(txt)}", preview=txt)
-                        return txt, mod
-                    last_err = f"{mod} empty output"
-            except Exception as e:
-                _gemma_vision_cooldown_until[mod] = time.monotonic() + PROTECT_GEMMA_ERROR_COOLDOWN_SEC
-                last_err = f"{mod} {type(e).__name__}"
-                api_log(f"Gemma {purpose} -> {mod} error ({type(e).__name__})")
+            for attempt in range(2):
+                t0 = time.monotonic()
+                try:
+                    async with session.post(
+                        url,
+                        headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                        json=payload,
+                        timeout=aiohttp.ClientTimeout(total=PROTECT_GEMMA_TIMEOUT_SEC),
+                    ) as resp:
+                        elapsed = time.monotonic() - t0
+                        if resp.status == 400 and attempt == 0 and "thinkingConfig" in payload["generationConfig"]:
+                            payload["generationConfig"].pop("thinkingConfig", None)
+                            continue
+                        if resp.status != 200:
+                            last_err = f"{mod} HTTP {resp.status}"
+                            if resp.status == 429:
+                                _gemma_vision_cooldown_until[mod] = time.monotonic() + 60.0
+                            elif resp.status >= 500:
+                                _gemma_vision_cooldown_until[mod] = time.monotonic() + PROTECT_GEMMA_ERROR_COOLDOWN_SEC
+                            api_log(f"Gemma {purpose} -> {mod} HTTP {resp.status} ({elapsed:.2f}s)")
+                            debug_log("protect", "GemmaInspectError", f"cam={cam_name} model={mod} status={resp.status}")
+                            break
+                        data = await resp.json()
+                        parts = ((data.get("candidates") or [{}])[0].get("content") or {}).get("parts") or []
+                        txt = "".join(
+                            p.get("text", "") for p in parts if p.get("text") and not p.get("thought", False)
+                        ).strip()
+                        if txt:
+                            api_log(f"Gemma {purpose} -> {mod} 200 OK ({elapsed:.2f}s)")
+                            config.state.record_provider_call("gemma_ai_studio")
+                            debug_log("protect", "GemmaInspect", f"cam={cam_name} model={mod} chars={len(txt)}", preview=txt)
+                            return txt, mod
+                        last_err = f"{mod} empty output"
+                        break
+                except Exception as e:
+                    _gemma_vision_cooldown_until[mod] = time.monotonic() + PROTECT_GEMMA_ERROR_COOLDOWN_SEC
+                    last_err = f"{mod} {type(e).__name__}"
+                    api_log(f"Gemma {purpose} -> {mod} error ({type(e).__name__})")
+                    break
 
     if use_cf:
         try:

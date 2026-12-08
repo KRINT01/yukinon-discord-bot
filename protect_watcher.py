@@ -88,7 +88,8 @@ DEFAULT_WATCH_CONFIG = {
         "outdoor": ["human", "foreign_object"],
         "indoor": ["human", "foreign_object"],
     },
-    "camera_overrides": {},  # cam_id -> "on" | "off" | "24h" | "HH.MM-HH.MM"
+    "camera_overrides": {},  # legacy cam_id -> "on" | "off" | "24h" | "HH.MM-HH.MM[ repeat]" (kept synced)
+    "camera_settings": {},   # cam_id -> {schedule, interval_sec, sensitivity, cooldown_min, sweep_min, targets, overlay, zone}
     "ptz_cameras": {},       # cam_id -> bool
     "baseline_notes": {},    # cam_id -> list[str]
 }
@@ -97,14 +98,43 @@ _TIME_RANGE_RE = re.compile(
     r"^\s*(\d{1,2})[:.](\d{2})\s*(?:-|–|ถึง|to)\s*(\d{1,2})[:.](\d{2})\s*$",
     re.IGNORECASE,
 )
+_TIME_RANGE_WITH_REPEAT_RE = re.compile(
+    r"^\s*(\d{1,2}[:.]\d{2}\s*(?:-|–|ถึง|to)\s*\d{1,2}[:.]\d{2})(?:\s+(.+?))?\s*$",
+    re.IGNORECASE,
+)
+
+_WEEKDAY_CANON = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+_WEEKDAY_ALIASES = {
+    "mon": 0, "monday": 0, "จ": 0, "จันทร์": 0,
+    "tue": 1, "tues": 1, "tuesday": 1, "อ": 1, "อังคาร": 1,
+    "wed": 2, "wednesday": 2, "พ": 2, "พุธ": 2,
+    "thu": 3, "thur": 3, "thurs": 3, "thursday": 3, "พฤ": 3, "พฤหัส": 3, "พฤหัสบดี": 3,
+    "fri": 4, "friday": 4, "ศ": 4, "ศุกร์": 4,
+    "sat": 5, "saturday": 5, "ส": 5, "เสาร์": 5,
+    "sun": 6, "sunday": 6, "อา": 6, "อาทิตย์": 6,
+}
+_ZONE_PRESETS = {
+    "left": [0, 0, 50, 100],
+    "right": [50, 0, 100, 100],
+    "top": [0, 0, 100, 50],
+    "bottom": [0, 50, 100, 100],
+    "center": [20, 20, 80, 80],
+    "top-left": [0, 0, 50, 50],
+    "top-right": [50, 0, 100, 50],
+    "bottom-left": [0, 50, 50, 100],
+    "bottom-right": [50, 50, 100, 100],
+}
 
 # Transient in-RAM watcher state (never written to disk)
 _watcher_task: asyncio.Task | None = None
-_prev_gray_frames: dict[str, tuple[object, float]] = {}  # cam_id -> (small_gray_frame, raw_mean)
-_last_sweep_ts: dict[str, float] = {}                    # cam_id -> monotonic ts
-_last_alert_state: dict[tuple[str, str], dict] = {}      # (cam_id, category) -> {"ts": float, "human_count": int}
-_camera_snoozed_until: dict[str, float] = {}             # cam_id -> wall time.time()
-_camera_fail_backoff_until: dict[str, float] = {}        # cam_id -> monotonic ts
+_prev_gray_frames: dict[str, tuple[object, float]] = {}   # cam_id -> (small_gray_frame, raw_mean)
+_clear_gray_frames: dict[str, tuple[object, float]] = {}  # cam_id -> (known_empty_small_gray, raw_mean)
+_camera_had_target: dict[str, bool] = {}                  # cam_id -> True when last Vision check saw target
+_last_poll_ts: dict[str, float] = {}                      # cam_id -> monotonic ts of last poll
+_last_sweep_ts: dict[str, float] = {}                     # cam_id -> monotonic ts
+_last_alert_state: dict[tuple[str, str], dict] = {}       # (cam_id, category) -> {"ts": float, "human_count": int}
+_camera_snoozed_until: dict[str, float] = {}              # cam_id -> wall time.time()
+_camera_fail_backoff_until: dict[str, float] = {}         # cam_id -> monotonic ts
 _camera_consec_errors: dict[str, int] = {}
 
 _daily_stats: dict = {
@@ -113,6 +143,7 @@ _daily_stats: dict = {
     "snapshots_ok": 0,
     "snapshots_err": 0,
     "motion_triggers": 0,
+    "departure_skips": 0,
     "static_sweeps": 0,
     "ptz_shifts": 0,
     "vision_google": 0,
@@ -136,6 +167,7 @@ def _reset_daily_stats_if_needed(now_dt: datetime | None = None) -> None:
             "snapshots_ok": 0,
             "snapshots_err": 0,
             "motion_triggers": 0,
+            "departure_skips": 0,
             "static_sweeps": 0,
             "ptz_shifts": 0,
             "vision_google": 0,
@@ -146,8 +178,11 @@ def _reset_daily_stats_if_needed(now_dt: datetime | None = None) -> None:
 
 
 def parse_schedule_range(spec: str) -> tuple[int, int] | None:
-    """Parses `HH.MM-HH.MM` or `HH:MM-HH:MM` into `(start_minutes, end_minutes)`."""
-    m = _TIME_RANGE_RE.match(spec or "")
+    """Parses `HH.MM-HH.MM` or `HH:MM-HH:MM` (with optional repeat suffix) into `(start_minutes, end_minutes)`."""
+    s = (spec or "").strip()
+    m_full = _TIME_RANGE_WITH_REPEAT_RE.match(s)
+    range_part = m_full.group(1) if m_full else s
+    m = _TIME_RANGE_RE.match(range_part or "")
     if not m:
         return None
     sh, sm, eh, em = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
@@ -158,48 +193,229 @@ def parse_schedule_range(spec: str) -> tuple[int, int] | None:
     return sh * 60 + sm, (eh % 24) * 60 + em
 
 
+def _parse_repeat_clause(repeat_raw: str | None) -> tuple[str, set[int] | None, str | None] | None:
+    """
+    Parses a schedule repeat suffix into `(kind, weekday_set, once_start_date_iso)`.
+    Supports: `daily`, `weekdays`/`mon-fri`, `weekends`/`sat-sun`, custom days (`mon,wed,fri`),
+    `once`, and anchored `once@YYYY-MM-DD`. Returns None if invalid.
+    """
+    r = (repeat_raw or "").strip().lower()
+    if not r or r in ("daily", "everyday", "repeat", "ทุกวัน"):
+        return ("daily", None, None)
+    if r in ("weekdays", "weekday", "mon-fri", "workdays", "วันธรรมดา", "จ-ศ"):
+        return ("weekdays", {0, 1, 2, 3, 4}, None)
+    if r in ("weekends", "weekend", "sat-sun", "วันหยุด", "ส-อา"):
+        return ("weekends", {5, 6}, None)
+    if r in ("once", "1", "ครั้งเดียว", "norepeat", "no-repeat"):
+        return ("once", None, None)
+    m_once = re.match(r"^once@(\d{4}-\d{2}-\d{2})$", r)
+    if m_once:
+        try:
+            datetime.strptime(m_once.group(1), "%Y-%m-%d")
+            return ("once", None, m_once.group(1))
+        except Exception:
+            return None
+
+    # Day range like `mon-thu` or comma/space-separated day list like `mon,wed,fri`
+    m_rng = re.match(r"^([a-z\u0E00-\u0E7F]+)\s*[-–]\s*([a-z\u0E00-\u0E7F]+)$", r)
+    if m_rng and m_rng.group(1) in _WEEKDAY_ALIASES and m_rng.group(2) in _WEEKDAY_ALIASES:
+        d0 = _WEEKDAY_ALIASES[m_rng.group(1)]
+        d1 = _WEEKDAY_ALIASES[m_rng.group(2)]
+        days: set[int] = set()
+        cur = d0
+        for _ in range(7):
+            days.add(cur)
+            if cur == d1:
+                break
+            cur = (cur + 1) % 7
+        return ("days", days, None)
+
+    toks = [t.strip() for t in re.split(r"[\s,]+", r) if t.strip()]
+    if toks and all(t in _WEEKDAY_ALIASES for t in toks):
+        return ("days", {_WEEKDAY_ALIASES[t] for t in toks}, None)
+    return None
+
+
+def _compute_once_start_date_iso(start_m: int, end_m: int, now_dt: datetime) -> str:
+    """Computes the YYYY-MM-DD start date of the active or next occurrence of `(start_m, end_m)`."""
+    from datetime import timedelta
+    cur_m = now_dt.hour * 60 + now_dt.minute
+    if start_m > end_m:
+        # Overnight window (e.g. 08.00-05.30): if we're in the 00:00..05:30 tail, window started yesterday
+        if cur_m < end_m:
+            return (now_dt.date() - timedelta(days=1)).isoformat()
+        return now_dt.date().isoformat()
+    # Same-day window (e.g. 08.00-18.00): if already past end_m today, target tomorrow's window
+    if start_m < end_m and cur_m >= end_m:
+        return (now_dt.date() + timedelta(days=1)).isoformat()
+    return now_dt.date().isoformat()
+
+
 def is_valid_schedule_spec(spec: str) -> bool:
     s = (spec or "").strip().lower()
     if s in ("off", "ปิด", "24h", "always", "allday", "ตลอดวัน", "24/7"):
         return True
-    return parse_schedule_range(s) is not None
+    m_full = _TIME_RANGE_WITH_REPEAT_RE.match(s)
+    if not m_full:
+        return False
+    if parse_schedule_range(m_full.group(1)) is None:
+        return False
+    return _parse_repeat_clause(m_full.group(2)) is not None
 
 
-def normalize_schedule_spec(spec: str) -> str:
+def normalize_schedule_spec(spec: str, *, now_dt: datetime | None = None) -> str:
+    """Normalizes schedule string (`off`, `24h`, `HH.MM-HH.MM`, or `HH.MM-HH.MM <weekdays|weekends|days|once@YYYY-MM-DD>`)."""
     s = (spec or "").strip().lower()
     if s in ("off", "ปิด"):
         return "off"
     if s in ("24h", "always", "allday", "ตลอดวัน", "24/7"):
         return "24h"
-    parsed = parse_schedule_range(s)
-    if parsed is None:
+    m_full = _TIME_RANGE_WITH_REPEAT_RE.match(s)
+    if not m_full:
+        return "off"
+    parsed = parse_schedule_range(m_full.group(1))
+    rep = _parse_repeat_clause(m_full.group(2))
+    if parsed is None or rep is None:
         return "off"
     s_min, e_min = parsed
-    return f"{s_min // 60:02d}.{s_min % 60:02d}-{e_min // 60:02d}.{e_min % 60:02d}"
+    base = f"{s_min // 60:02d}.{s_min % 60:02d}-{e_min // 60:02d}.{e_min % 60:02d}"
+    kind, days, once_date = rep
+    if kind == "daily":
+        return base
+    if kind == "weekdays":
+        return f"{base} weekdays"
+    if kind == "weekends":
+        return f"{base} weekends"
+    if kind == "days" and days:
+        if days == {0, 1, 2, 3, 4, 5, 6}:
+            return base
+        if days == {0, 1, 2, 3, 4}:
+            return f"{base} weekdays"
+        if days == {5, 6}:
+            return f"{base} weekends"
+        ordered = ",".join(_WEEKDAY_CANON[d] for d in sorted(days))
+        return f"{base} {ordered}"
+    if kind == "once":
+        anchor_date = once_date or _compute_once_start_date_iso(s_min, e_min, now_dt or _now_bkk())
+        return f"{base} once@{anchor_date}"
+    return base
+
+
+def is_schedule_expired(spec: str, now_dt: datetime | None = None) -> bool:
+    """Returns True when a non-repeating `once@YYYY-MM-DD` schedule window has fully ended."""
+    from datetime import timedelta
+    s = (spec or "").strip().lower()
+    m_full = _TIME_RANGE_WITH_REPEAT_RE.match(s)
+    if not m_full:
+        return False
+    parsed = parse_schedule_range(m_full.group(1))
+    rep = _parse_repeat_clause(m_full.group(2))
+    if not parsed or not rep or rep[0] != "once" or not rep[2]:
+        return False
+    start_m, end_m = parsed
+    dt = now_dt or _now_bkk()
+    tz = dt.tzinfo or ZoneInfo("Asia/Bangkok")
+    start_d = datetime.strptime(rep[2], "%Y-%m-%d").date()
+    end_d = start_d + timedelta(days=1) if start_m >= end_m else start_d
+    end_dt = datetime(end_d.year, end_d.month, end_d.day, end_m // 60, end_m % 60, tzinfo=tz)
+    return dt >= end_dt
 
 
 def is_time_in_schedule(spec: str, now_dt: datetime | None = None) -> bool:
-    """Evaluates whether `now_dt` (Asia/Bangkok) falls inside `spec` (supports midnight wrap-around)."""
+    """
+    Evaluates whether `now_dt` (Asia/Bangkok) falls inside `spec`:
+    - Supports overnight wrap-around (e.g. `22.00-06.00` or `08.00-05.30`).
+    - Supports `daily`, `weekdays`, `weekends`, custom day lists (`mon,wed,fri`), and `once@YYYY-MM-DD`,
+      anchoring overnight tails (`00:00..end`) to the start day so Friday `08.00-05.30 weekdays`
+      completes cleanly at Saturday `05:30`.
+    """
+    from datetime import timedelta
     s = (spec or "").strip().lower()
     if s in ("", "off", "ปิด"):
         return False
     if s in ("24h", "always", "allday", "ตลอดวัน", "24/7"):
         return True
-    parsed = parse_schedule_range(s)
-    if parsed is None:
+    m_full = _TIME_RANGE_WITH_REPEAT_RE.match(s)
+    if not m_full:
+        return False
+    parsed = parse_schedule_range(m_full.group(1))
+    rep = _parse_repeat_clause(m_full.group(2))
+    if parsed is None or rep is None:
         return False
     start_m, end_m = parsed
+    kind, days, once_date = rep
     dt = now_dt or _now_bkk()
+    tz = dt.tzinfo or ZoneInfo("Asia/Bangkok")
+
+    if kind == "once":
+        anchor_iso = once_date or _compute_once_start_date_iso(start_m, end_m, dt)
+        start_d = datetime.strptime(anchor_iso, "%Y-%m-%d").date()
+        end_d = start_d + timedelta(days=1) if start_m >= end_m else start_d
+        start_dt = datetime(start_d.year, start_d.month, start_d.day, start_m // 60, start_m % 60, tzinfo=tz)
+        end_dt = datetime(end_d.year, end_d.month, end_d.day, end_m // 60, end_m % 60, tzinfo=tz)
+        return start_dt <= dt < end_dt
+
     cur_m = dt.hour * 60 + dt.minute
     if start_m == end_m:
-        return True
-    if start_m < end_m:
-        return start_m <= cur_m < end_m
-    return cur_m >= start_m or cur_m < end_m
+        in_time = True
+        anchor_weekday = dt.weekday()
+    elif start_m < end_m:
+        in_time = start_m <= cur_m < end_m
+        anchor_weekday = dt.weekday()
+    else:
+        if cur_m >= start_m:
+            in_time = True
+            anchor_weekday = dt.weekday()
+        elif cur_m < end_m:
+            in_time = True
+            anchor_weekday = (dt.weekday() - 1) % 7
+        else:
+            in_time = False
+            anchor_weekday = dt.weekday()
+
+    if not in_time:
+        return False
+    if days is not None:
+        return anchor_weekday in days
+    return True
+
+
+def normalize_roi_zone(raw_zone) -> list[int] | None:
+    """Validates a Motion ROI zone `[x1_pct, y1_pct, x2_pct, y2_pct]` in `0..100` (returns None if invalid/full)."""
+    if raw_zone is None:
+        return None
+    if isinstance(raw_zone, str):
+        s = raw_zone.strip().lower()
+        if not s or s in ("off", "clear", "full", "all", "none", "reset", "default"):
+            return None
+        if s in _ZONE_PRESETS:
+            return list(_ZONE_PRESETS[s])
+        nums = re.findall(r"\d+", s)
+        if len(nums) != 4:
+            return None
+        vals = [int(n) for n in nums]
+    elif isinstance(raw_zone, (list, tuple)) and len(raw_zone) == 4:
+        try:
+            vals = [int(round(float(v))) for v in raw_zone]
+        except Exception:
+            return None
+    else:
+        return None
+
+    x1, y1, x2, y2 = [max(0, min(100, v)) for v in vals]
+    if x2 < x1:
+        x1, x2 = x2, x1
+    if y2 < y1:
+        y1, y2 = y2, y1
+    if (x2 - x1) < 8 or (y2 - y1) < 8:
+        return None
+    if x1 == 0 and y1 == 0 and x2 == 100 and y2 == 100:
+        return None
+    return [x1, y1, x2, y2]
 
 
 def normalize_watch_config(raw: dict | None) -> dict:
-    """Returns a complete, validated watch configuration dict with safe defaults."""
+    """Returns a complete, validated watch configuration dict with safe defaults & per-camera overrides."""
     cfg = copy.deepcopy(DEFAULT_WATCH_CONFIG)
     if not isinstance(raw, dict):
         return cfg
@@ -261,14 +477,67 @@ def normalize_watch_config(raw: dict | None) -> dict:
                 if clean_t:
                     cfg["targets"][grp] = list(dict.fromkeys(clean_t))
 
+    # Merge legacy `camera_overrides` and rich `camera_settings` seamlessly
+    clean_ov: dict[str, str] = {}
     if isinstance(raw.get("camera_overrides"), dict):
-        clean_ov = {}
         for cid, val in raw["camera_overrides"].items():
             s_cid = str(cid or "").strip()
             s_val = str(val or "").strip().lower()
             if s_cid and (s_val in ("on", "off", "24h") or is_valid_schedule_spec(s_val)):
                 clean_ov[s_cid] = s_val if s_val in ("on", "off", "24h") else normalize_schedule_spec(s_val)
-        cfg["camera_overrides"] = clean_ov
+
+    clean_cs: dict[str, dict] = {}
+    if isinstance(raw.get("camera_settings"), dict):
+        for cid, entry in raw["camera_settings"].items():
+            s_cid = str(cid or "").strip()
+            if not s_cid or not isinstance(entry, dict):
+                continue
+            c_out: dict = {}
+            if "schedule" in entry:
+                sv = str(entry.get("schedule") or "").strip().lower()
+                if sv in ("on", "off", "24h") or is_valid_schedule_spec(sv):
+                    norm_sv = sv if sv in ("on", "off", "24h") else normalize_schedule_spec(sv)
+                    c_out["schedule"] = norm_sv
+                    clean_ov[s_cid] = norm_sv
+            if "interval_sec" in entry and entry["interval_sec"] is not None:
+                try:
+                    c_out["interval_sec"] = max(MIN_WATCH_INTERVAL_SEC, min(MAX_WATCH_INTERVAL_SEC, int(entry["interval_sec"])))
+                except Exception:
+                    pass
+            if "sensitivity" in entry:
+                sv_s = str(entry.get("sensitivity") or "").strip().lower()
+                if sv_s in VALID_SENSITIVITIES:
+                    c_out["sensitivity"] = sv_s
+            if "cooldown_min" in entry and entry["cooldown_min"] is not None:
+                try:
+                    c_out["cooldown_min"] = max(1, min(60, int(entry["cooldown_min"])))
+                except Exception:
+                    pass
+            if "sweep_min" in entry and entry["sweep_min"] is not None:
+                try:
+                    r_sw = entry["sweep_min"]
+                    c_out["sweep_min"] = 0 if r_sw == 0 else max(0, min(240, int(r_sw)))
+                except Exception:
+                    pass
+            if isinstance(entry.get("targets"), list):
+                ct = [str(x).strip().lower() for x in entry["targets"] if str(x).strip().lower() in VALID_WATCH_TARGETS]
+                if ct:
+                    c_out["targets"] = list(dict.fromkeys(ct))
+            if "overlay" in entry and entry["overlay"] is not None:
+                c_out["overlay"] = bool(entry["overlay"])
+            if "zone" in entry:
+                nz = normalize_roi_zone(entry.get("zone"))
+                if nz is not None:
+                    c_out["zone"] = nz
+            if c_out:
+                clean_cs[s_cid] = c_out
+
+    # Ensure every legacy `camera_overrides` entry is mirrored in `camera_settings`
+    for s_cid, ov_v in clean_ov.items():
+        clean_cs.setdefault(s_cid, {})["schedule"] = ov_v
+
+    cfg["camera_overrides"] = clean_ov
+    cfg["camera_settings"] = clean_cs
 
     if isinstance(raw.get("ptz_cameras"), dict):
         cfg["ptz_cameras"] = {
@@ -319,6 +588,62 @@ def is_camera_ptz(cam: dict, watch_cfg: dict) -> bool:
     return bool(cam.get("is_ptz"))
 
 
+def get_effective_camera_settings(cam: dict, watch_cfg: dict) -> dict:
+    """
+    Resolves effective settings for `cam` via inheritance:
+    Per-Camera (`camera_settings[cam_id]`) -> Group (`outdoor`/`indoor`) -> Global default.
+    """
+    cid = str(cam.get("id") or "")
+    grp = str(cam.get("group") or "unassigned").lower()
+    grp_key = "indoor" if grp == "indoor" else "outdoor"
+    cs = dict((watch_cfg.get("camera_settings") or {}).get(cid) or {})
+    legacy_ov = (watch_cfg.get("camera_overrides") or {}).get(cid)
+    if "schedule" not in cs and legacy_ov:
+        cs["schedule"] = legacy_ov
+
+    sched_override = cs.get("schedule")
+    eff_targets = list(cs["targets"]) if cs.get("targets") else list((watch_cfg.get("targets") or {}).get(grp_key) or ("human", "foreign_object"))
+    return {
+        "schedule": sched_override,
+        "interval_sec": int(cs["interval_sec"]) if "interval_sec" in cs else int(watch_cfg.get("interval_sec") or 60),
+        "sensitivity": str(cs["sensitivity"]) if "sensitivity" in cs else str(watch_cfg.get("sensitivity") or "normal"),
+        "cooldown_min": int(cs["cooldown_min"]) if "cooldown_min" in cs else int(watch_cfg.get("cooldown_min") or 5),
+        "sweep_min": int(cs["sweep_min"]) if "sweep_min" in cs else int(watch_cfg.get("sweep_min") or 0),
+        "targets": eff_targets,
+        "overlay": bool(cs["overlay"]) if "overlay" in cs else bool(watch_cfg.get("overlay", True)),
+        "zone": normalize_roi_zone(cs.get("zone")),
+        "is_ptz": is_camera_ptz(cam, watch_cfg),
+        "overrides_set": set(cs.keys()),
+    }
+
+
+def prune_expired_once_schedules(watch_cfg: dict, now_dt: datetime | None = None) -> bool:
+    """Removes any expired `once@YYYY-MM-DD` camera/group schedules cleanly. Returns True if modified."""
+    dt = now_dt or _now_bkk()
+    changed = False
+    cs_map = watch_cfg.get("camera_settings") or {}
+    ov_map = watch_cfg.get("camera_overrides") or {}
+    for cid in list(cs_map.keys()):
+        sched = (cs_map.get(cid) or {}).get("schedule")
+        if sched and is_schedule_expired(sched, dt):
+            cs_map[cid].pop("schedule", None)
+            if not cs_map[cid]:
+                cs_map.pop(cid, None)
+            ov_map.pop(cid, None)
+            changed = True
+    for cid in list(ov_map.keys()):
+        if is_schedule_expired(ov_map[cid], dt):
+            ov_map.pop(cid, None)
+            changed = True
+    scheds = watch_cfg.get("schedules") or {}
+    for grp in VALID_CAMERA_GROUPS:
+        val = scheds.get(grp)
+        if val and is_schedule_expired(val, dt):
+            scheds[grp] = DEFAULT_WATCH_CONFIG["schedules"][grp]
+            changed = True
+    return changed
+
+
 def is_camera_armed_now(cam: dict, watch_cfg: dict, now_dt: datetime | None = None) -> tuple[bool, str]:
     """
     Determines whether `cam` should be monitored right now under `watch_cfg`.
@@ -330,16 +655,19 @@ def is_camera_armed_now(cam: dict, watch_cfg: dict, now_dt: datetime | None = No
 
     cid = str(cam.get("id") or "")
     grp = str(cam.get("group") or "unassigned").lower()
-    overrides = watch_cfg.get("camera_overrides") or {}
-    ov = overrides.get(cid)
+    cs_entry = (watch_cfg.get("camera_settings") or {}).get(cid) or {}
+    ov = cs_entry.get("schedule") or (watch_cfg.get("camera_overrides") or {}).get(cid)
 
     if ov == "off":
         return False, "override=off"
     if ov == "24h":
         return True, "override=24h"
     if ov and ov != "on":
-        active = is_time_in_schedule(ov, now_dt)
-        return active, f"override={ov}"
+        if is_schedule_expired(ov, now_dt):
+            ov = None  # Expired `once` falls back cleanly to group/global schedule
+        else:
+            active = is_time_in_schedule(ov, now_dt)
+            return active, f"override={ov}"
 
     schedules = watch_cfg.get("schedules") or {}
     if mode == "away":
@@ -376,15 +704,15 @@ def is_camera_armed_now(cam: dict, watch_cfg: dict, now_dt: datetime | None = No
 
     return False, "unknown_mode"
 
-
 # ==============================================================================
-# LAYER 1: OPENCV (WITH PILLOW FALLBACK) MOTION GATE + OSD MASK + PTZ GUARD
+# LAYER 1: OPENCV (WITH PILLOW FALLBACK) MOTION GATE + TOP-LEFT OSD MASK + ROI + CLEAR SCENE
 # ==============================================================================
 def _decode_masked_small_gray_sync(jpeg_bytes: bytes) -> tuple[object | None, float, float]:
     """
     Decodes JPEG to a compact `320x180` grayscale frame (`~57 KB`), computes raw mean/std
     (for blank & IR lighting-jump guards), and zeroes out:
-      - Top 12% strip (`y < 22`): ticking timestamps on TP-Link VIGI & Reolink Doorbell.
+      - Top-left corner (`y < 18, x < 116`, ~10% x 36%): ticking timestamps on TP-Link VIGI
+        & Reolink Doorbell while keeping top-center/top-right doorway zones completely unmasked.
       - Bottom-right corner (`y >= 152, x >= 210`): static camera name watermark.
     Returns `(gray_frame_or_None, raw_mean, raw_std)`.
     """
@@ -398,7 +726,7 @@ def _decode_masked_small_gray_sync(jpeg_bytes: bytes) -> tuple[object | None, fl
             small = cv2.resize(gray, (320, 180), interpolation=cv2.INTER_AREA)
             raw_mean = float(np.mean(small))
             raw_std = float(np.std(small))
-            small[0:22, :] = 0
+            small[0:18, 0:116] = 0
             small[152:180, 210:320] = 0
             return small, raw_mean, raw_std
     except Exception:
@@ -413,11 +741,114 @@ def _decode_masked_small_gray_sync(jpeg_bytes: bytes) -> tuple[object | None, fl
             raw_mean = float(stat.mean[0]) if stat.mean else 0.0
             raw_std = float(stat.stddev[0]) if stat.stddev else 0.0
             dr = ImageDraw.Draw(small)
-            dr.rectangle([0, 0, 320, 21], fill=0)
+            dr.rectangle([0, 0, 115, 17], fill=0)
             dr.rectangle([210, 152, 320, 180], fill=0)
             return small, raw_mean, raw_std
     except Exception:
         return None, 0.0, 0.0
+
+
+def _compute_pair_diff_metrics_sync(
+    cur_frame: object,
+    ref_frame: object,
+    *,
+    roi_zone: list[int] | None = None,
+) -> tuple[float, float, list[int] | None, bool]:
+    """
+    Luminance-normalized diff between two `320x180` masked grayscale frames strictly inside
+    `roi_zone` (or full frame minus top-left clock & bottom-right watermark).
+    Returns `(changed_pct, largest_blob_pct, motion_box_2d, ok)`.
+    """
+    norm_zone = normalize_roi_zone(roi_zone)
+    try:
+        import cv2
+        import numpy as np
+
+        if isinstance(cur_frame, np.ndarray) and isinstance(ref_frame, np.ndarray):
+            cur_f = cur_frame.astype(np.float32)
+            ref_f = ref_frame.astype(np.float32)
+            if norm_zone is not None:
+                zx1 = max(0, min(319, int(round((norm_zone[0] / 100.0) * 320))))
+                zy1 = max(0, min(179, int(round((norm_zone[1] / 100.0) * 180))))
+                zx2 = max(zx1 + 1, min(320, int(round((norm_zone[2] / 100.0) * 320))))
+                zy2 = max(zy1 + 1, min(180, int(round((norm_zone[3] / 100.0) * 180))))
+                mask = np.zeros((180, 320), dtype=bool)
+                mask[zy1:zy2, zx1:zx2] = True
+            else:
+                mask = np.ones((180, 320), dtype=bool)
+            mask[0:18, 0:116] = False
+            mask[152:180, 210:320] = False
+            active_px = int(np.count_nonzero(mask))
+            if active_px < 160:
+                mask = np.ones((180, 320), dtype=bool)
+                mask[0:18, 0:116] = False
+                mask[152:180, 210:320] = False
+                active_px = int(np.count_nonzero(mask))
+            active_area = float(max(1, active_px))
+
+            c_mean = float(np.mean(cur_f[mask]))
+            r_mean = float(np.mean(ref_f[mask]))
+            if abs(c_mean - r_mean) > 1.0:
+                cur_norm = np.clip(cur_f - (c_mean - r_mean), 0, 255).astype(np.uint8)
+            else:
+                cur_norm = cur_frame.copy()
+            cur_norm[~mask] = 0
+            ref_u8 = ref_frame.copy()
+            ref_u8[~mask] = 0
+
+            blur_cur = cv2.GaussianBlur(cur_norm, (5, 5), 0)
+            blur_ref = cv2.GaussianBlur(ref_u8, (5, 5), 0)
+            diff = cv2.absdiff(blur_cur, blur_ref)
+            _, thresh = cv2.threshold(diff, 24, 255, cv2.THRESH_BINARY)
+            thresh[~mask] = 0
+
+            changed_px = int(cv2.countNonZero(thresh))
+            changed_pct = round((changed_px / active_area) * 100.0, 2)
+            largest_blob_pct = 0.0
+            motion_box_2d: list[int] | None = None
+            if changed_px > 0:
+                num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(thresh, connectivity=8)
+                if num_lbl > 1:
+                    areas = stats[1:, cv2.CC_STAT_AREA]
+                    best_idx = int(np.argmax(areas)) + 1
+                    max_area = int(stats[best_idx, cv2.CC_STAT_AREA])
+                    largest_blob_pct = round((max_area / active_area) * 100.0, 2)
+                    bx = int(stats[best_idx, cv2.CC_STAT_LEFT])
+                    by = int(stats[best_idx, cv2.CC_STAT_TOP])
+                    bw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
+                    bh = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
+                    motion_box_2d = [
+                        max(0, min(1000, int(round((by / 180.0) * 1000)))),
+                        max(0, min(1000, int(round((bx / 320.0) * 1000)))),
+                        max(0, min(1000, int(round(((by + bh) / 180.0) * 1000)))),
+                        max(0, min(1000, int(round(((bx + bw) / 320.0) * 1000)))),
+                    ]
+            return changed_pct, largest_blob_pct, motion_box_2d, True
+    except Exception:
+        pass
+
+    try:
+        from PIL import ImageChops, ImageFilter
+
+        if norm_zone is not None:
+            zx1 = max(0, min(319, int(round((norm_zone[0] / 100.0) * 320))))
+            zy1 = max(0, min(179, int(round((norm_zone[1] / 100.0) * 180))))
+            zx2 = max(zx1 + 4, min(320, int(round((norm_zone[2] / 100.0) * 320))))
+            zy2 = max(zy1 + 4, min(180, int(round((norm_zone[3] / 100.0) * 180))))
+            b1 = cur_frame.crop((zx1, zy1, zx2, zy2)).filter(ImageFilter.GaussianBlur(radius=1.5))
+            b2 = ref_frame.crop((zx1, zy1, zx2, zy2)).filter(ImageFilter.GaussianBlur(radius=1.5))
+            active_area = float(max(1, (zx2 - zx1) * (zy2 - zy1)))
+        else:
+            b1 = cur_frame.filter(ImageFilter.GaussianBlur(radius=1.5))
+            b2 = ref_frame.filter(ImageFilter.GaussianBlur(radius=1.5))
+            active_area = float((320 * 180) - (18 * 116) - (110 * 28))
+        diff_im = ImageChops.difference(b1, b2)
+        hist = diff_im.histogram()
+        changed_px = sum(hist[26:]) if len(hist) >= 256 else 0
+        changed_pct = round((changed_px / active_area) * 100.0, 2)
+        return changed_pct, changed_pct, None, True
+    except Exception:
+        return 0.0, 0.0, None, False
 
 
 def analyze_motion_diff_sync(
@@ -427,11 +858,13 @@ def analyze_motion_diff_sync(
     cam_group: str = "outdoor",
     sensitivity: str = "normal",
     is_ptz: bool = False,
+    roi_zone: list[int] | None = None,
 ) -> dict:
     """
-    Compares `jpeg_bytes` against the previous in-RAM `320x180` grayscale frame for `cam_id`.
+    Compares `jpeg_bytes` against the previous in-RAM `320x180` grayscale frame for `cam_id`
+    (respecting optional per-camera `roi_zone` and empty-scene departure-ghost filtering).
     Returns:
-      `status`: `"baseline_init" | "blank" | "lighting_shift" | "ptz_shift" | "motion" | "still" | "decode_error"`
+      `status`: `"baseline_init" | "blank" | "lighting_shift" | "ptz_shift" | "departure_clear" | "motion" | "still" | "decode_error"`
       `has_motion`: bool
       `changed_pct`: float
       `largest_blob_pct`: float
@@ -459,6 +892,8 @@ def analyze_motion_diff_sync(
     prev_entry = _prev_gray_frames.get(cam_id)
     _prev_gray_frames[cam_id] = (cur_frame, raw_mean)
     if prev_entry is None:
+        _clear_gray_frames[cam_id] = (cur_frame, raw_mean)
+        _camera_had_target[cam_id] = False
         return {
             "status": "baseline_init",
             "has_motion": False,
@@ -470,6 +905,8 @@ def analyze_motion_diff_sync(
     prev_frame, prev_mean = prev_entry
     luma_delta = abs(raw_mean - prev_mean)
     if luma_delta > 35.0:
+        _clear_gray_frames[cam_id] = (cur_frame, raw_mean)
+        _camera_had_target[cam_id] = False
         return {
             "status": "lighting_shift",
             "has_motion": False,
@@ -482,82 +919,21 @@ def analyze_motion_diff_sync(
     sens_key = sensitivity if sensitivity in VALID_SENSITIVITIES else "normal"
     min_changed_pct, min_blob_pct = MOTION_THRESHOLDS[grp_key][sens_key]
 
-    active_area = float((320 * 180) - (320 * 22) - (110 * 28))
-    changed_pct = 0.0
-    largest_blob_pct = 0.0
-    motion_box_2d: list[int] | None = None
-
-    used_cv2 = False
-    try:
-        import cv2
-        import numpy as np
-
-        if isinstance(cur_frame, np.ndarray) and isinstance(prev_frame, np.ndarray):
-            used_cv2 = True
-            cur_f = cur_frame.astype(np.float32)
-            prev_f = prev_frame.astype(np.float32)
-            mask = np.ones((180, 320), dtype=bool)
-            mask[0:22, :] = False
-            mask[152:180, 210:320] = False
-            c_mean = float(np.mean(cur_f[mask]))
-            p_mean = float(np.mean(prev_f[mask]))
-            if abs(c_mean - p_mean) > 1.0:
-                cur_norm = np.clip(cur_f - (c_mean - p_mean), 0, 255).astype(np.uint8)
-            else:
-                cur_norm = cur_frame
-            cur_norm[~mask] = 0
-            prev_u8 = prev_frame.copy()
-            prev_u8[~mask] = 0
-
-            blur_cur = cv2.GaussianBlur(cur_norm, (5, 5), 0)
-            blur_prev = cv2.GaussianBlur(prev_u8, (5, 5), 0)
-            diff = cv2.absdiff(blur_cur, blur_prev)
-            _, thresh = cv2.threshold(diff, 24, 255, cv2.THRESH_BINARY)
-            thresh[~mask] = 0
-
-            changed_px = int(cv2.countNonZero(thresh))
-            changed_pct = round((changed_px / active_area) * 100.0, 2)
-            if changed_px > 0:
-                num_lbl, _, stats, _ = cv2.connectedComponentsWithStats(thresh, connectivity=8)
-                if num_lbl > 1:
-                    areas = stats[1:, cv2.CC_STAT_AREA]
-                    best_idx = int(np.argmax(areas)) + 1
-                    max_area = int(stats[best_idx, cv2.CC_STAT_AREA])
-                    largest_blob_pct = round((max_area / active_area) * 100.0, 2)
-                    bx = int(stats[best_idx, cv2.CC_STAT_LEFT])
-                    by = int(stats[best_idx, cv2.CC_STAT_TOP])
-                    bw = int(stats[best_idx, cv2.CC_STAT_WIDTH])
-                    bh = int(stats[best_idx, cv2.CC_STAT_HEIGHT])
-                    motion_box_2d = [
-                        max(0, min(1000, int(round((by / 180.0) * 1000)))),
-                        max(0, min(1000, int(round((bx / 320.0) * 1000)))),
-                        max(0, min(1000, int(round(((by + bh) / 180.0) * 1000)))),
-                        max(0, min(1000, int(round(((bx + bw) / 320.0) * 1000)))),
-                    ]
-    except Exception:
-        used_cv2 = False
-
-    if not used_cv2:
-        try:
-            from PIL import ImageChops, ImageFilter
-
-            b1 = cur_frame.filter(ImageFilter.GaussianBlur(radius=1.5))
-            b2 = prev_frame.filter(ImageFilter.GaussianBlur(radius=1.5))
-            diff_im = ImageChops.difference(b1, b2)
-            hist = diff_im.histogram()
-            changed_px = sum(hist[26:]) if len(hist) >= 256 else 0
-            changed_pct = round((changed_px / active_area) * 100.0, 2)
-            largest_blob_pct = changed_pct
-        except Exception:
-            return {
-                "status": "decode_error",
-                "has_motion": False,
-                "changed_pct": 0.0,
-                "largest_blob_pct": 0.0,
-                "luma_delta": round(luma_delta, 1),
-            }
+    changed_pct, largest_blob_pct, motion_box_2d, ok = _compute_pair_diff_metrics_sync(
+        cur_frame, prev_frame, roi_zone=roi_zone
+    )
+    if not ok:
+        return {
+            "status": "decode_error",
+            "has_motion": False,
+            "changed_pct": 0.0,
+            "largest_blob_pct": 0.0,
+            "luma_delta": round(luma_delta, 1),
+        }
 
     if is_ptz and changed_pct >= 50.0:
+        _clear_gray_frames.pop(cam_id, None)
+        _camera_had_target[cam_id] = False
         return {
             "status": "ptz_shift",
             "has_motion": False,
@@ -567,6 +943,34 @@ def analyze_motion_diff_sync(
         }
 
     triggered = bool(changed_pct >= min_changed_pct and largest_blob_pct >= min_blob_pct)
+
+    # Feature 1 — Empty-Scene Background Reference ("No Departure Ghosts"):
+    # If the previous Vision check saw a target and the new frame triggers motion ONLY because
+    # that target left (matching the last verified empty scene), skip the redundant Vision call!
+    if triggered and _camera_had_target.get(cam_id):
+        clear_entry = _clear_gray_frames.get(cam_id)
+        if clear_entry is not None:
+            clear_frame, clear_mean = clear_entry
+            if abs(raw_mean - clear_mean) <= 25.0:
+                c_chg, c_blob, _, c_ok = _compute_pair_diff_metrics_sync(
+                    cur_frame, clear_frame, roi_zone=roi_zone
+                )
+                if c_ok and not (c_chg >= min_changed_pct and c_blob >= min_blob_pct):
+                    _camera_had_target[cam_id] = False
+                    _clear_gray_frames[cam_id] = (cur_frame, raw_mean)
+                    return {
+                        "status": "departure_clear",
+                        "has_motion": False,
+                        "changed_pct": changed_pct,
+                        "largest_blob_pct": largest_blob_pct,
+                        "clear_diff_pct": c_chg,
+                        "luma_delta": round(luma_delta, 1),
+                        "motion_box_2d": motion_box_2d,
+                    }
+    elif not triggered and not _camera_had_target.get(cam_id):
+        # Gradually track natural daylight drift on confirmed empty scenes
+        _clear_gray_frames[cam_id] = (cur_frame, raw_mean)
+
     return {
         "status": "motion" if triggered else "still",
         "has_motion": triggered,
@@ -575,7 +979,6 @@ def analyze_motion_diff_sync(
         "luma_delta": round(luma_delta, 1),
         "motion_box_2d": motion_box_2d,
     }
-
 
 # ==============================================================================
 # LAYER 2: GEMMA 4 STRUCTURED JSON DETECTOR + FAST CLOUDFLARE FAILOVER
@@ -687,8 +1090,8 @@ def _normalize_detection_boxes(raw_dets, allowed_categories: set[str] | None = N
         x2 = max(0, min(1000, x2))
         if y2 <= y1 or x2 <= x1:
             continue
-        # Reject tiny noise (<1.5%) or lazy full-frame boxes (>96% x >96%)
-        if (y2 - y1) < 15 or (x2 - x1) < 15:
+        # Reject tiny noise (<0.8%) or lazy full-frame boxes (>96% x >96%); keeps distant pedestrians on 640x360!
+        if (y2 - y1) < 8 or (x2 - x1) < 8:
             continue
         if (y2 - y1) > 960 and (x2 - x1) > 960:
             continue
@@ -710,58 +1113,70 @@ def _normalize_detection_boxes(raw_dets, allowed_categories: set[str] | None = N
     return out
 
 
-def _draw_unifi_category_icon(draw, lbl_key: str, ix: int, iy: int, size: int) -> None:
-    """Draws a crisp minimal white vector icon inside the UniFi Protect-style blue pill."""
+def _draw_unifi_category_icon(overlay_im, lbl_key: str, ix: int, iy: int, size: int) -> None:
+    """
+    Draws a crisp 3x supersampled minimal white vector icon inside the UniFi Protect-style blue pill,
+    staying proportional and sharp at both 640x360 (12px) and 2K (20px+).
+    """
+    from PIL import Image, ImageDraw
+
+    s = max(10, int(size))
+    scale = 3
+    ss = s * scale
+    icon_canvas = Image.new("RGBA", (ss, ss), (0, 0, 0, 0))
+    idraw = ImageDraw.Draw(icon_canvas)
     white = (255, 255, 255, 255)
-    s = max(8, int(size))
-    cx = ix + s // 2
-    lw = max(1, s // 7)
+    cx = ss // 2
+    lw = max(3, int(round(ss * 0.11)))
 
     if lbl_key == "human":
-        # Head circle
-        hr = max(2, int(round(s * 0.16)))
-        hy = iy + hr + 1
-        draw.ellipse([cx - hr, hy - hr, cx + hr, hy + hr], fill=white)
-        # Torso + stride legs (UniFi Protect walking-person cue)
-        neck_y = hy + hr + 1
-        hip_y = iy + int(round(s * 0.64))
-        foot_y = iy + s - 1
-        draw.line([cx, neck_y, cx, hip_y], fill=white, width=max(2, lw + 1))
+        # Clean proportional walking-person silhouette
+        hr = max(3, int(round(ss * 0.145)))
+        hy = int(round(ss * 0.19))
+        idraw.ellipse([cx - hr, hy - hr, cx + hr, hy + hr], fill=white)
+        neck_y = int(round(ss * 0.37))
+        hip_y = int(round(ss * 0.65))
+        foot_y = int(round(ss * 0.94))
+        # Torso
+        idraw.line([cx, neck_y, cx, hip_y], fill=white, width=max(4, int(round(ss * 0.16))))
         # Arms
-        arm_y = neck_y + max(1, int(round(s * 0.12)))
-        arm_dx = max(2, int(round(s * 0.28)))
-        draw.line([cx - arm_dx, arm_y + 1, cx, arm_y, cx + arm_dx, arm_y + 2], fill=white, width=lw)
-        # Legs
-        leg_dx = max(2, int(round(s * 0.24)))
-        draw.line([cx, hip_y, cx - leg_dx, foot_y], fill=white, width=lw)
-        draw.line([cx, hip_y, cx + leg_dx, foot_y], fill=white, width=lw)
+        arm_y = int(round(ss * 0.44))
+        arm_dx = int(round(ss * 0.27))
+        idraw.line([cx - arm_dx, arm_y + int(round(ss * 0.11)), cx, arm_y, cx + arm_dx, arm_y + int(round(ss * 0.11))], fill=white, width=lw)
+        # Stride legs
+        leg_dx = int(round(ss * 0.23))
+        idraw.line([cx, hip_y, cx - leg_dx, foot_y], fill=white, width=lw)
+        idraw.line([cx, hip_y, cx + leg_dx, foot_y], fill=white, width=lw)
     elif lbl_key == "vehicle":
-        # Minimal compact car silhouette
-        top_y = iy + int(round(s * 0.22))
-        mid_y = iy + int(round(s * 0.48))
-        bot_y = iy + int(round(s * 0.76))
-        draw.polygon(
-            [(ix + 2, mid_y), (ix + max(3, s // 4), top_y), (ix + s - max(3, s // 4), top_y), (ix + s - 2, mid_y)],
+        top_y = int(round(ss * 0.22))
+        mid_y = int(round(ss * 0.48))
+        bot_y = int(round(ss * 0.76))
+        idraw.polygon(
+            [(int(ss * 0.14), mid_y), (int(ss * 0.26), top_y), (int(ss * 0.74), top_y), (int(ss * 0.86), mid_y)],
             fill=white,
         )
-        draw.rectangle([ix + 1, mid_y, ix + s - 1, bot_y], fill=white)
-        wr = max(1, s // 7)
-        draw.ellipse([ix + 2, bot_y - wr, ix + 2 + wr * 2, bot_y + wr], fill=white)
-        draw.ellipse([ix + s - 2 - wr * 2, bot_y - wr, ix + s - 2, bot_y + wr], fill=white)
+        idraw.rectangle([int(ss * 0.08), mid_y, int(ss * 0.92), bot_y], fill=white)
+        wr = max(3, int(round(ss * 0.11)))
+        idraw.ellipse([int(ss * 0.16), bot_y - wr, int(ss * 0.16) + wr * 2, bot_y + wr], fill=white)
+        idraw.ellipse([int(ss * 0.84) - wr * 2, bot_y - wr, int(ss * 0.84), bot_y + wr], fill=white)
     elif lbl_key == "animal":
-        # Minimal paw icon (main pad + 3 toes)
-        pr = max(2, int(round(s * 0.22)))
-        py = iy + int(round(s * 0.66))
-        draw.ellipse([cx - pr, py - pr, cx + pr, py + pr], fill=white)
-        tr = max(1, int(round(s * 0.12)))
-        for dx, dy in ((-int(round(s * 0.26)), -int(round(s * 0.18))), (0, -int(round(s * 0.30))), (int(round(s * 0.26)), -int(round(s * 0.18)))):
+        pr = max(4, int(round(ss * 0.20)))
+        py = int(round(ss * 0.67))
+        idraw.ellipse([cx - pr, py - pr, cx + pr, py + pr], fill=white)
+        tr = max(2, int(round(ss * 0.11)))
+        for dx, dy in ((-int(round(ss * 0.27)), -int(round(ss * 0.20))), (0, -int(round(ss * 0.32))), (int(round(ss * 0.27)), -int(round(ss * 0.20)))):
             tx, ty = cx + dx, py + dy
-            draw.ellipse([tx - tr, ty - tr, tx + tr, ty + tr], fill=white)
+            idraw.ellipse([tx - tr, ty - tr, tx + tr, ty + tr], fill=white)
     else:
-        # Minimal package / object box outline
-        pad = max(1, s // 8)
-        draw.rectangle([ix + pad, iy + pad, ix + s - pad, iy + s - pad], outline=white, width=lw)
-        draw.line([ix + pad, iy + s // 2, ix + s - pad, iy + s // 2], fill=white, width=1)
+        pad = max(3, int(round(ss * 0.12)))
+        idraw.rectangle([pad, pad, ss - pad, ss - pad], outline=white, width=lw)
+        idraw.line([pad, ss // 2, ss - pad, ss // 2], fill=white, width=max(2, lw - 1))
+
+    resampling = getattr(Image, "Resampling", Image)
+    icon_small = icon_canvas.resize((s, s), resampling.LANCZOS)
+    icon_canvas.close()
+    overlay_im.alpha_composite(icon_small, (int(ix), int(iy)))
+    icon_small.close()
 
 
 def _draw_unifi_corner_brackets(draw, x1: int, y1: int, x2: int, y2: int, color_rgba: tuple[int, int, int, int], stroke_w: int) -> None:
@@ -786,6 +1201,10 @@ def _draw_unifi_corner_brackets(draw, x1: int, y1: int, x2: int, y2: int, color_
     draw.rectangle([x2 - w + 1, y2 - arm_y, x2, y2], fill=color_rgba)
 
 
+def _rects_overlap(a: tuple[int, int, int, int], b: tuple[int, int, int, int], pad: int = 2) -> bool:
+    return not (a[2] + pad <= b[0] or b[2] + pad <= a[0] or a[3] + pad <= b[1] or b[3] + pad <= a[1])
+
+
 def render_detection_overlay_jpeg_sync(
     jpeg_bytes: bytes,
     detections: list[dict] | None,
@@ -796,8 +1215,8 @@ def render_detection_overlay_jpeg_sync(
 ) -> bytes:
     """
     Draws UniFi Protect-style minimal sky-blue L-shaped corner brackets and a translucent
-    blue rounded pill with crisp white icon + white label/confidence text onto an alert JPEG
-    in RAM (returns original `jpeg_bytes` if Pillow is unavailable or no boxes apply).
+    blue rounded pill with crisp 3x supersampled white icon + white label/confidence text
+    and anti-overlap pill stacking onto an alert JPEG in RAM.
     """
     if not jpeg_bytes:
         return jpeg_bytes
@@ -807,12 +1226,17 @@ def render_detection_overlay_jpeg_sync(
         if isinstance(d, dict) and d.get("box_2d") and (allowed is None or d.get("label") in allowed)
     ]
     if not boxes and fallback_motion_box_2d and len(fallback_motion_box_2d) == 4 and matched_categories:
-        boxes = [{
-            "label": matched_categories[0],
-            "confidence": None,
-            "box_2d": list(fallback_motion_box_2d),
-            "source": "motion",
-        }]
+        fy1, fx1, fy2, fx2 = [int(v) for v in fallback_motion_box_2d]
+        fb_w = max(0, fx2 - fx1)
+        fb_h = max(0, fy2 - fy1)
+        # Only use motion fallback when it is a compact localized blob (reject noisy tree/shadow swaths)
+        if 10 <= fb_w <= 240 and 10 <= fb_h <= 700 and (fb_w * fb_h) <= 120000:
+            boxes = [{
+                "label": matched_categories[0],
+                "confidence": None,
+                "box_2d": list(fallback_motion_box_2d),
+                "source": "motion",
+            }]
     if not boxes:
         return jpeg_bytes
 
@@ -843,7 +1267,11 @@ def render_detection_overlay_jpeg_sync(
         if font is None:
             font = ImageFont.load_default()
 
-        for det in boxes[:5]:
+        # Sort left-to-right for deterministic anti-overlap pill placement
+        ordered_boxes = sorted(boxes[:5], key=lambda d: (d["box_2d"][1], d["box_2d"][0]))
+        placed_pills: list[tuple[int, int, int, int]] = []
+
+        for det in ordered_boxes:
             lbl_key = str(det.get("label") or "foreign_object")
             base_rgb = OVERLAY_BOX_COLORS.get(lbl_key, OVERLAY_UNIFI_BLUE)
             corner_rgba = (base_rgb[0], base_rgb[1], base_rgb[2], OVERLAY_UNIFI_CORNER_RGBA[3])
@@ -858,7 +1286,7 @@ def render_detection_overlay_jpeg_sync(
             # 1. UniFi Protect-style L-shaped corner brackets
             _draw_unifi_corner_brackets(draw, x1, y1, x2, y2, corner_rgba, stroke_w)
 
-            # 2. Label text (white) + compact white vector icon inside rounded translucent blue pill
+            # 2. Label text (white) + 3x supersampled white vector icon inside rounded translucent blue pill
             base_name = OVERLAY_LABEL_NAMES.get(lbl_key, lbl_key.title())
             conf = det.get("confidence")
             if conf is not None:
@@ -878,7 +1306,7 @@ def render_detection_overlay_jpeg_sync(
                 th = font_sz
                 t_off_x, t_off_y = 0, 0
 
-            icon_sz = max(9, min(20, int(round(th * 0.95))))
+            icon_sz = max(12, min(22, int(round(max(th, font_sz * 0.85) * 1.05))))
             icon_gap = max(4, font_sz // 4)
             pad_x = max(6, font_sz // 2)
             pad_y = max(3, font_sz // 4)
@@ -887,14 +1315,40 @@ def render_detection_overlay_jpeg_sync(
             pill_h = max(th, icon_sz) + pad_y * 2
             gap_above = max(3, stroke_w + 1)
 
-            px1 = min(max(2, x1), max(2, w - pill_w - 2))
-            py1 = y1 - pill_h - gap_above
-            if py1 < 2:
-                py1 = min(y1 + stroke_w + 2, max(2, h - pill_h - 2))
-            px2 = min(w - 2, px1 + pill_w)
-            py2 = min(h - 2, py1 + pill_h)
-            radius = max(3, min(8, pill_h // 4))
+            base_px1 = min(max(2, x1), max(2, w - pill_w - 2))
+            default_py1 = y1 - pill_h - gap_above
+            if default_py1 < 2:
+                default_py1 = min(y1 + stroke_w + 2, max(2, h - pill_h - 2))
 
+            # Build collision-avoiding candidate positions for closely grouped detections
+            cand_positions: list[tuple[int, int]] = [(base_px1, default_py1)]
+            # Nudge upward above any colliding pill
+            for prev in placed_pills:
+                if _rects_overlap((base_px1, default_py1, base_px1 + pill_w, default_py1 + pill_h), prev):
+                    up_y = prev[1] - pill_h - 3
+                    if up_y >= 2:
+                        cand_positions.append((base_px1, up_y))
+                    right_x = prev[2] + 3
+                    if right_x + pill_w <= w - 2:
+                        cand_positions.append((right_x, default_py1))
+            # Below box bottom edge
+            below_y = y2 + gap_above
+            if below_y + pill_h <= h - 2:
+                cand_positions.append((base_px1, below_y))
+            # Inside top-left of box
+            in_y = min(y1 + stroke_w + 2, max(2, h - pill_h - 2))
+            cand_positions.append((base_px1, in_y))
+
+            chosen_rect = (base_px1, default_py1, min(w - 2, base_px1 + pill_w), min(h - 2, default_py1 + pill_h))
+            for cx_p, cy_p in cand_positions:
+                rect = (cx_p, cy_p, min(w - 2, cx_p + pill_w), min(h - 2, cy_p + pill_h))
+                if not any(_rects_overlap(rect, prev) for prev in placed_pills):
+                    chosen_rect = rect
+                    break
+            px1, py1, px2, py2 = chosen_rect
+            placed_pills.append(chosen_rect)
+
+            radius = max(3, min(8, pill_h // 4))
             if hasattr(draw, "rounded_rectangle"):
                 draw.rounded_rectangle([px1, py1, px2, py2], radius=radius, fill=pill_bg)
             else:
@@ -902,11 +1356,108 @@ def render_detection_overlay_jpeg_sync(
 
             icon_x = px1 + pad_x
             icon_y = py1 + (pill_h - icon_sz) // 2
-            _draw_unifi_category_icon(draw, lbl_key, icon_x, icon_y, icon_sz)
+            _draw_unifi_category_icon(overlay, lbl_key, icon_x, icon_y, icon_sz)
 
             text_x = icon_x + icon_sz + icon_gap - t_off_x
             text_y = py1 + (pill_h - th) // 2 - t_off_y
             draw.text((text_x, text_y), tag_txt, fill=(255, 255, 255, 255), font=font)
+
+        composited = Image.alpha_composite(base_rgba, overlay).convert("RGB")
+        base_rgba.close()
+        overlay.close()
+        out_buf = io.BytesIO()
+        composited.save(out_buf, format="JPEG", quality=jpeg_quality, optimize=True)
+        composited.close()
+        return out_buf.getvalue()
+    except Exception:
+        return jpeg_bytes
+
+
+def render_zone_preview_jpeg_sync(
+    jpeg_bytes: bytes,
+    zone_pct: list[int] | None = None,
+    *,
+    cam_label: str = "",
+    jpeg_quality: int = 86,
+) -> bytes:
+    """
+    Renders a visual Motion ROI Zone helper snapshot with a 10%-step X/Y coordinate grid (0..100)
+    and highlights the active ROI zone (shading outside slightly darker) so owners can read off
+    exact `x1,y1,x2,y2` percentages in Discord.
+    """
+    if not jpeg_bytes:
+        return jpeg_bytes
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+    except Exception:
+        return jpeg_bytes
+
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            base_rgba = im.convert("RGBA")
+        w, h = base_rgba.size
+        if w < 64 or h < 64:
+            base_rgba.close()
+            return jpeg_bytes
+
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+        font_sz = max(11, min(22, int(round(h / 34.0))))
+        font = None
+        for fpath in getattr(config, "FONT_CANDIDATES", ()):
+            try:
+                font = ImageFont.truetype(fpath, font_sz)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+
+        norm_z = normalize_roi_zone(zone_pct)
+        if norm_z is not None:
+            x1 = int(round((norm_z[0] / 100.0) * w))
+            y1 = int(round((norm_z[1] / 100.0) * h))
+            x2 = int(round((norm_z[2] / 100.0) * w))
+            y2 = int(round((norm_z[3] / 100.0) * h))
+            shade = (10, 14, 22, 115)
+            # Dim outside ROI
+            if y1 > 0:
+                draw.rectangle([0, 0, w, y1], fill=shade)
+            if y2 < h:
+                draw.rectangle([0, y2, w, h], fill=shade)
+            if x1 > 0:
+                draw.rectangle([0, y1, x1, y2], fill=shade)
+            if x2 < w:
+                draw.rectangle([x2, y1, w, y2], fill=shade)
+            sw = max(2, min(4, int(round(max(w, h) / 640.0 * 2.0))))
+            draw.rectangle([x1, y1, x2, y2], outline=(60, 210, 255, 245), width=sw)
+            lbl = f"Motion Zone ({norm_z[0]},{norm_z[1]})-({norm_z[2]},{norm_z[3]})"
+            tb = draw.textbbox((0, 0), lbl, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            lx1 = min(max(4, x1), max(4, w - tw - 16))
+            ly1 = y1 - th - 10 if (y1 - th - 10) >= 4 else min(y1 + 6, max(4, h - th - 10))
+            draw.rectangle([lx1, ly1, lx1 + tw + 12, ly1 + th + 6], fill=(20, 130, 210, 225))
+            draw.text((lx1 + 6 - tb[0], ly1 + 3 - tb[1]), lbl, fill=(255, 255, 255, 255), font=font)
+
+        # Draw subtle 10%-step coordinate grid lines + edge labels (10..90)
+        grid_col = (255, 255, 255, 85)
+        for pct in range(10, 100, 10):
+            gx = int(round((pct / 100.0) * w))
+            gy = int(round((pct / 100.0) * h))
+            draw.line([gx, 0, gx, h], fill=grid_col, width=1)
+            draw.line([0, gy, w, gy], fill=grid_col, width=1)
+            tag = str(pct)
+            tb = draw.textbbox((0, 0), tag, font=font)
+            tw, th = tb[2] - tb[0], tb[3] - tb[1]
+            # X label at bottom edge
+            bx1 = max(2, min(w - tw - 6, gx - tw // 2 - 2))
+            by1 = max(2, h - th - 8)
+            draw.rectangle([bx1, by1, bx1 + tw + 4, by1 + th + 4], fill=(12, 16, 24, 185))
+            draw.text((bx1 + 2 - tb[0], by1 + 2 - tb[1]), tag, fill=(245, 250, 255, 255), font=font)
+            # Y label at left edge
+            ly1 = max(2, min(h - th - 6, gy - th // 2 - 2))
+            draw.rectangle([2, ly1, 2 + tw + 4, ly1 + th + 4], fill=(12, 16, 24, 185))
+            draw.text((4 - tb[0], ly1 + 2 - tb[1]), tag, fill=(245, 250, 255, 255), font=font)
 
         composited = Image.alpha_composite(base_rgba, overlay).convert("RGB")
         base_rgba.close()
@@ -1281,12 +1832,15 @@ async def evaluate_camera_once_async(
     enforce_cf_cap: bool = True,
 ) -> dict:
     """
-    Runs one complete Layer 1 -> Layer 2 check for a single camera.
+    Runs one complete Layer 1 -> Layer 2 check for a single camera using its effective
+    (per-camera -> group -> global) settings.
     Returns a structured evaluation record (does not post to Discord itself).
     """
     cid = cam["id"]
     grp = str(cam.get("group") or "unassigned").lower()
-    is_ptz = is_camera_ptz(cam, watch_cfg)
+    eff = get_effective_camera_settings(cam, watch_cfg)
+    is_ptz = eff["is_ptz"]
+    roi_zone = eff["zone"]
     now_mono = time.monotonic()
 
     if not force_vision and now_mono < float(_camera_fail_backoff_until.get(cid, 0.0)):
@@ -1310,13 +1864,21 @@ async def evaluate_camera_once_async(
         cid,
         jpeg_bytes,
         cam_group=grp,
-        sensitivity=str(watch_cfg.get("sensitivity") or "normal"),
+        sensitivity=eff["sensitivity"],
         is_ptz=is_ptz,
+        roi_zone=roi_zone,
     )
 
     if motion_info["status"] == "ptz_shift":
         _daily_stats["ptz_shifts"] += 1
         debug_log("protect", "WatchPtzShift", f"cam={cam['name']} changed={motion_info['changed_pct']}% -> baseline reset")
+    elif motion_info["status"] == "departure_clear":
+        _daily_stats["departure_skips"] += 1
+        debug_log(
+            "protect",
+            "WatchDepartureSkip",
+            f"cam={cam['name']} diff={motion_info['changed_pct']}% clear_diff={motion_info.get('clear_diff_pct', 0)}% -> skipped redundant Vision",
+        )
 
     check_kind = ""
     if force_vision:
@@ -1328,9 +1890,9 @@ async def evaluate_camera_once_async(
         motion_info["status"] == "still"
         and grp == "outdoor"
         and not is_ptz
-        and int(watch_cfg.get("sweep_min") or 0) > 0
+        and int(eff["sweep_min"] or 0) > 0
     ):
-        sweep_sec = float(watch_cfg["sweep_min"]) * 60.0
+        sweep_sec = float(eff["sweep_min"]) * 60.0
         last_sw = float(_last_sweep_ts.get(cid, 0.0))
         if last_sw == 0.0:
             _last_sweep_ts[cid] = now_mono
@@ -1366,9 +1928,17 @@ async def evaluate_camera_once_async(
             "should_alert": False,
         }
 
-    grp_key = "indoor" if grp == "indoor" else "outdoor"
-    watched_targets = set((watch_cfg.get("targets") or {}).get(grp_key) or ("human", "foreign_object"))
+    watched_targets = set(eff["targets"])
     matched_cats = [c for c in detection.get("alert_categories") or [] if c in watched_targets]
+
+    # Update empty-scene reference state from Vision verdict
+    if detection.get("parse_ok"):
+        if matched_cats or detection.get("alert_categories"):
+            _camera_had_target[cid] = True
+        else:
+            _camera_had_target[cid] = False
+            if cid in _prev_gray_frames:
+                _clear_gray_frames[cid] = _prev_gray_frames[cid]
 
     if is_ptz and motion_info["status"] == "ptz_shift":
         matched_cats = [c for c in matched_cats if c != "foreign_object"]
@@ -1381,7 +1951,7 @@ async def evaluate_camera_once_async(
             cid,
             matched_cats,
             int(detection.get("human_count") or 0),
-            int(watch_cfg.get("cooldown_min") or 5),
+            int(eff["cooldown_min"] or 5),
         )
 
     return {
@@ -1396,16 +1966,30 @@ async def evaluate_camera_once_async(
         "matched_categories": matched_cats,
         "fire_categories": fire_cats,
         "should_alert": should_fire,
+        "effective_settings": eff,
     }
 
 
-async def run_watch_tick_async(bot: discord.Client) -> dict:
-    """Executes one complete polling cycle across all currently armed cameras."""
+async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interval: bool = False) -> dict:
+    """
+    Executes one polling tick across armed cameras:
+    - Auto-prunes any expired `once@YYYY-MM-DD` schedules.
+    - When `respect_per_camera_interval=True` (background scheduler), polls ONLY cameras
+      whose own effective `interval_sec` is due, allowing mixed 10s + 60s camera setups.
+    """
     _reset_daily_stats_if_needed()
     watch_cfg = get_watch_config()
     mode = str(watch_cfg.get("mode") or "off").lower()
     if mode == "off" or not is_protect_configured():
         return {"skipped": "disabled"}
+
+    now_dt = _now_bkk()
+    if prune_expired_once_schedules(watch_cfg, now_dt):
+        try:
+            watch_cfg = await save_watch_config(watch_cfg)
+            api_log("ProtectWatch -> pruned expired one-time schedule(s)")
+        except Exception:
+            pass
 
     skip_reason = _should_skip_tick_for_resources()
     if skip_reason:
@@ -1423,28 +2007,42 @@ async def run_watch_tick_async(bot: discord.Client) -> dict:
         api_log(f"ProtectWatch -> list_cameras failed: {str(e)[:120]}")
         return {"skipped": "list_failed"}
 
-    now_dt = _now_bkk()
     armed_cams = [
         c for c in cams
         if c.get("state") == "CONNECTED" and is_camera_armed_now(c, watch_cfg, now_dt)[0]
     ]
     if not armed_cams:
-        return {"armed": 0, "alerts": 0}
+        return {"armed": 0, "polled": 0, "alerts": 0}
+
+    now_mono = time.monotonic()
+    if respect_per_camera_interval:
+        due_cams = []
+        for c in armed_cams:
+            eff_c = get_effective_camera_settings(c, watch_cfg)
+            last_t = float(_last_poll_ts.get(c["id"], 0.0))
+            if last_t == 0.0 or (now_mono - last_t) >= max(MIN_WATCH_INTERVAL_SEC, eff_c["interval_sec"]) - 0.25:
+                due_cams.append(c)
+        if not due_cams:
+            return {"armed": len(armed_cams), "polled": 0, "alerts": 0}
+    else:
+        due_cams = armed_cams
 
     _daily_stats["ticks"] += 1
     _daily_stats["last_tick_th"] = now_dt.strftime("%H.%M.%S")
 
-    interval_sec = max(MIN_WATCH_INTERVAL_SEC, int(watch_cfg.get("interval_sec") or 60))
-    stagger_sec = min(3.0, max(0.25, (interval_sec * 0.35) / max(1, len(armed_cams))))
+    min_due_int = min(get_effective_camera_settings(c, watch_cfg)["interval_sec"] for c in due_cams)
+    stagger_sec = min(2.5, max(0.25, (min_due_int * 0.25) / max(1, len(due_cams))))
 
     alerts_sent = 0
-    for idx, cam in enumerate(armed_cams):
+    for idx, cam in enumerate(due_cams):
         if idx > 0:
             await asyncio.sleep(stagger_sec)
+        _last_poll_ts[cam["id"]] = time.monotonic()
         res = await evaluate_camera_once_async(cam, watch_cfg, force_vision=False, enforce_cf_cap=True)
         if res.get("should_alert") and res.get("jpeg_bytes"):
             fire_cats = res["fire_categories"]
             det = res["detection"]
+            eff = res.get("effective_settings") or get_effective_camera_settings(cam, watch_cfg)
             record_alert_emitted(cam["id"], fire_cats, int(det.get("human_count") or 0))
             _daily_stats["alerts_sent"] += 1
             alerts_sent += 1
@@ -1464,13 +2062,18 @@ async def run_watch_tick_async(bot: discord.Client) -> dict:
                     summary_th=det.get("summary_th") or "",
                 )
                 attach_bytes = res["jpeg_bytes"]
-                if watch_cfg.get("overlay", True):
+                if eff["overlay"]:
+                    fb_box = (
+                        (res.get("motion") or {}).get("motion_box_2d")
+                        if (not eff["is_ptz"] and res.get("check_kind") == "motion")
+                        else None
+                    )
                     attach_bytes = await asyncio.to_thread(
                         render_detection_overlay_jpeg_sync,
                         res["jpeg_bytes"],
                         det.get("detections"),
                         matched_categories=fire_cats,
-                        fallback_motion_box_2d=(res.get("motion") or {}).get("motion_box_2d"),
+                        fallback_motion_box_2d=fb_box,
                     )
                 sent_msg = await alert_channel.send(
                     embed=emb,
@@ -1485,7 +2088,7 @@ async def run_watch_tick_async(bot: discord.Client) -> dict:
             except Exception as e:
                 api_log(f"ProtectWatch -> failed to post alert for '{cam['name']}': {type(e).__name__}: {str(e)[:100]}")
 
-    return {"armed": len(armed_cams), "alerts": alerts_sent}
+    return {"armed": len(armed_cams), "polled": len(due_cams), "alerts": alerts_sent}
 
 
 async def _watcher_loop_worker(bot: discord.Client) -> None:
@@ -1495,21 +2098,20 @@ async def _watcher_loop_worker(bot: discord.Client) -> None:
         while True:
             t_start = time.monotonic()
             watch_cfg = get_watch_config()
-            interval_sec = max(MIN_WATCH_INTERVAL_SEC, int(watch_cfg.get("interval_sec") or 60))
             try:
                 if bot.is_ready() and getattr(config.state, "profiles_restored", True):
-                    await run_watch_tick_async(bot)
+                    await run_watch_tick_async(bot, respect_per_camera_interval=True)
             except asyncio.CancelledError:
                 raise
             except Exception as e:
                 api_log(f"ProtectWatch -> tick error ({type(e).__name__}: {str(e)[:120]})")
+            mode = str(watch_cfg.get("mode") or "off").lower()
+            base_sleep = 10.0 if mode == "off" else 2.0
             elapsed = time.monotonic() - t_start
-            sleep_for = max(2.0, float(interval_sec) - elapsed)
-            await asyncio.sleep(sleep_for)
+            await asyncio.sleep(max(1.5, base_sleep - elapsed))
     except asyncio.CancelledError:
         api_log("ProtectWatch -> background watch loop stopped.")
         raise
-
 
 def start_protect_watcher(bot: discord.Client) -> bool:
     global _watcher_task
@@ -1549,17 +2151,44 @@ WATCH_HELP_TEXT = (
     "**`!watch` — ระบบเฝ้าระวังกล้อง UniFi Protect**\n"
     "- `!watch` หรือ `!watch status` — ดูสถานะโหมดเฝ้าระวัง กล้องที่ทำงานอยู่ และสถิติวันนี้\n"
     "- `!watch channel here` — ตั้งห้องแชทส่วนตัวนี้เป็นห้องรับแจ้งเตือน (คำสั่ง `!cam`/`!watch` ยังใช้จากห้องอื่นได้ตามปกติ)\n"
-    "- `!watch mode <off|home|night|away>` (หรือ `!watch home|night|away|off`) — เปลี่ยนโหมดเฝ้าระวัง (`home` = Outdoor 22.00-06.00, Indoor ปิด)\n"
-    "- `!watch schedule <outdoor|indoor> <HH.MM-HH.MM|24h|off>` — ตั้งช่วงเวลาทำงานของแต่ละกลุ่ม\n"
-    "- `!watch cam <เลข/ชื่อ> <on|off|24h|HH.MM-HH.MM|default>` — ตั้งค่าเฉพาะรายกล้อง\n"
+    "- `!watch mode <off|home|night|away>` (หรือ `!watch home|night|away|off`) — เปลี่ยนโหมดเฝ้าระวัง\n"
+    "- `!watch schedule <outdoor|indoor> <HH.MM-HH.MM [daily|weekdays|weekends|mon,wed,fri|once]|24h|off>` — ตั้งช่วงเวลาทำงานของกลุ่ม (รองรับข้ามคืน เช่น `08.00-05.30 once`)\n"
+    "- `!watch cam <เลข/ชื่อ>` — ดูค่าที่ตั้งไว้เฉพาะของกล้องนั้นๆ\n"
+    "- `!watch cam <เลข/ชื่อ> <on|off|24h|HH.MM-HH.MM [repeat|once]|reset>` — ตั้งเวลาเฉพาะรายกล้อง\n"
+    "- `!watch cam <เลข/ชื่อ> <interval|sensitivity|cooldown|sweep|targets|overlay> <ค่า|default>` — ตั้งค่าเฉพาะรายกล้อง (แยกจากค่ากลาง)\n"
+    "- `!watch cam <เลข/ชื่อ> zone [x1,y1,x2,y2|left|right|top|bottom|center|off]` — ดูกริดพิกัด 0-100 หรือตั้งโซนจับความเคลื่อนไหวเฉพาะกล้อง\n"
     "- `!watch ptz <เลข/ชื่อ> <on|off>` — ระบุกล้อง PTZ (กันแจ้งเตือนผิดพลาดตอนหมุนมุมกล้อง)\n"
-    "- `!watch targets <outdoor|indoor|all> <human,foreign_object,vehicle,animal>` — เลือกประเภทสิ่งที่ให้แจ้งเตือน\n"
-    "- `!watch sensitivity <low|normal|high>` | `!watch interval <10-600 วินาที>` | `!watch cooldown <นาที>` | `!watch sweep <นาที|off>` | `!watch overlay <on|off>`\n"
-    "- `!watch provider <auto|google|cloudflare>` — เลือกช่องทางวิเคราะห์ภาพ (`auto` สลับไป Cloudflare เร็วใน 8s)\n"
+    "- `!watch targets <outdoor|indoor|all> <human,foreign_object,vehicle,animal>` — เลือกประเภทสิ่งที่ให้แจ้งเตือน (ระดับกลุ่ม)\n"
+    "- `!watch sensitivity <low|normal|high>` | `!watch interval <10-600 วินาที>` | `!watch cooldown <นาที>` | `!watch sweep <นาที|off>` | `!watch overlay <on|off>` — ตั้งค่ากลาง (Global)\n"
+    "- `!watch provider <auto|google|cloudflare>` — เลือกช่องทางวิเคราะห์ภาพ\n"
     "- `!watch baseline <เลข/ชื่อ> [add <ข้อความ>|clear]` — ดู/เพิ่ม/ล้างบันทึกสภาพปกติของกล้อง\n"
     "- `!watch snooze <เลข/ชื่อ|all> [นาที|off]` — พักแจ้งเตือนชั่วคราว\n"
     "- `!watch check [เลข/ชื่อ|outdoor|indoor]` — ลองตรวจภาพจากกล้องทันทีในห้องนี้"
 )
+
+
+def _format_camera_watch_detail(cam: dict, watch_cfg: dict) -> str:
+    eff = get_effective_camera_settings(cam, watch_cfg)
+    ov = eff["overrides_set"]
+    armed, reason = is_camera_armed_now(cam, watch_cfg)
+    def _tag(k: str) -> str:
+        return " *(เฉพาะกล้อง)*" if k in ov else " *(ค่ากลาง)*"
+    sched_disp = eff["schedule"] or f"ตามกลุ่ม ({watch_cfg['schedules'].get(cam.get('group', 'outdoor'), '22.00-06.00')})"
+    zone_disp = f"`{eff['zone'][0]},{eff['zone'][1]},{eff['zone'][2]},{eff['zone'][3]}` *(เฉพาะกล้อง)*" if eff["zone"] else "`ทั้งภาพ (Full)` *(ค่ากลาง)*"
+    sw_disp = f"`{eff['sweep_min']}m`" if eff["sweep_min"] > 0 else "`off`"
+    bn = (watch_cfg.get("baseline_notes") or {}).get(cam["id"]) or []
+    lines = [
+        f"**การตั้งค่าเฝ้าระวังกล้อง `#{cam.get('index', '?')} {cam['name']}`** ({'🟢 Armed' if armed else '⚪ Disarmed'} · `{reason}`)",
+        f"- **เวลาทำงาน:** `{sched_disp}`{_tag('schedule')}",
+        f"- **รอบตรวจ:** `{eff['interval_sec']}s`{_tag('interval_sec')} | **ความไว:** `{eff['sensitivity']}`{_tag('sensitivity')} | **คูลดาวน์:** `{eff['cooldown_min']}m`{_tag('cooldown_min')}",
+        f"- **กรอบตรวจจับ:** `{'on' if eff['overlay'] else 'off'}`{_tag('overlay')} | **Static Sweep:** {sw_disp}{_tag('sweep_min')} | **PTZ:** `{'on' if eff['is_ptz'] else 'off'}`",
+        f"- **สิ่งที่ตรวจจับ:** `{', '.join(eff['targets'])}`{_tag('targets')}",
+        f"- **โซนจับความเคลื่อนไหว (ROI):** {zone_disp}",
+    ]
+    if bn:
+        lines.append(f"- **สภาพปกติที่จำไว้ ({len(bn)}):** `{'; '.join(bn[:3])}`")
+    lines.append(f"-# แก้ค่าเฉพาะกล้อง: `!watch cam {cam.get('index', cam['name'])} sensitivity high` | `interval 10` | `zone` | `reset`")
+    return "\n".join(lines)
 
 
 def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
@@ -1573,12 +2202,24 @@ def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
     armed_list = []
     ptz_list = []
     snoozed_list = []
+    custom_cam_list = []
     now_wall = time.time()
     for c in cams:
         armed, _ = is_camera_armed_now(c, watch_cfg, now_dt)
+        eff = get_effective_camera_settings(c, watch_cfg)
         if armed:
-            armed_list.append(f"`#{c['index']} {c['name']}`")
-        if is_camera_ptz(c, watch_cfg):
+            extras = []
+            if "interval_sec" in eff["overrides_set"]:
+                extras.append(f"{eff['interval_sec']}s")
+            if "sensitivity" in eff["overrides_set"]:
+                extras.append(eff["sensitivity"])
+            if eff["zone"]:
+                extras.append("zone")
+            ext_s = f"({','.join(extras)})" if extras else ""
+            armed_list.append(f"`#{c['index']} {c['name']}`{ext_s}")
+        if eff["overrides_set"]:
+            custom_cam_list.append(f"`#{c['index']} {c['name']}`")
+        if eff["is_ptz"]:
             ptz_list.append(f"`#{c['index']} {c['name']}`")
         snz_until = float(_camera_snoozed_until.get(c["id"], 0.0))
         if snz_until > now_wall:
@@ -1593,23 +2234,24 @@ def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
     lines = [
         f"**สถานะระบบเฝ้าระวัง UniFi Protect** ({mode_badge})",
         f"- **ห้องรับแจ้งเตือน:** {ch_str}",
-        f"- **เวลาทำงาน:** Outdoor `{scheds['outdoor']}` | Indoor `{scheds['indoor']}` (เวลาปัจจุบัน `{now_dt.strftime('%H.%M น.')}`)",
+        f"- **เวลาทำงาน (กลุ่ม):** Outdoor `{scheds['outdoor']}` | Indoor `{scheds['indoor']}` (เวลาปัจจุบัน `{now_dt.strftime('%H.%M น.')}`)",
         f"- **กล้องที่กำลังเฝ้าระวังตอนนี้ (`{len(armed_list)}/{len(cams)}`):** " + (", ".join(armed_list) if armed_list else "*ไม่มี*"),
-        f"- **สิ่งที่ตรวจจับ:** Outdoor `{', '.join(tgts['outdoor'])}` | Indoor `{', '.join(tgts['indoor'])}`",
-        f"- **ตั้งค่า:** รอบตรวจ `{watch_cfg['interval_sec']}s` | ความไว `{watch_cfg['sensitivity']}` | คูลดาวน์ `{watch_cfg['cooldown_min']}m` | กรอบตรวจจับ `{'on' if watch_cfg.get('overlay', True) else 'off'}` | Static Sweep: {sw_txt}",
+        f"- **สิ่งที่ตรวจจับ (กลุ่ม):** Outdoor `{', '.join(tgts['outdoor'])}` | Indoor `{', '.join(tgts['indoor'])}`",
+        f"- **ค่ากลาง (Global):** รอบตรวจ `{watch_cfg['interval_sec']}s` | ความไว `{watch_cfg['sensitivity']}` | คูลดาวน์ `{watch_cfg['cooldown_min']}m` | กรอบตรวจจับ `{'on' if watch_cfg.get('overlay', True) else 'off'}` | Static Sweep: {sw_txt}",
         f"- **Vision Provider:** `{watch_cfg['provider']}` (CF Fallback วันนี้ `{st['vision_cf']}/{watch_cfg['cf_daily_cap']}` | Google `{st['vision_google']}`)",
     ]
+    if custom_cam_list:
+        lines.append(f"- **กล้องที่ตั้งค่าเฉพาะตัว:** {', '.join(custom_cam_list)} (ดูรายละเอียด: `!watch cam <เลข>`)")
     if ptz_list:
         lines.append(f"- **กล้อง PTZ:** {', '.join(ptz_list)}")
     if snoozed_list:
         lines.append(f"- **พักแจ้งเตือนชั่วคราว:** {', '.join(snoozed_list)}")
     lines.append(
         f"- **สถิติวันนี้ (`{st['date']}`):** รอบตรวจ `{st['ticks']}` | ภาพ `{st['snapshots_ok']}` (err `{st['snapshots_err']}`) | "
-        f"Motion `{st['motion_triggers']}` | Sweep `{st['static_sweeps']}` | PTZ Shift `{st['ptz_shifts']}` | แจ้งเตือน `{st['alerts_sent']}`"
+        f"Motion `{st['motion_triggers']}` | ข้ามตอนเดินออก `{st.get('departure_skips', 0)}` | Sweep `{st['static_sweeps']}` | PTZ Shift `{st['ptz_shifts']}` | แจ้งเตือน `{st['alerts_sent']}`"
     )
     lines.append("-# พิมพ์ `!watch help` เพื่อดูคำสั่งทั้งหมดค่ะ")
     return "\n".join(lines)
-
 
 async def handle_watch_command(ctx, raw_args: str = "") -> None:
     """Owner-only `!watch` command router (callable from any channel; alerts go to locked alert channel)."""
@@ -1708,7 +2350,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             return
         raw_spec = " ".join(rest[1:]).strip()
         if not is_valid_schedule_spec(raw_spec):
-            await ctx.send("รูปแบบเวลาไม่ถูกต้องค่ะ ใส่เป็น `HH.MM-HH.MM` (เช่น `22.00-06.00`), `24h`, หรือ `off` นะคะ")
+            await ctx.send("รูปแบบเวลาไม่ถูกต้องค่ะ ใส่เป็น `HH.MM-HH.MM [daily|weekdays|weekends|mon,wed,fri|once]` (เช่น `08.00-05.30 once`), `24h`, หรือ `off` นะคะ")
             return
         norm_spec = normalize_schedule_spec(raw_spec)
         watch_cfg["schedules"][grp] = norm_spec
@@ -1717,8 +2359,11 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         return
 
     if sub in ("cam", "camera"):
-        if len(rest) < 2:
-            await ctx.send("พิมพ์ให้ครบหน่อยนะคะ เช่น `!watch cam 8 off` หรือ `!watch cam 6 22.00-06.00`")
+        if not rest:
+            await ctx.send(
+                "พิมพ์หมายเลขหรือชื่อกล้องด้วยนะคะ เช่น `!watch cam 9` (ดูค่าเฉพาะกล้อง), "
+                "`!watch cam 9 sensitivity high`, `!watch cam 9 interval 10`, `!watch cam 9 08.00-05.30 once`, หรือ `!watch cam 9 zone`"
+            )
             return
         async with ctx.typing():
             try:
@@ -1726,29 +2371,226 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             except Exception as e:
                 await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ: {e}")
                 return
-            cam_obj, err = resolve_camera_target(rest[0], cams)
-            if cam_obj is None:
-                await ctx.send(err)
-                return
-            spec_raw = " ".join(rest[1:]).strip().lower()
-            ov_map = dict(watch_cfg.get("camera_overrides") or {})
-            if spec_raw in ("default", "reset", "clear", "auto"):
-                ov_map.pop(cam_obj["id"], None)
-                watch_cfg["camera_overrides"] = ov_map
-                await save_watch_config(watch_cfg)
-                await ctx.send(f"คืนค่ากล้อง `#{cam_obj['index']} {cam_obj['name']}` ให้กลับไปใช้เวลาตามกลุ่มปกติแล้วค่ะ")
-                return
-            if spec_raw in ("on", "off", "24h"):
-                ov_val = spec_raw
-            elif is_valid_schedule_spec(spec_raw):
-                ov_val = normalize_schedule_spec(spec_raw)
+        cam_obj, err = resolve_camera_target(rest[0], cams)
+        if cam_obj is None:
+            await ctx.send(err)
+            return
+
+        cid = cam_obj["id"]
+        cam_lbl = f"`#{cam_obj['index']} {cam_obj['name']}`"
+        if len(rest) == 1:
+            await ctx.send(_format_camera_watch_detail(cam_obj, watch_cfg)[:1950])
+            return
+
+        cs_map = copy.deepcopy(watch_cfg.get("camera_settings") or {})
+        ov_map = dict(watch_cfg.get("camera_overrides") or {})
+        c_cfg = dict(cs_map.get(cid) or {})
+        prop = rest[1].lower()
+        prop_args = rest[2:]
+
+        async def _commit_cam_cfg() -> None:
+            if c_cfg:
+                cs_map[cid] = c_cfg
             else:
-                await ctx.send("ค่าที่รองรับ: `on`, `off`, `24h`, `HH.MM-HH.MM`, หรือ `default` ค่ะ")
-                return
-            ov_map[cam_obj["id"]] = ov_val
+                cs_map.pop(cid, None)
+            if "schedule" in c_cfg:
+                ov_map[cid] = c_cfg["schedule"]
+            else:
+                ov_map.pop(cid, None)
+            watch_cfg["camera_settings"] = cs_map
             watch_cfg["camera_overrides"] = ov_map
             await save_watch_config(watch_cfg)
-            await ctx.send(f"ตั้งค่าเฉพาะกล้อง `#{cam_obj['index']} {cam_obj['name']}` เป็น **`{ov_val}`** ให้แล้วค่ะ")
+
+        if prop in ("default", "reset", "clear", "auto") and not prop_args:
+            c_cfg.clear()
+            await _commit_cam_cfg()
+            await ctx.send(f"ล้างการตั้งค่าเฉพาะของกล้อง {cam_lbl} กลับไปใช้ค่ากลางและเวลาตามกลุ่มปกติแล้วค่ะ")
+            return
+
+        if prop in ("interval", "poll"):
+            if not prop_args:
+                eff = get_effective_camera_settings(cam_obj, watch_cfg)
+                await ctx.send(f"รอบตรวจของกล้อง {cam_lbl} ตอนนี้คือ `{eff['interval_sec']}s` (ตั้งใหม่: `!watch cam {cam_obj['index']} interval 10` หรือ `default`)")
+                return
+            v0 = prop_args[0].lower()
+            if v0 in ("default", "reset", "clear", "global"):
+                c_cfg.pop("interval_sec", None)
+                await _commit_cam_cfg()
+                await ctx.send(f"คืนค่ารอบตรวจกล้อง {cam_lbl} กลับไปใช้ค่ากลาง (`{watch_cfg['interval_sec']}s`) แล้วค่ะ")
+                return
+            if not v0.isdigit():
+                await ctx.send(f"ใส่จำนวนวินาทีระหว่าง {MIN_WATCH_INTERVAL_SEC}–{MAX_WATCH_INTERVAL_SEC} หรือ `default` นะคะ")
+                return
+            sec = max(MIN_WATCH_INTERVAL_SEC, min(MAX_WATCH_INTERVAL_SEC, int(v0)))
+            c_cfg["interval_sec"] = sec
+            await _commit_cam_cfg()
+            await ctx.send(f"ตั้งรอบตรวจเฉพาะกล้อง {cam_lbl} เป็นทุก **`{sec}` วินาที** แล้วค่ะ")
+            return
+
+        if prop in ("sensitivity", "sens"):
+            if not prop_args:
+                eff = get_effective_camera_settings(cam_obj, watch_cfg)
+                await ctx.send(f"ความไวของกล้อง {cam_lbl} ตอนนี้คือ `{eff['sensitivity']}` (รองรับ: `low`, `normal`, `high`, `default`)")
+                return
+            v0 = prop_args[0].lower()
+            if v0 in ("default", "reset", "clear", "global"):
+                c_cfg.pop("sensitivity", None)
+                await _commit_cam_cfg()
+                await ctx.send(f"คืนค่าความไวกล้อง {cam_lbl} กลับไปใช้ค่ากลาง (`{watch_cfg['sensitivity']}`) แล้วค่ะ")
+                return
+            if v0 not in VALID_SENSITIVITIES:
+                await ctx.send("ความไวรองรับ `low`, `normal`, `high`, หรือ `default` นะคะ")
+                return
+            c_cfg["sensitivity"] = v0
+            await _commit_cam_cfg()
+            await ctx.send(f"ตั้งความไวเฉพาะกล้อง {cam_lbl} เป็น **`{v0}`** แล้วค่ะ")
+            return
+
+        if prop in ("cooldown", "cd"):
+            if not prop_args:
+                eff = get_effective_camera_settings(cam_obj, watch_cfg)
+                await ctx.send(f"คูลดาวน์ของกล้อง {cam_lbl} ตอนนี้คือ `{eff['cooldown_min']} นาที`")
+                return
+            v0 = prop_args[0].lower()
+            if v0 in ("default", "reset", "clear", "global"):
+                c_cfg.pop("cooldown_min", None)
+                await _commit_cam_cfg()
+                await ctx.send(f"คืนค่าคูลดาวน์กล้อง {cam_lbl} กลับไปใช้ค่ากลาง (`{watch_cfg['cooldown_min']} นาที`) แล้วค่ะ")
+                return
+            if not v0.isdigit():
+                await ctx.send("ใส่จำนวนนาทีระหว่าง 1–60 หรือ `default` นะคะ")
+                return
+            mins = max(1, min(60, int(v0)))
+            c_cfg["cooldown_min"] = mins
+            await _commit_cam_cfg()
+            await ctx.send(f"ตั้งคูลดาวน์เฉพาะกล้อง {cam_lbl} เป็น **`{mins}` นาที** แล้วค่ะ")
+            return
+
+        if prop == "sweep":
+            if not prop_args:
+                eff = get_effective_camera_settings(cam_obj, watch_cfg)
+                await ctx.send(f"Static Sweep ของกล้อง {cam_lbl} ตอนนี้คือ `{eff['sweep_min']} นาที`")
+                return
+            v0 = prop_args[0].lower()
+            if v0 in ("default", "reset", "clear", "global"):
+                c_cfg.pop("sweep_min", None)
+                await _commit_cam_cfg()
+                await ctx.send(f"คืนค่า Static Sweep กล้อง {cam_lbl} กลับไปใช้ค่ากลางแล้วค่ะ")
+                return
+            if v0 in ("off", "0", "ปิด"):
+                c_cfg["sweep_min"] = 0
+                await _commit_cam_cfg()
+                await ctx.send(f"ปิด Static Sweep เฉพาะกล้อง {cam_lbl} ให้แล้วค่ะ")
+                return
+            if not v0.isdigit():
+                await ctx.send("ระบุจำนวนนาที (10–240), `off`, หรือ `default` นะคะ")
+                return
+            mins = max(10, min(240, int(v0)))
+            c_cfg["sweep_min"] = mins
+            await _commit_cam_cfg()
+            await ctx.send(f"ตั้ง Static Sweep เฉพาะกล้อง {cam_lbl} เป็นทุก **`{mins}` นาที** แล้วค่ะ")
+            return
+
+        if prop in ("targets", "target", "detect"):
+            if not prop_args:
+                eff = get_effective_camera_settings(cam_obj, watch_cfg)
+                await ctx.send(f"ประเภทตรวจจับของกล้อง {cam_lbl} ตอนนี้คือ `{', '.join(eff['targets'])}`")
+                return
+            if prop_args[0].lower() in ("default", "reset", "clear", "global"):
+                c_cfg.pop("targets", None)
+                await _commit_cam_cfg()
+                await ctx.send(f"คืนค่าประเภทตรวจจับของกล้อง {cam_lbl} กลับไปใช้ตามกลุ่มแล้วค่ะ")
+                return
+            raw_items = [t.strip().lower() for tok in prop_args for t in tok.split(",") if t.strip()]
+            valid_items = list(dict.fromkeys(x for x in raw_items if x in VALID_WATCH_TARGETS))
+            if not valid_items:
+                await ctx.send(f"ประเภทที่รองรับ: `{', '.join(VALID_WATCH_TARGETS)}` หรือ `default` ค่ะ")
+                return
+            c_cfg["targets"] = valid_items
+            await _commit_cam_cfg()
+            await ctx.send(f"ตั้งประเภทตรวจจับเฉพาะกล้อง {cam_lbl} เป็น **`{', '.join(valid_items)}`** แล้วค่ะ")
+            return
+
+        if prop in ("overlay", "box", "boxes", "bbox"):
+            if not prop_args:
+                eff = get_effective_camera_settings(cam_obj, watch_cfg)
+                await ctx.send(f"กรอบตรวจจับของกล้อง {cam_lbl} ตอนนี้: `{'on' if eff['overlay'] else 'off'}`")
+                return
+            v0 = prop_args[0].lower()
+            if v0 in ("default", "reset", "clear", "global"):
+                c_cfg.pop("overlay", None)
+                await _commit_cam_cfg()
+                await ctx.send(f"คืนค่ากรอบตรวจจับกล้อง {cam_lbl} กลับไปใช้ค่ากลางแล้วค่ะ")
+                return
+            if v0 in ("on", "true", "1", "เปิด"):
+                c_cfg["overlay"] = True
+            elif v0 in ("off", "false", "0", "ปิด"):
+                c_cfg["overlay"] = False
+            else:
+                await ctx.send("ระบุ `on`, `off`, หรือ `default` นะคะ")
+                return
+            await _commit_cam_cfg()
+            await ctx.send(f"ตั้งกรอบตรวจจับเฉพาะกล้อง {cam_lbl} เป็น **`{'on' if c_cfg['overlay'] else 'off'}`** แล้วค่ะ")
+            return
+
+        if prop in ("zone", "roi"):
+            if prop_args:
+                raw_z = " ".join(prop_args).strip().lower()
+                if raw_z in ("off", "clear", "full", "all", "none", "reset", "default"):
+                    c_cfg.pop("zone", None)
+                    await _commit_cam_cfg()
+                    _prev_gray_frames.pop(cid, None)
+                    _clear_gray_frames.pop(cid, None)
+                    await ctx.send(f"ยกเลิกโซนตรวจจับเฉพาะของกล้อง {cam_lbl} กลับไปจับความเคลื่อนไหวเต็มภาพแล้วค่ะ")
+                    return
+                parsed_z = normalize_roi_zone(raw_z)
+                if parsed_z is None:
+                    await ctx.send(
+                        "รูปแบบโซนไม่ถูกต้องค่ะ ใส่เป็นเปอร์เซ็นต์ `x1,y1,x2,y2` (0-100 เช่น `25,0,58,38`), "
+                        "`left`/`right`/`top`/`bottom`/`center`, หรือ `off` (พิมพ์ `!watch cam "
+                        f"{cam_obj['index']} zone` เฉยๆ เพื่อดูกริดพิกัดบนภาพจริงค่ะ)"
+                    )
+                    return
+                c_cfg["zone"] = parsed_z
+                await _commit_cam_cfg()
+                _prev_gray_frames.pop(cid, None)
+                _clear_gray_frames.pop(cid, None)
+                zone_note = f"ตั้งโซนจับความเคลื่อนไหวของกล้อง {cam_lbl} เป็น **`{parsed_z[0]},{parsed_z[1]},{parsed_z[2]},{parsed_z[3]}`** แล้วค่ะ"
+            else:
+                parsed_z = normalize_roi_zone(c_cfg.get("zone"))
+                z_txt = f"`{parsed_z[0]},{parsed_z[1]},{parsed_z[2]},{parsed_z[3]}`" if parsed_z else "`ทั้งภาพ (Full)`"
+                zone_note = (
+                    f"โซนจับความเคลื่อนไหวปัจจุบันของกล้อง {cam_lbl}: {z_txt}\n"
+                    f"-# ดูตัวเลขแกน X (ด้านล่าง) และแกน Y (ด้านซ้าย) แล้วสั่ง `!watch cam {cam_obj['index']} zone x1,y1,x2,y2` ได้เลยค่ะ"
+                )
+            try:
+                raw_b, _ = await fetch_camera_snapshot_async(cid, high_quality=True)
+                preview_b = await asyncio.to_thread(render_zone_preview_jpeg_sync, raw_b, parsed_z, cam_label=cam_obj["name"])
+                await ctx.send(content=zone_note, file=discord.File(io.BytesIO(preview_b), filename="zone_preview.jpg"))
+            except Exception:
+                await ctx.send(zone_note)
+            return
+
+        # Schedule override: `!watch cam <id> [schedule] <on|off|24h|HH.MM-HH.MM [repeat|once]|default>`
+        sched_raw = " ".join(prop_args if prop in ("schedule", "sched", "time") else rest[1:]).strip().lower()
+        if sched_raw in ("default", "reset", "clear", "auto"):
+            c_cfg.pop("schedule", None)
+            await _commit_cam_cfg()
+            await ctx.send(f"คืนเวลาทำงานของกล้อง {cam_lbl} กลับไปใช้ตามกลุ่มปกติแล้วค่ะ")
+            return
+        if sched_raw in ("on", "off", "24h"):
+            ov_val = sched_raw
+        elif is_valid_schedule_spec(sched_raw):
+            ov_val = normalize_schedule_spec(sched_raw)
+        else:
+            await ctx.send(
+                "ค่าที่รองรับ: `on`, `off`, `24h`, `HH.MM-HH.MM [daily|weekdays|weekends|mon,wed,fri|once]`, "
+                "`interval`, `sensitivity`, `cooldown`, `sweep`, `targets`, `overlay`, `zone`, หรือ `reset` ค่ะ"
+            )
+            return
+        c_cfg["schedule"] = ov_val
+        await _commit_cam_cfg()
+        await ctx.send(f"ตั้งเวลาเฝ้าเฉพาะกล้อง {cam_lbl} เป็น **`{ov_val}`** ให้แล้วค่ะ")
         return
 
     if sub == "ptz":
@@ -1995,13 +2837,14 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                         c, res["jpeg_bytes"], det.get("objects_seen") or [], summary_th=det.get("summary_th") or ""
                     )
                     attach_bytes = res["jpeg_bytes"]
-                    if watch_cfg.get("overlay", True):
+                    eff_c = res.get("effective_settings") or get_effective_camera_settings(c, watch_cfg)
+                    if eff_c["overlay"]:
                         attach_bytes = await asyncio.to_thread(
                             render_detection_overlay_jpeg_sync,
                             res["jpeg_bytes"],
                             det.get("detections"),
                             matched_categories=matched,
-                            fallback_motion_box_2d=(res.get("motion") or {}).get("motion_box_2d"),
+                            fallback_motion_box_2d=None,
                         )
                     sent = await ctx.send(
                         embed=emb,
