@@ -1200,6 +1200,7 @@ def _refine_cv_bubble_mask_locally_cv2(
     x2: int,
     y2: int,
     other_cv_boxes: list[tuple[int, int, int, int]] | None = None,
+    meta_out: dict | None = None,
 ) -> tuple[int, int, int, int, "np.ndarray", float]:
     """
     Locally refines a light white CV bubble with strict anti-leak guards:
@@ -1243,11 +1244,32 @@ def _refine_cv_bubble_mask_locally_cv2(
     win_dark_full = np.where(win_full_gray < 185, np.uint8(255), np.uint8(0))
     win_dark_box = cv2.resize(win_dark_full, (sw, sh), interpolation=cv2.INTER_AREA)
 
+    # Detect borderless soft-shaded airbrush flashback ovals (bright white core surrounded
+    # by soft gray halo 145..231 with NO hard black outline AND darker outer scene border)
+    # so top/bottom kanji in the gradient tail erase cleanly via TELEA inpainting!
     win_bgr = cv2.resize(win_full_bgr, (sw, sh), interpolation=cv2.INTER_LINEAR)
     win_gray = cv2.cvtColor(win_bgr, cv2.COLOR_BGR2GRAY)
     win_chroma = win_bgr.max(axis=2) - win_bgr.min(axis=2)
+    is_airbrush_oval = False
+    if orig_mask_np is not None and bw >= 20 and bh >= 32:
+        om_full = np.where(cv2.resize(orig_mask_np, (bw, bh), interpolation=cv2.INTER_NEAREST) >= 128, np.uint8(255), np.uint8(0))
+        rm_win = np.zeros_like(win_full_gray)
+        rm_win[y1 - wy1 : y2 - wy1, x1 - wx1 : x2 - wx1] = om_full
+        r_ring = cv2.dilate(rm_win, _CV2_K9, iterations=1) - rm_win
+        rg_vals = win_full_gray[r_ring > 0]
+        if rg_vals.size >= 16:
+            hard_bdr_r = float(np.count_nonzero(rg_vals < 95)) / float(rg_vals.size)
+            soft_halo_r = float(np.count_nonzero((rg_vals >= 145) & (rg_vals <= 231))) / float(rg_vals.size)
+            bdr_m = np.zeros_like(win_gray, dtype=bool)
+            bdr_m[:3, :] = True
+            bdr_m[-3:, :] = True
+            bdr_m[:, :3] = True
+            bdr_m[:, -3:] = True
+            win_bdr_p15 = float(np.percentile(win_gray[bdr_m], 15))
+            is_airbrush_oval = (hard_bdr_r <= 0.22 and soft_halo_r >= 0.08 and win_bdr_p15 < 170.0)
+    gray_floor = 175 if is_airbrush_oval else 220
     local_bin = np.where(
-        (win_gray >= 220) & (win_chroma < 16) & (win_dark_box < 24),
+        (win_gray >= gray_floor) & (win_chroma < 16) & (win_dark_box < 24),
         np.uint8(255),
         np.uint8(0),
     )
@@ -1303,10 +1325,12 @@ def _refine_cv_bubble_mask_locally_cv2(
         filled_s = _close_rim_bays_cv2(raw_filled_s, gentle=True)
     new_area_s = max(1, int(np.count_nonzero(filled_s)))
     new_rect_fill = new_area_s / float(max(1, cw_s * ch_s))
+    max_grow = 2.85 if is_airbrush_oval else 1.75
+    min_rf_keep = 0.68 if is_airbrush_oval else 0.78
     if (
-        new_area_s > orig_area_s * 1.75
+        new_area_s > orig_area_s * max_grow
         or new_area_s < orig_area_s * 0.85
-        or new_rect_fill < orig_fill * 0.78
+        or new_rect_fill < orig_fill * min_rf_keep
     ):
         return _fallback_orig()
 
@@ -1336,6 +1360,8 @@ def _refine_cv_bubble_mask_locally_cv2(
         np.uint8(255),
         np.uint8(0),
     )
+    if isinstance(meta_out, dict):
+        meta_out["is_airbrush_oval"] = bool(is_airbrush_oval)
     return rx1, ry1, rx2, ry2, m_full, new_rect_fill
 
 
@@ -1695,9 +1721,12 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         hb = (tx1, ty1, tx2, ty2)
         return [[hb[0], hb[1], hb[2], hb[3], fg_rgb, stroke_rgb, trans_text, hb]]
 
+    _ref_meta: dict = {}
     rx1, ry1, rx2, ry2, mask_full, rect_fill = _refine_cv_bubble_mask_locally_cv2(
-        img_bgr, cv_obj, x1, y1, x2, y2, other_cv_boxes=other_cv_boxes
+        img_bgr, cv_obj, x1, y1, x2, y2, other_cv_boxes=other_cv_boxes, meta_out=_ref_meta
     )
+    if _ref_meta.get("is_airbrush_oval"):
+        is_pastel = True
     bw, bh = rx2 - rx1, ry2 - ry1
     if bw < 16 or bh < 14:
         return []
@@ -1891,7 +1920,7 @@ def _clean_direct_on_art_box_cv2(
                 sc_m = (h_lbls[p_y1:p_y2, p_x1:p_x2] == hk).astype(np.uint8)
                 hring = cv2.dilate(sc_m, halo_k, iterations=1) - sc_m
                 hrcnt = max(1, int(np.count_nonzero(hring)))
-                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.36:
+                if (int(np.count_nonzero((hring > 0) & w_halo_px[p_y1:p_y2, p_x1:p_x2])) / float(hrcnt)) >= 0.24:
                     halo_glyphs += 1
         if halo_glyphs < 3:
             return None

@@ -356,6 +356,67 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual([b["bubble_id"] for b in deduped[0][0]], [2])
 
 
+    def test_v17_30_furigana_overrides_single_kanji_guess_and_stage2_truncation_guard(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 30))
+
+        # 1) Un-furigana'd single-Kanji guess (`魂` -> `ทะมะชี`) is NOT hard-locked across chapters,
+        #    while multi-Kanji honorific names (`明乃ちゃん`) & furigana-confirmed (`魂（こころ）ちゃん`) ARE,
+        #    and ordinary furigana'd vocabulary (`魔物（まもの）に襲われた`) is NEVER added as a character name!
+        ch1 = [
+            (
+                [
+                    {"speaker_or_note": "Boy (male)", "source_text": "魂ちゃん", "translated_text": "ทะมะชีจัง"},
+                    {"speaker_or_note": "Girl (female)", "source_text": "明乃ちゃん", "translated_text": "อาเกโนะจัง"},
+                    {"speaker_or_note": "Narration", "source_text": "魔物（まもの）に襲われた", "translated_text": "ถูกปีศาจโจมตี"},
+                ],
+                "ฉาก 1",
+            )
+        ]
+        g1 = mt._build_combined_thai_glossary(ch1)
+        self.assertNotIn("魂", g1)
+        self.assertNotIn("魔物", g1)
+        self.assertEqual(g1.get("明乃"), "อาเกโนะ")
+
+        ch2 = [
+            ([{"speaker_or_note": "Girl (female)", "source_text": "魂（こころ）ちゃん！", "translated_text": "โคโคโระจัง!"}], "ฉาก 2"),
+        ]
+        g2 = mt._build_combined_thai_glossary(ch1 + ch2)
+        self.assertEqual(g2.get("魂"), "โคโคโระ")
+
+        # 2) Stage 2 length-collapse & dangling-consonant truncation guard
+        self.assertTrue(
+            mt._stage2_corrupted_or_truncated_draft(
+                "บังอาจทำกับเพียวซิลเวอร์แบบนี้...",
+                "กล้าดียังไงถึง...",
+                "Thai",
+            )
+        )
+        self.assertTrue(
+            mt._stage2_corrupted_or_truncated_draft(
+                'แต่กลับกลายเป็น "สาวน้อยเวทมนตร์" ไป',
+                'แต่กลับกลายเป็น "สาวน้อยเวทมนตร์ " ท',
+                "Thai",
+            )
+        )
+        self.assertFalse(
+            mt._stage2_corrupted_or_truncated_draft(
+                "เมื่อวานมัวแต่อ่านหนังสือสอบเลยนอนดึกไปหน่อย...",
+                "เมื่อวานมัวแต่อ่านหนังสือสอบก็เลยนอนดึกไปหน่อย...",
+                "Thai",
+            )
+        )
+
+        # 3) Pure-kana decorative animal/detail SFX is dropped while spoken dialogue stays
+        sfx_bubs = [
+            {"id": 1, "bubble_id": 1, "should_translate": True, "speaker_or_note": "SFX / Bird", "source_text": "チュン…", "translated_text": "จิ๊บ..."},
+            {"id": 2, "bubble_id": 2, "should_translate": True, "speaker_or_note": "Detail: tentacles", "source_text": "ビクッ♡", "translated_text": "สะดุ้ง"},
+            {"id": 3, "bubble_id": 3, "should_translate": True, "speaker_or_note": "Girl (female)", "source_text": "まずっ", "translated_text": "แย่แล้ว"},
+        ]
+        norm_b = mt._normalize_and_validate_bubbles(sfx_bubs, target_lang_name="Thai")
+        self.assertEqual([b["bubble_id"] for b in norm_b], [3])
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

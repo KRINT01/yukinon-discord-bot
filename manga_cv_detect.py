@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v37"
+MANGA_CV_RENDER_VERSION = "v38"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -403,8 +403,8 @@ def _extract_and_filter_white_components_cv2(
         is_thought_cloud_cand = (
             (not is_pastel_pass)
             and (vis_gray is not None and vis_chroma is not None)
-            and (0.73 <= solidity < 0.79)
-            and rect_fill >= 0.55
+            and (0.66 <= solidity < 0.79)
+            and rect_fill >= 0.52
             and filled_area <= int(sw * sh * 0.04)
         )
         if solidity < 0.79 and not is_thought_cloud_cand:
@@ -563,7 +563,7 @@ def _extract_and_filter_white_components_cv2(
                 # v33: Scalloped thought-cloud verification (`(すいちゃん…)`) — requires >=88% dark outline + crisp compact glyphs
                 if is_thought_cloud_cand:
                     enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
-                    if not (enc_ratio >= 0.88 and glyph_count >= 5 and max_ink_span_v <= 30 and gly_per_k >= 6.0):
+                    if not (enc_ratio >= 0.88 and glyph_count >= 4 and max_ink_span_v <= 32 and gly_per_k >= 5.5):
                         continue
                 if is_secondary_pass and not is_pastel_pass:
                     if rect_fill < 0.70 or glyph_count < 8 or max_ink_span_v > 40:
@@ -1100,9 +1100,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
     max_gw = int(round(34 * g_scale))
     max_gh = int(round(36 * g_scale))
     max_ga = int(round(490 * g_scale * g_scale))
-    max_bgw = int(round(48 * g_scale))
-    max_bgh = int(round(50 * g_scale))
-    max_bga = int(round(1150 * g_scale * g_scale))
+    max_bgw = int(round(64 * g_scale))
+    max_bgh = int(round(68 * g_scale))
+    max_bga = int(round(2100 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
     for k in range(1, n_cc):
@@ -1343,7 +1343,9 @@ def _detect_uncovered_white_halo_whispers_cv2(
         sub_g = gly_m[gy1 : gy1 + gh, gx1 : gx1 + gw] & ((gl[gy1 : gy1 + gh, gx1 : gx1 + gw] == k).astype(np.uint8) * 255)
         n_sg, _, st_sg, _ = cv2.connectedComponentsWithStats(sub_g, connectivity=8)
         ng = n_sg - 1
-        if ng < (3 if is_color else 8):
+        is_vert_col = (gh >= int(gw * 1.8) and gw <= int(vw * 0.08))
+        min_ng_req = 3 if is_color else (4 if is_vert_col else 8)
+        if ng < min_ng_req:
             continue
         big_g = sum(1 for j in range(1, n_sg) if int(st_sg[j, cv2.CC_STAT_AREA]) >= 10)
         if big_g < 2:
@@ -1380,6 +1382,8 @@ def _detect_uncovered_white_halo_whispers_cv2(
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
             is_solid_cloud = (p25_g <= 35.0 and mean_loc_bg <= 112.0)
             is_half_cloud_caption = (avg_w >= 0.62 and ng >= 16 and p25_g <= 65.0 and mean_loc_bg <= 125.0)
+            if ng < 8 and not (is_solid_cloud and avg_w >= 0.60):
+                continue
             if not (is_solid_cloud or is_half_cloud_caption):
                 continue
 

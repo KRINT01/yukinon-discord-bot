@@ -2282,8 +2282,8 @@ async def _extract_multi_images_single_vision_batch(
             " - If the franchise or character names are not 100% certain from the visuals or caption, write 'Unknown / Unconfirmed Series' "
             "and describe the characters strictly by appearance rather than guessing.\n"
             " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script from metadata (NEVER translate or transliterate artist/author names into Thai).\n"
-            " - [Canonical Character Names & Terms]: Record all Japanese character names (whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS use the printed furigana pronunciation — NEVER translate Kanji names literally or guess a conflicting reading) and specific anime/manga terms "
-            "in canonical `Japanese / Romaji / accurate Japanese-phonetic Thai` form (e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`; NEVER translate proper names literally). (Thai phonetic rule: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว — and つ [tsu] as สึ/ซึ.)\n"
+            " - [Canonical Character Names & Terms]: Record all Japanese character names (whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS use the printed furigana pronunciation — NEVER translate Kanji names literally or guess a conflicting reading; when a single-kanji Japanese given name has NO furigana, prefer its standard Japanese given-name reading over raw Chinese on'yomi) and specific anime/manga terms "
+            "in canonical `Japanese / Romaji / accurate Japanese-phonetic Thai` form (e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`; NEVER translate proper names literally). (Thai phonetic rule: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว; つ [tsu] as สึ/ซึ; keep Japanese diphthongs `-ai/-ei/-ou` smooth without splitting vowels awkwardly; and render English-origin Katakana loanwords using natural standard Thai loanword phonetics.)\n"
             "2. [Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX (Right-to-Left, Top-to-Bottom)]:\n"
             " - For each page (Page 1, Page 2, ...), state the exact panel count and summarize only what is literally drawn inside the frame "
             "(note if a face/head is cropped out; on outfit-swap or role-reversal scenes, explicitly bind each character by hair/face & Left/Right position to whose outfit they are currently wearing and cross-check possessives against the dialogue), "
@@ -2530,8 +2530,19 @@ async def extract_multi_images_batch_ocr(
 
     if not batch_outputs:
         return ""
+    latest_roster = ""
+    for b_blk in reversed(batch_outputs):
+        cand_r = _extract_ocr_carryover_roster(b_blk)
+        if cand_r:
+            latest_roster = cand_r
+            break
     triage_prefix = f"{first_triage_line}\n" if first_triage_line else ""
-    return f"=== Unified Multi-Image Visual & OCR Analysis ({total_imgs} Images, {len(chunks)} Batches) ===\n{triage_prefix}" + "\n\n".join(batch_outputs)
+    roster_prefix = (
+        f"[Verified Full-Thread Character Roster (use these exact Thai spellings throughout summary)]:\n{latest_roster}\n\n"
+        if latest_roster and len(batch_outputs) > 1
+        else ""
+    )
+    return f"=== Unified Multi-Image Visual & OCR Analysis ({total_imgs} Images, {len(chunks)} Batches) ===\n{triage_prefix}{roster_prefix}" + "\n\n".join(batch_outputs)
 
 
 async def _call_gemini_single_image_vision(

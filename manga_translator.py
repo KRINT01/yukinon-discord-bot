@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.29"
+MANGA_TRANSLATOR_VERSION = "v17.30"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -1197,6 +1197,12 @@ def _build_dialogue_name_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str
 
 _JP_KATA_PROPER_RE = re.compile(r"[\u30A1-\u30FA\u30FC]{4,14}")
 _JP_BRACKET_KATA_RE = re.compile(r'[『「“"]([\u30A1-\u30FA\u30FC]{4,14})[』」”"]')
+_JP_KANJI_FURI_HON_RE = re.compile(
+    r"([\u4E00-\u9FFF]{1,4})\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,10})\s*[）)]\s*(ちゃん|くん|君|さん|様|さま|先輩|せんぱい)"
+)
+_JP_BRACKET_KANJI_FURI_RE = re.compile(
+    r'[『「“"]([\u4E00-\u9FFF]{1,4})\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,10})\s*[）)][』」”"]'
+)
 _THAI_QUOTED_NAME_RE = re.compile(r'["\']([\u0E00-\u0E5B][\u0E00-\u0E5B\s]{2,20}[\u0E00-\u0E5B])["\']')
 _THAI_VOWEL_STRIP_RE = re.compile(r"[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")
 _THAI_LEAD_VOWEL_SET = frozenset("เแโใไ")
@@ -1289,11 +1295,45 @@ def _replace_thai_phonetic_variant_in_text(text: str, canon_th: str, min_sim: fl
     return text, ""
 
 
+def _extract_furigana_confirmed_names_for_thai(flat_bubbles: list[dict]) -> dict[str, str]:
+    """
+    Extracts Kanji character names whose reading was explicitly confirmed on the page via
+    printed ruby furigana paired with a Japanese honorific (`<Kanji>(<furigana>)ちゃん/くん/さん`)
+    or name brackets (`『<Kanji>(<furigana>)』` + quoted Thai name).
+    Never matches ordinary furigana'd vocabulary sentences (zero false positives) and always
+    overrides earlier un-furigana'd single-Kanji dictionary guesses!
+    """
+    confirmed: dict[str, str] = {}
+    hon_dict = dict(_JP_HONORIFIC_MAP)
+    for b in flat_bubbles:
+        src_t = (b.get("source_text") or "").strip()
+        tr_t = (b.get("translated_text") or b.get("_raw_translated_text") or "").strip()
+        if not src_t or not tr_t:
+            continue
+        for kanji_stem, _furi, jp_hon in _JP_KANJI_FURI_HON_RE.findall(src_t):
+            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS:
+                continue
+            th_hon = hon_dict.get(jp_hon, "")
+            th_nm = _extract_thai_name_before_honorific(tr_t, th_hon) if th_hon else ""
+            if th_nm:
+                confirmed[kanji_stem] = th_nm
+        bk_furi = _JP_BRACKET_KANJI_FURI_RE.findall(src_t)
+        tq_list = [
+            q.strip() for q in _THAI_QUOTED_NAME_RE.findall(tr_t)
+            if " " not in q.strip() and 2 <= len(q.strip()) <= 16
+        ]
+        if len(bk_furi) == 1 and len(tq_list) == 1:
+            k_stem = bk_furi[0][0]
+            if k_stem not in _JP_GENERIC_HONORIFIC_STEMS:
+                confirmed[k_stem] = tq_list[0]
+    return confirmed
+
+
 def _build_katakana_proper_noun_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str, str]:
     """
-    Extracts canonical Thai phonetic spellings for recurring Katakana proper nouns (e.g. hero/villain
-    names, codenames, titles with no Japanese honorific) from standalone/bracketed anchor bubbles so
-    every batch & chapter keeps 100% consistent spelling.
+    Extracts canonical Thai phonetic spellings for Katakana proper nouns (hero/villain names,
+    codenames with no Japanese honorific) from standalone/bracketed anchor bubbles, preferring
+    the highest-frequency spelling across the trusted pages.
     """
     counts: dict[str, dict[str, int]] = {}
     first_seen: dict[tuple[str, str], int] = {}
@@ -1324,7 +1364,7 @@ def _build_katakana_proper_noun_glossary_for_thai(flat_bubbles: list[dict]) -> d
     for kt, name_counts in counts.items():
         best_th = max(
             name_counts.keys(),
-            key=lambda nm: (name_counts[nm] >= 2, -first_seen.get((kt, nm), 9999), name_counts[nm]),
+            key=lambda nm: (name_counts[nm], -first_seen.get((kt, nm), 9999)),
         )
         canonical[kt] = best_th
     return canonical
@@ -1334,7 +1374,13 @@ def _build_combined_thai_glossary(
     completed_results: list[tuple[list[dict], str]],
     degraded_flags: list[bool] | None = None,
 ) -> dict[str, str]:
-    """Builds combined honorific + Katakana proper-noun Thai glossary from trusted pages."""
+    """
+    Builds cross-chapter Thai glossary from trusted pages:
+    - Furigana-confirmed Kanji names (`<Kanji>(<furigana>)` + honorific/brackets) always win.
+    - Pure-Kana names and multi-character (2+ Kanji) honorific names are kept as usual.
+    - Single-Kanji stems WITHOUT printed ruby furigana are NOT hard-locked across chapters so an
+      early un-furigana'd dictionary guess can NEVER override a later page's printed ruby furigana!
+    """
     trusted = [
         item for idx, item in enumerate(completed_results)
         if not (degraded_flags and idx < len(degraded_flags) and degraded_flags[idx])
@@ -1342,11 +1388,14 @@ def _build_combined_thai_glossary(
     flat_b = [b for bubs, _ in trusted for b in bubs]
     if not flat_b:
         return {}
-    merged = _build_dialogue_name_glossary_for_thai(flat_b)
+    merged: dict[str, str] = _extract_furigana_confirmed_names_for_thai(flat_b)
+    for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_b).items():
+        is_single_kanji = (len(jp_s) == 1 and "\u4E00" <= jp_s <= "\u9FFF")
+        if not is_single_kanji:
+            merged.setdefault(jp_s, th_n)
     for k, v in _build_katakana_proper_noun_glossary_for_thai(flat_b).items():
         merged.setdefault(k, v)
     return merged
-
 
 def _unify_thai_character_names_across_batch(
     batch_results: list[tuple[list[dict], str]],
@@ -1369,6 +1418,8 @@ def _unify_thai_character_names_across_batch(
         return batch_results
 
     canonical_jp_to_th = dict(external_glossary or {})
+    for jp_s, th_n in _extract_furigana_confirmed_names_for_thai(flat_bubbles).items():
+        canonical_jp_to_th[jp_s] = th_n
     for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_bubbles).items():
         canonical_jp_to_th.setdefault(jp_s, th_n)
     kata_jp_to_th = {
@@ -1583,7 +1634,7 @@ async def _polish_single_chunk_gemma_async(
     if series_context_hint:
         ctx_parts.append(f"Series context: {series_context_hint[:450]}")
     if total_chunks > 1 and story_overview:
-        ctx_parts.append(f"Full chapter scene flow (for cross-page continuity): {story_overview[:1100]}")
+        ctx_parts.append(f"Chapter continuity & verified names: {story_overview[:650]}")
     ctx_block = ("\n".join(ctx_parts) + "\n\n") if ctx_parts else ""
 
     if target_lang_name.lower() == "thai":
@@ -1619,9 +1670,10 @@ async def _polish_single_chunk_gemma_async(
         )
 
     system_rules = (
-        f"You are a senior Manga Localization Proofreader ({target_lang_name}).\n"
-        "Review EVERY bubble `i` (`src` = Original comic OCR in Japanese/Chinese/Korean/English, `draft` = initial translation) and EVERY page `sum` in the JSON input, "
-        f"and return polished, natural, typo-free {target_lang_name}.\n"
+        f"You are a careful Manga Copy-Editor ({target_lang_name}).\n"
+        "Lightly proofread EVERY bubble `i` (`src` = Original comic OCR, `draft` = vision-grounded translation) and EVERY page `sum` in the JSON input, "
+        f"preserving Stage 1's meaning, character names, surnames, and sentence completeness while fixing typos, grammar, or wrong gender particles into natural {target_lang_name}. "
+        "CRITICAL: NEVER delete a character/hero name from a sentence, NEVER replace a character's surname with their given name, NEVER cut a sentence short, and if `src` prints ruby furigana `<Kanji>(<furigana>)`, ALWAYS use that furigana reading!\n"
         f"RULES:\n{lang_guidance}\n"
         "- Keep lines concise enough to fit cleanly inside manga speech bubbles and compact UI banners.\n"
         "- Return ONLY valid JSON with this exact compact flat-string schema (include EVERY bubble index `i` and page number `p` present in INPUT; values MUST be plain strings, NEVER nested objects):\n"
@@ -1731,6 +1783,19 @@ _SAFE_THAI_POST_ELLIPSIS_PARTICLES = frozenset({
     "จัง", "เลย", "ด้วย", "เถอะ", "นี่", "หรอก", "มั้ย", "ไหม", "เนอะ",
     "เหรอ", "หรอ", "จ๊ะ", "จ้ะ", "จ้า", "อ่ะ", "อะ", "น่ะ", "หน่า", "น่า", "ค่า",
 })
+
+
+def _stage2_corrupted_or_truncated_draft(draft_txt: str, polished_txt: str, target_lang_name: str) -> bool:
+    """Blocks Stage 2 from deleting names/clauses (<55% length collapse) or leaving dangling mid-word fragments."""
+    if not draft_txt or not polished_txt:
+        return False
+    d_clean = _sanitize_text_for_manga_font(draft_txt)
+    p_clean = polished_txt.strip()
+    if len(d_clean) >= 14 and len(p_clean) < int(len(d_clean) * 0.55):
+        return True
+    if target_lang_name.lower() == "thai" and re.search(r'["\')\]]\s+[ก-ฮ]\s*$', p_clean):
+        return True
+    return False
 
 
 def _stage2_introduced_unexpected_latin(src_txt: str, draft_txt: str, polished_txt: str, target_lang_name: str) -> bool:
@@ -1967,7 +2032,10 @@ async def _polish_manga_translations_gemma_async(
         if cand_raw and _is_valid_target_script(cand_raw, src_txt, target_lang_name):
             polished_txt = _sanitize_text_for_manga_font(cand_raw)
             polished_txt = _strip_stray_post_ellipsis_artifact(src_txt, draft_vis, polished_txt, target_lang_name)
-            if _stage2_introduced_unexpected_latin(src_txt, draft_vis, polished_txt, target_lang_name):
+            if (
+                _stage2_introduced_unexpected_latin(src_txt, draft_vis, polished_txt, target_lang_name)
+                or _stage2_corrupted_or_truncated_draft(draft_vis, polished_txt, target_lang_name)
+            ):
                 polished_txt = _sanitize_text_for_manga_font(draft_vis)
             # v17.18: Deterministic Thai gender-particle guardrail!
             # Prevents text-only Stage 2 proofreader from flipping a visually female speaker's
@@ -2123,6 +2191,10 @@ def _normalize_and_validate_bubbles(
 
         spk_lower = str(speaker).strip().lower()
         is_sfx = any(k in spk_lower for k in ("sfx", "sound effect", "onomatopoeia", "เอฟเฟกต์"))
+        src_compact = re.sub(r'[\s…\.!！?？~〜～♡♥♪・]+', '', src_txt)
+        is_pure_kana_short = (1 <= len(src_compact) <= 6 and not re.search(r'[\u4E00-\u9FFF]', src_compact))
+        if is_pure_kana_short and (is_sfx or spk_lower.startswith('detail:')):
+            continue
 
         raw_bid = item.get("bubble_id")
         bubble_id = None
@@ -2566,7 +2638,7 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
         "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
         "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-        "    * CHARACTER / PERSON / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character's name (e.g. named by someone, referred to with `彼`/`彼女`, or listed as a person in Likes/Relationships), render it in CONSISTENT Thai phonetic spelling across EVERY bubble and page — NEVER turn a character's name into an unrelated English dictionary word!\n"
+        "    * CHARACTER / PERSON / HERO / PET NAMES IN KATAKANA: If whole-page context shows a Katakana word is a character/hero/villain/pet name, render it in CONSISTENT, natural standard Thai loanword phonetics across EVERY bubble and page — NEVER garble English-origin Katakana names into awkward syllable-by-syllable approximations and NEVER turn a character's name into an unrelated English dictionary word!\n"
         "    * TECHNICAL / IN-WORLD KATAKANA LOANWORDS -> PHONETIC ENGLISH WORD: For English-origin Katakana technical terms, system/form/codename/weapon/skill names (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render them as their phonetic English word consistently across EVERY banner, label, and paragraph on ALL pages! For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English technical loanword, translate the Kanji part into Thai and keep ONLY that genuine English loanword in English. NEVER romanize native Japanese words, Japanese game/activity names, or non-English Katakana compounds into Japanese Romaji inside Thai — translate them into natural Thai!\n"
         "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
         "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` for detail zooms OR dialogue reacting to a visible physical pose/action (e.g. `Detail: chest/bust close-up`, `Friend (male, watching character bend down)`) so downstream proofreading preserves the exact visual meaning and grammatical mood!\n"
@@ -2600,7 +2672,7 @@ def _build_cross_batch_manga_carryover_hint(
     target_lang_name: str,
     degraded_flags: list[bool] | None = None,
 ) -> str:
-    """Extracts compact character & hero-name glossary (skipping degraded fallback pages) + story arc."""
+    """Extracts verified character glossary (skipping un-furigana'd single-Kanji guesses) + recent story arc."""
     if not completed_results:
         return ""
     notes: list[str] = []
@@ -2610,23 +2682,18 @@ def _build_cross_batch_manga_carryover_hint(
     ]
     flat_b = [b for bubs, _ in trusted_results for b in bubs]
     if target_lang_name.lower() == "thai" and flat_b:
-        gloss = _build_dialogue_name_glossary_for_thai(flat_b)
-        kata_gloss = _build_katakana_proper_noun_glossary_for_thai(flat_b)
-        for k, v in kata_gloss.items():
-            gloss.setdefault(k, v)
+        gloss = _build_combined_thai_glossary(completed_results, degraded_flags=degraded_flags)
         if gloss:
-            pairs = [f"{k}={v}" for k, v in list(gloss.items())[:14]]
-            notes.append("Consistent character & hero names from earlier pages (ALWAYS keep exact Thai spelling): " + ", ".join(pairs))
-    spk_names = sorted(_extract_speaker_romaji_names(flat_b))[:10]
-    if spk_names:
-        notes.append("Known characters so far: " + ", ".join(spk_names))
-    all_sums = [(i + 1, s.strip()) for i, (_, s) in enumerate(completed_results) if s and s.strip()]
-    if all_sums:
-        picked = all_sums[-3:]
-        if len(all_sums) > 4 and all_sums[0] not in picked:
-            picked = [all_sums[0]] + picked
-        notes.append("Story context so far: " + " | ".join(f"P{p}: {s}" for p, s in picked))
-    return "\n".join(notes)[:1000]
+            pairs = [f"{k}={v}" for k, v in list(gloss.items())[:12]]
+            notes.append(
+                "Character names seen in earlier pages (keep spelling consistent, EXCEPT if printed ruby "
+                "furigana on a new page shows a different reading — ALWAYS follow the printed ruby furigana!): "
+                + ", ".join(pairs)
+            )
+    recent_sums = [s.strip() for _, s in completed_results[-2:] if s and s.strip()]
+    if recent_sums:
+        notes.append("Previous pages story context: " + " | ".join(recent_sums))
+    return "\n".join(notes)[:750]
 
 async def extract_and_translate_manga_pages_batch(
     pages_input: list[tuple[bytes | str, str]],
@@ -3600,12 +3667,19 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
         if cached_hit and channel and getattr(channel, "id", None):
             cached_ocr = get_cached_channel_attachments(channel.id, ttl_sec=1800, max_total_chars=5000)
             if cached_ocr and "[VisionFallback: non_gemini]" not in cached_ocr:
-                id_matches = re.findall(
-                    r"((?:1\.\s*\[(?:Series\s*/\s*Franchise|Identification\s*&\s*Visual\s*Context)|2\.\s*\[Deduced\s*Character\s*/\s*Franchise)[\s\S]{0,800}?(?=\n(?:2\.\s*\[Ordered|3\.\s*\[Verbatim|2\.\s*\[Page-by-Page|===)|\Z))",
+                m_verified = re.search(
+                    r"\[Verified Full-Thread Character Roster[^\]]*\]:\s*([\s\S]{0,750}?)(?=\n\n---|\Z)",
                     cached_ocr,
                 )
-                if id_matches:
-                    context_hints.append(id_matches[-1].strip()[:720] + "\n[Note: printed ruby furigana on full-res pages always overrides pre-OCR name guesses.]")
+                if m_verified:
+                    context_hints.append(m_verified.group(1).strip()[:720] + "\n[Note: printed ruby furigana on full-res pages always overrides pre-OCR name guesses.]")
+                else:
+                    id_matches = re.findall(
+                        r"((?:1\.\s*\[(?:Series\s*/\s*Franchise|Identification\s*&\s*Visual\s*Context)|2\.\s*\[Deduced\s*Character\s*/\s*Franchise)[\s\S]{0,800}?(?=\n(?:2\.\s*\[Ordered|3\.\s*\[Verbatim|2\.\s*\[Page-by-Page|===)|\Z))",
+                        cached_ocr,
+                    )
+                    if id_matches:
+                        context_hints.append(id_matches[-1].strip()[:720] + "\n[Note: printed ruby furigana on full-res pages always overrides pre-OCR name guesses.]")
         series_context_hint = "\n\n".join(context_hints)[:1400]
 
         _, target_lang_name = _detect_target_translation_lang(user_prompt)

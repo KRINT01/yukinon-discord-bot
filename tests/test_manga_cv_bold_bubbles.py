@@ -355,5 +355,47 @@ class MangaCvV37HaloPurityAndRimDashTests(unittest.TestCase):
         self.assertLess(float(dash_gray.max()), 50.0)
 
 
+class MangaCvV38AirbrushAndThoughtCloudTests(unittest.TestCase):
+    def test_version_at_least_v38(self):
+        ver_num = int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v"))
+        self.assertGreaterEqual(ver_num, 38)
+
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_airbrush_flashback_oval_expands_into_soft_halo_and_rejects_flat_gray_panel(self):
+        # 1) True airbrush oval (gray=90 bg, gray=195 halo, gray=252 bright center) with kanji in halo tails
+        img_bgr = np.full((1024, 668, 3), 90, dtype=np.uint8)
+        cv2.ellipse(img_bgr, (100, 420), (48, 175), 0, 0, 360, (195, 195, 195), -1)
+        cv2.ellipse(img_bgr, (100, 420), (32, 95), 0, 0, 360, (252, 252, 252), -1)
+        cv2.rectangle(img_bgr, (88, 285), (112, 315), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 405), (112, 435), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 525), (112, 555), (15, 15, 15), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        cv_obj = {
+            "bbox_norm": [317, 102, 503, 198],
+            "mask_np": np.full((64, 32), 255, dtype=np.uint8),
+            "rect_fill": 0.85,
+            "solidity": 0.94,
+            "is_dark": False,
+            "is_pastel": False,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, cv_obj, "เพียวซิลเวอร์ มาแล้ว!"
+        )
+        self.assertEqual(len(slots), 1)
+        # Both top & bottom kanji inside the soft-gray airbrush halo tail must be erased (>= 165)!
+        self.assertGreater(int(img_bgr[300, 100].mean()), 165)
+        self.assertGreater(int(img_bgr[540, 100].mean()), 165)
+
+        # 2) Backward-compatible 6-tuple return on `_refine_cv_bubble_mask_locally_cv2` & flat gray=190 panel safety
+        flat_bgr = np.full((1024, 668, 3), 190, dtype=np.uint8)
+        cv2.ellipse(flat_bgr, (300, 400), (60, 100), 0, 0, 360, (255, 255, 255), -1)
+        meta_out = {}
+        res_6 = mcr._refine_cv_bubble_mask_locally_cv2(
+            flat_bgr, cv_obj, 240, 300, 360, 500, meta_out=meta_out
+        )
+        self.assertEqual(len(res_6), 6)
+        self.assertFalse(meta_out.get("is_airbrush_oval"))
+
+
 if __name__ == "__main__":
     unittest.main()

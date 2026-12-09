@@ -338,5 +338,39 @@ class MangaAckMessageTests(unittest.TestCase):
         self.assertGreaterEqual(q6, 84)
 
 
+    def test_v17_30_multi_batch_ocr_backpropagates_later_furigana_roster(self):
+        # Batch 1 sees un-furigana'd Kanji; Batch 2 sees furigana-confirmed roster.
+        # Merged MultiImageOCR must prepend Batch 2's verified roster right at the top!
+        call_n = {"n": 0}
+
+        async def _fake_batch(target_list, post_meta_hint="", pre_triage=None, preencoded_first=None, page_offset=0, total_all_pages=0):
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                out = (
+                    "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+                    "[ImageTriage: type=manga_comic | conf=0.95 | has_japanese_dialogue=True]\n"
+                    "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
+                    " - [Canonical Character Names & Terms]: SampleA / SampleA / แซมเปิลเอ\n"
+                    "2. [Page-by-Page Story]: Pages 1..12"
+                )
+            else:
+                out = (
+                    "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+                    "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
+                    " - [Canonical Character Names & Terms]: SampleB(さんぷる) / SampleB / แซมเปิลบี\n"
+                    "2. [Page-by-Page Story]: Pages 13..24"
+                )
+            return out, {"image_type": "manga_comic", "image_type_confidence": 0.95, "has_japanese_dialogue": True}
+
+        imgs_24 = [(b"img", f"p{i:02d}.jpg", f"https://x.com/i/{i}") for i in range(1, 25)]
+        with (
+            patch.object(mc, "_extract_multi_images_single_vision_batch", side_effect=_fake_batch),
+            patch.object(mc, "release_unused_memory", return_value=(120.0, 118.0)),
+        ):
+            merged = asyncio.run(mc.extract_multi_images_batch_ocr(imgs_24))
+        self.assertIn("Verified Full-Thread Character Roster", merged.splitlines()[2])
+        self.assertIn("แซมเปิลบี", merged[:800])
+
+
 if __name__ == "__main__":
     unittest.main()
