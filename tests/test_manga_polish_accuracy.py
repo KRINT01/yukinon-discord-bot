@@ -229,20 +229,29 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
         self.assertGreaterEqual(ver, (17, 28))
 
-        # 1) Blocks Stage 2 from flipping pure-Thai character/hero/villain names into English
+        # 1) Blocks Stage 2 from flipping native Japanese Kanji/Hiragana names or Kanji nouns into Romaji/English,
+        #    while PERMITTING Stage 2 to fix >=4-char English-origin Katakana codenames into clean English!
         self.assertTrue(
             mt._stage2_introduced_unexpected_latin(
-                "ピュアシルバーになんつぅ～…",
-                "ทำอะไรกับเพียวซิลเวอร์น่ะ...",
-                "ทำอะไรกับ Pure Silver น่ะ...",
+                "明乃ちゃん！",
+                "อาเกโนะจัง!",
+                "Akeno-chan!",
                 "Thai",
             )
         )
         self.assertTrue(
             mt._stage2_introduced_unexpected_latin(
-                "アタシは悪魔具神官『ジェンダレス』",
-                "ข้าคือข้ารับใช้แห่งอาวุธปีศาจ \"เจนดาเลส\"",
-                "ข้าคือข้ารับใช้แห่งอาวุธปีศาจ \"Genderless\"",
+                "悪魔具憑依",
+                "สิงสถิตอาวุธปีศาจ",
+                "Possession อาวุธปีศาจ",
+                "Thai",
+            )
+        )
+        self.assertFalse(
+            mt._stage2_introduced_unexpected_latin(
+                "ピュアシルバーになんつぅ～…",
+                "ทำอะไรกับปิวะชิลเบอร์น่ะ...",
+                "ทำอะไรกับ Pure Silver น่ะ...",
                 "Thai",
             )
         )
@@ -415,6 +424,57 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         ]
         norm_b = mt._normalize_and_validate_bubbles(sfx_bubs, target_lang_name="Thai")
         self.assertEqual([b["bubble_id"] for b in norm_b], [3])
+
+
+    def test_v17_31_recovery_schema_order_katakana_english_furigana_and_detail_guard(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 31))
+
+        # 1) `source_text` precedes `speaker_or_note` in both SoM schemas (eliminates premature speaker bias)
+        b_order = mt.MANGA_BATCH_SOM_SCHEMA["properties"]["pages"]["items"]["properties"]["bubbles"]["items"]["propertyOrdering"]
+        s_order = mt.MANGA_SINGLE_SOM_SCHEMA["properties"]["bubbles"]["items"]["propertyOrdering"]
+        self.assertLess(b_order.index("source_text"), b_order.index("speaker_or_note"))
+        self.assertLess(s_order.index("source_text"), s_order.index("speaker_or_note"))
+
+        # 2) Katakana glossary prefers clean English codenames over garbled Thai, AND `_unify_thai_character_names_across_batch`
+        #    NEVER doubles multi-word English speaker names (e.g. `Pure Silver` -> `Pure Pure Silver Pure Silver`)!
+        pages_k = [
+            ([{"speaker_or_note": "Pure Silver (female)", "source_text": "『ピュアシルバー』", "translated_text": '"ปิวะชิลเบอร์"'}], "s1"),
+            ([{"speaker_or_note": "Pure Silver (female)", "source_text": "ピュアシルバー", "translated_text": "Pure Silver"}], "s2"),
+        ]
+        gk = mt._build_combined_thai_glossary(pages_k)
+        self.assertEqual(gk.get("ピュアシルバー"), "Pure Silver")
+        unif_en = mt._unify_thai_character_names_across_batch(
+            [([{"speaker_or_note": "Pure Silver (female)", "source_text": "ピュアシルバー推参！", "translated_text": "Pure Silver มาปรากฏตัวแล้ว!"}], "s")],
+            "Thai",
+            req_id="req-en-nodup",
+            external_glossary=gk,
+        )
+        self.assertEqual(unif_en[0][0][0]["translated_text"], "Pure Silver มาปรากฏตัวแล้ว!")
+
+        # 3) Furigana extractor handles parenthesized, space-after, space-before, and 2-word bracketed full names,
+        #    and `_JP_HONORIFIC_NAME_RE` matches inline `<Kanji>(<furigana>)ちゃん` seamlessly!
+        f_bubs = [
+            {"source_text": "魂 こころ ちゃ…ん…", "translated_text": "โคโคโระ...จัง..."},
+            {"source_text": "せい 静くん おはよ～っ", "translated_text": "เซย์คุง อรุณสวัสดิ์~"},
+            {"source_text": "『赤井魂（あかいこころ）』と断定", "translated_text": 'ระบุตัวตนคือ "อาไค โคโคโระ"'},
+            {"source_text": "魔物（まもの）に襲われた", "translated_text": "ถูกปีศาจโจมตี"},
+        ]
+        f_map = mt._extract_furigana_confirmed_names_for_thai(f_bubs)
+        self.assertEqual(f_map.get("魂"), "โคโคโระ")
+        self.assertEqual(f_map.get("静"), "เซย์")
+        self.assertEqual(f_map.get("赤井魂"), "อาไค โคโคโระ")
+        self.assertNotIn("魔物", f_map)
+        self.assertEqual(mt._JP_HONORIFIC_NAME_RE.findall("明乃(あけの)ちゃん！"), [("明乃", "ちゃん")])
+
+        # 4) Detail: bust close-up (`デカい`) is preserved while pure-Katakana twitch (`ビクッ♡`) & SFX (`チュン…`) drop
+        det_bubs = [
+            {"id": 1, "bubble_id": 1, "should_translate": True, "speaker_or_note": "Detail: chest/bust close-up", "source_text": "デカい", "translated_text": "หน้าอกใหญ่"},
+            {"id": 2, "bubble_id": 2, "should_translate": True, "speaker_or_note": "Detail: tentacles", "source_text": "ビクッ♡", "translated_text": "สะดุ้ง"},
+            {"id": 3, "bubble_id": 3, "should_translate": True, "speaker_or_note": "SFX / Bird", "source_text": "チュン…", "translated_text": "จิ๊บ..."},
+        ]
+        cleaned = mt._normalize_and_validate_bubbles(det_bubs, target_lang_name="Thai")
+        self.assertEqual([b["bubble_id"] for b in cleaned], [1])
 
 
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):

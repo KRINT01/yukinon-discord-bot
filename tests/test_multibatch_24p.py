@@ -372,5 +372,25 @@ class MangaAckMessageTests(unittest.TestCase):
         self.assertIn("แซมเปิลบี", merged[:800])
 
 
+    def test_v17_31_anchor_batch_forwards_prefer_anchor_model_only_to_batch1(self):
+        seen_anchor_flags = []
+
+        async def _fake_single_kw(pages_in, lang, series_context_hint="", req_id="", progress_cb=None, batch_label="", prefer_anchor_model=False):
+            seen_anchor_flags.append(prefer_anchor_model)
+            return [([{"bubble_id": 1, "translated_text": "โอเค"}], "s") for _ in pages_in], [[{"bubble_id": 1}] for _ in pages_in], False
+
+        pages_10 = [(f"/tmp/p{i}.bin", f"p{i}.jpg") for i in range(1, 11)]
+        with (
+            patch.object(mt, "_extract_and_translate_manga_single_batch", side_effect=_fake_single_kw),
+            patch.object(mt, "release_unused_memory", return_value=(100.0, 100.0)),
+        ):
+            asyncio.run(
+                mt.extract_and_translate_manga_pages_batch(
+                    pages_10, "Thai", req_id="mb-anchor", prefer_anchor_model=True
+                )
+            )
+        self.assertEqual(seen_anchor_flags, [True, False])
+
+
 if __name__ == "__main__":
     unittest.main()
