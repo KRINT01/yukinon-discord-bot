@@ -309,6 +309,53 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(fallback_called, [])
 
 
+    def test_v17_29_katakana_glossary_unification_and_outlined_substring_dedupe(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 29))
+
+        # 1) Katakana proper-noun glossary learns canonical spelling from Chapter 1 & unifies
+        #    transliteration drift in Chapter 2/3 bubbles + summaries without boundary slippage!
+        ch1 = [
+            ([{"speaker_or_note": "Narration", "source_text": "『ピュアシルバー』", "translated_text": '"เพียวซิลเวอร์"'}], "เปิดตัวเพียวซิลเวอร์"),
+        ]
+        prior_gloss = mt._build_combined_thai_glossary(ch1)
+        self.assertEqual(prior_gloss.get("ピュアシルバー"), "เพียวซิลเวอร์")
+
+        ch3_in = [
+            (
+                [
+                    {"speaker_or_note": "Villain", "source_text": "ピュアシルバーとその小娘の言う通りよ！", "translated_text": "ก็จริงอย่างที่พิตต์ซิลเวอร์กับยัยหนูนั่นพูดนั่นแหละ!"},
+                    {"speaker_or_note": "Girl", "source_text": "ピュアシルバー推参！", "translated_text": "ปิวาสิลเวอร์ มาปรากฏตัวแล้ว!"},
+                ],
+                "พิตต์ซิลเวอร์เข้าต่อสู้",
+            )
+        ]
+        unified = mt._unify_thai_character_names_across_batch(
+            ch3_in, "Thai", req_id="req-u", external_glossary=prior_gloss
+        )
+        bubs_u, sum_u = unified[0]
+        self.assertEqual(bubs_u[0]["translated_text"], "ก็จริงอย่างที่เพียวซิลเวอร์กับยัยหนูนั่นพูดนั่นแหละ!")
+        self.assertEqual(bubs_u[1]["translated_text"], "เพียวซิลเวอร์ มาปรากฏตัวแล้ว!")
+        self.assertEqual(sum_u, "เพียวซิลเวอร์เข้าต่อสู้")
+
+        # 2) Substring + 3-char CJK dedupe drops false halo/outlined badge duplicating enclosed bubble
+        cv_page = [
+            {"bubble_id": 1, "bbox_norm": [167, 423, 267, 561], "glyph_count": 13, "rect_fill": 0.92, "solidity": 0.96, "is_outlined_text": True, "is_halo_whisper": True},
+            {"bubble_id": 2, "bbox_norm": [310, 55, 480, 175], "glyph_count": 11, "rect_fill": 0.88, "solidity": 0.95, "is_outlined_text": False, "is_halo_whisper": False},
+        ]
+        dup_batch = [
+            (
+                [
+                    {"bubble_id": 1, "source_text": "課長の『五十嵐』だ", "translated_text": 'ผมคือหัวหน้าแผนก "อิงาราชิ"'},
+                    {"bubble_id": 2, "source_text": "…課長の『五十嵐』だ", "translated_text": 'ผมคือหัวหน้าแผนก "อิงาราชิ"'},
+                ],
+                "ฉาก",
+            )
+        ]
+        deduped = mt._dedupe_hallucinated_page_bubbles(dup_batch, [cv_page], req_id="req-d")
+        self.assertEqual([b["bubble_id"] for b in deduped[0][0]], [2])
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

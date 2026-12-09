@@ -1547,7 +1547,9 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             fg_rgb = (15, 15, 15)
             stroke_rgb = (255, 255, 255)
         else:
-            pad_e = 8
+            p50_e = float(np.median(sub_g_raw))
+            is_very_dark_bg = float(np.percentile(sub_g_raw, 25)) < 55.0
+            pad_e = 14 if (is_halo_whisper and is_very_dark_bg and p50_e < 110.0) else 8
             ex1, ey1 = max(0, x1 - pad_e), max(0, y1 - pad_e)
             ex2, ey2 = min(width, x2 + pad_e), min(height, y2 + pad_e)
             ebw, ebh = ex2 - ex1, ey2 - ey1
@@ -1557,17 +1559,37 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             in_sub = np.zeros((ebh, ebw), dtype=bool)
             in_sub[y1 - ey1 : y2 - ey1, x1 - ex1 : x2 - ex1] = True
 
-            p50_e = float(np.median(sub_g_raw))
-            is_very_dark_bg = float(np.percentile(sub_g_raw, 25)) < 55.0
             is_hi_e = max(width, height) > 1400
             k_e = _CV2_K7 if is_hi_e else _CV2_K5
 
             did_direct_dark_fill = False
             if is_halo_whisper and is_very_dark_bg and p50_e < 110.0:
-                # v35: Pitch-black cloud/aura bubble — erase ALL white text, halos, furigana & `!!!` cleanly
+                # v35/v37: Pitch-black cloud/aura bubble — erase ALL white text, halos, furigana, `!!!` & rim dashes cleanly
                 wp_dk = in_sub & (sub_g >= 145) & (sub_ch <= 38)
                 e_dil = cv2.dilate(np.where(wp_dk, np.uint8(255), np.uint8(0)), _CV2_K5, iterations=1)
                 erase_bool = (_fill_mask_holes_cv2(e_dil) > 0) & in_sub
+                # Absorb stray compact white punctuation/dashes floating inside the dark cloud just outside `in_sub`
+                rim_white = (~in_sub) & (sub_g >= 155) & (sub_ch <= 36)
+                if np.any(rim_white):
+                    nrw, rw_lbl, rw_st, _ = cv2.connectedComponentsWithStats(np.where(rim_white, np.uint8(255), np.uint8(0)), connectivity=8)
+                    rim_add = np.zeros((ebh, ebw), dtype=np.uint8)
+                    for rk_w in range(1, nrw):
+                        rx_w = int(rw_st[rk_w, cv2.CC_STAT_LEFT])
+                        ry_w = int(rw_st[rk_w, cv2.CC_STAT_TOP])
+                        rw_w = int(rw_st[rk_w, cv2.CC_STAT_WIDTH])
+                        rh_w = int(rw_st[rk_w, cv2.CC_STAT_HEIGHT])
+                        ra_w = int(rw_st[rk_w, cv2.CC_STAT_AREA])
+                        if rx_w <= 1 or ry_w <= 1 or (rx_w + rw_w) >= (ebw - 1) or (ry_w + rh_w) >= (ebh - 1):
+                            continue
+                        if rw_w > 36 or rh_w > 110 or ra_w > 1400:
+                            continue
+                        cm_w = (rw_lbl == rk_w).astype(np.uint8)
+                        ring_w = cv2.dilate(cm_w, _CV2_K7, iterations=1) - cm_w
+                        rc_w = float(max(1, int(np.count_nonzero(ring_w))))
+                        if (int(np.count_nonzero((ring_w > 0) & (sub_g <= 65))) / rc_w) >= 0.55:
+                            rim_add[cm_w > 0] = 255
+                    if np.any(rim_add):
+                        erase_bool = erase_bool | (cv2.dilate(rim_add, _CV2_K5, iterations=1) > 0)
                 if np.any(erase_bool):
                     dark_bg_m = in_sub & (~erase_bool) & (sub_g <= 90)
                     if int(np.count_nonzero(dark_bg_m)) >= 16:

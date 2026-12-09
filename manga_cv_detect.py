@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v36"
+MANGA_CV_RENDER_VERSION = "v37"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1100,6 +1100,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
     max_gw = int(round(34 * g_scale))
     max_gh = int(round(36 * g_scale))
     max_ga = int(round(490 * g_scale * g_scale))
+    max_bgw = int(round(48 * g_scale))
+    max_bgh = int(round(50 * g_scale))
+    max_bga = int(round(1150 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
     for k in range(1, n_cc):
@@ -1109,8 +1112,15 @@ def _detect_uncovered_flash_and_open_text_cv2(
         gh = int(st[k, cv2.CC_STAT_HEIGHT])
         ga = int(st[k, cv2.CC_STAT_AREA])
         is_char = (3 <= gw <= max_gw and 3 <= gh <= max_gh and 8 <= ga <= max_ga)
+        is_bold_char = (
+            14 <= gw <= max_bgw
+            and 14 <= gh <= max_bgh
+            and 180 <= ga <= max_bga
+            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 2.2
+            and (ga / float(max(1, gw * gh))) >= 0.20
+        )
         is_punct = (2 <= gw <= 8 and 2 <= gh <= 8 and 4 <= ga <= 36)
-        if not (is_char or is_punct):
+        if not (is_char or is_bold_char or is_punct):
             continue
         if (max(gw, gh) / float(max(1, min(gw, gh)))) > 4.0 and min(gw, gh) <= 3:
             continue
@@ -1287,8 +1297,8 @@ def _detect_uncovered_white_halo_whispers_cv2(
     if n_cc <= 1:
         return []
 
-    max_gw_b = int(round((28 if is_color else 36) * g_scale_b))
-    max_ga_b = int(round((260 if is_color else 480) * g_scale_b * g_scale_b))
+    max_gw_b = int(round((28 if is_color else 44) * g_scale_b))
+    max_ga_b = int(round((260 if is_color else 780) * g_scale_b * g_scale_b))
     gly_m = np.zeros((vh, vw), dtype=np.uint8)
     gly_stats: list[tuple[int, int, float, float]] = []
     for k in range(1, n_cc):
@@ -1358,16 +1368,19 @@ def _detect_uncovered_white_halo_whispers_cv2(
         # v29: Cluster-level white-halo purity & ring-chroma guards!
         # Eliminates anime hair/collar/desk/tie false positives (avg_w <= 0.47) and colored SFX (`バタ`, c_ring=0.43)
         # while keeping 100% of real white-outlined whispers (avg_w = 0.51..0.64, c_ring <= 0.20)!
+        avg_w = 0.0
         cl_pts = [g for g in gly_stats if tx1 <= g[0] <= tx2 and ty1 <= g[1] <= ty2]
         if cl_pts:
             avg_w = sum(g[2] for g in cl_pts) / float(len(cl_pts))
             avg_c = sum(g[3] for g in cl_pts) / float(len(cl_pts))
-            if avg_w < 0.50 or avg_c > 0.28:
+            if avg_w < (0.50 if is_color else 0.56) or avg_c > 0.28:
                 continue
         if not is_color:
             p25_g = float(np.percentile(vis_gray[ty1:ty2, tx1:tx2], 25))
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
-            if p25_g > 35.0 or mean_loc_bg > 125.0:
+            is_solid_cloud = (p25_g <= 35.0 and mean_loc_bg <= 112.0)
+            is_half_cloud_caption = (avg_w >= 0.62 and ng >= 16 and p25_g <= 65.0 and mean_loc_bg <= 125.0)
+            if not (is_solid_cloud or is_half_cloud_caption):
                 continue
 
         raw_clusters.append({"x1": tx1, "y1": ty1, "x2": tx2, "y2": ty2, "ng": int(ng)})
@@ -1551,17 +1564,22 @@ def _extract_bw_soft_shaded_bubbles_cv2(
         vg_sub = vis_gray[vy1_v:vy2_v, vx1_v:vx2_v]
         v_ink = np.where((v_in > 0) & (vg_sub < 145), np.uint8(255), np.uint8(0))
         vn_cc, _, vcc_st, _ = cv2.connectedComponentsWithStats(v_ink, connectivity=8)
+        g_s3 = max(1.0, vh_v / 1024.0)
+        max_g3 = int(round(58 * g_s3))
+        max_ga3 = int(round(1350 * g_s3 * g_s3))
+        max_art3 = int(round(64 * g_s3))
+        max_art_a3 = int(round(1500 * g_s3 * g_s3))
         glyph_count = 0
         long_art = 0
         for k_cc in range(1, vn_cc):
             gw_v = int(vcc_st[k_cc, cv2.CC_STAT_WIDTH])
             gh_v = int(vcc_st[k_cc, cv2.CC_STAT_HEIGHT])
             ga_v = int(vcc_st[k_cc, cv2.CC_STAT_AREA])
-            if (3 <= gw_v <= 40 and 3 <= gh_v <= 42 and ga_v >= 8) or (2 <= gw_v <= 5 and 2 <= gh_v <= 5 and 4 <= ga_v <= 16):
+            if (3 <= gw_v <= max_g3 and 3 <= gh_v <= max_g3 and 8 <= ga_v <= max_ga3) or (2 <= gw_v <= 5 and 2 <= gh_v <= 5 and 4 <= ga_v <= 16):
                 glyph_count += 1
-            elif max(gw_v, gh_v) > 48 or ga_v > 700:
+            elif max(gw_v, gh_v) > max_art3 or ga_v > max_art_a3:
                 long_art += 1
-        if glyph_count < 5 or long_art >= 1:
+        if glyph_count < 3 or long_art >= 1:
             continue
 
         already_covered[cy1:cy2, cx1:cx2] |= filled_crop

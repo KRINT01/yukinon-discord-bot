@@ -321,5 +321,39 @@ class MangaCvV36ScalingAndGiantShoutTests(unittest.TestCase):
         self.assertLess(int(cv2.cvtColor(img_bgr[62:105, 818:830], cv2.COLOR_BGR2GRAY).min()), 80)
 
 
+class MangaCvV37HaloPurityAndRimDashTests(unittest.TestCase):
+    def test_version_at_least_v37(self):
+        ver_num = int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v"))
+        self.assertGreaterEqual(ver_num, 37)
+
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_dark_aura_cleaner_erases_adjacent_rim_white_dash_inside_black_cloud(self):
+        # Black cloud with a stray white vertical em-dash sitting 6px outside the tight glyph box
+        img_bgr = np.full((1024, 668, 3), 240, dtype=np.uint8)
+        cv2.ellipse(img_bgr, (420, 400), (85, 130), 0, 0, 360, (6, 6, 6), -1)
+        # Main text inside box [320..480, 380..470]
+        cv2.rectangle(img_bgr, (405, 340), (445, 450), (248, 248, 248), -1)
+        # Stray vertical white em-dash 5px left of x1=380 (at x=371..376, y=335..390) still inside black cloud!
+        cv2.rectangle(img_bgr, (371, 335), (376, 390), (250, 250, 250), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        cv_obj = {
+            "bbox_norm": [312, 569, 469, 704],  # x=380..470, y=320..480
+            "mask_np": np.full((64, 32), 255, dtype=np.uint8),
+            "rect_fill": 0.92,
+            "solidity": 0.96,
+            "is_dark": False,
+            "is_pastel": False,
+            "is_outlined_text": True,
+            "is_halo_whisper": True,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, cv_obj, "ใช่แล้ว!"
+        )
+        self.assertEqual(len(slots), 1)
+        # Stray white vertical em-dash inside black cloud at (371..376, 340..385) must be cleanly erased (<50)!
+        dash_gray = cv2.cvtColor(img_bgr[340:385, 371:376], cv2.COLOR_BGR2GRAY)
+        self.assertLess(float(dash_gray.max()), 50.0)
+
+
 if __name__ == "__main__":
     unittest.main()

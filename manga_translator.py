@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.28"
+MANGA_TRANSLATOR_VERSION = "v17.29"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -626,7 +626,7 @@ def _dedupe_hallucinated_page_bubbles(
             if src_key and src_key in banner_src_keys and cv_meta.get("is_outlined_text"):
                 drop_idx.add(idx_b)
                 continue
-            if len(src_key) >= 4:
+            if len(src_key) >= 4 or (len(src_key) >= 3 and bool(_SOURCE_EAST_ASIAN_REGEX.search(src_key))):
                 groups.setdefault(src_key, []).append(idx_b)
 
         def _are_cv_bubbles_adjacent(bid_a, bid_b) -> bool:
@@ -656,20 +656,41 @@ def _dedupe_hallucinated_page_bubbles(
                 return False
             return (gly < 6) or (rf < 0.65) or (sol < 0.84)
 
+        def _is_outlined_or_halo(bid) -> bool:
+            c = cv_by_id.get(int(bid)) if bid is not None else None
+            return bool(c and (c.get("is_outlined_text") or c.get("is_halo_whisper")))
+
         for src_key, idxs in groups.items():
             if len(idxs) <= 1:
                 continue
-            # Keep the highest-scoring CV bubble, and ONLY drop a duplicate when the weaker badge
-            # is either low-confidence (likely face/art badge hallucination) OR spatially adjacent!
-            # Preserves genuine repeated lines across separate panels (e.g. `ちょっと…だけ…` & `ちょっとだけ…`).
-            best_i = max(idxs, key=lambda ii: (_cv_text_score(bubbles[ii]), -ii))
+            best_i = max(idxs, key=lambda ii: (not _is_outlined_or_halo(bubbles[ii].get("bubble_id")), _cv_text_score(bubbles[ii]), -ii))
             best_bid = bubbles[best_i].get("bubble_id")
+            best_is_classic = not _is_outlined_or_halo(best_bid)
             for ii in idxs:
                 if ii == best_i:
                     continue
                 cand_bid = bubbles[ii].get("bubble_id")
-                if _is_weak_cv_badge(cand_bid) or _are_cv_bubbles_adjacent(best_bid, cand_bid):
+                if (
+                    _is_weak_cv_badge(cand_bid)
+                    or _are_cv_bubbles_adjacent(best_bid, cand_bid)
+                    or (best_is_classic and _is_outlined_or_halo(cand_bid))
+                ):
                     drop_idx.add(ii)
+
+        # Drop outlined/halo false-positive badges duplicating a >=6-char substring of a classic enclosed bubble
+        classic_keys = [
+            (ii, re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[ii].get("source_text") or ""))
+            for ii in range(len(bubbles))
+            if ii not in drop_idx and bubbles[ii].get("bubble_id") is not None and not _is_outlined_or_halo(bubbles[ii].get("bubble_id"))
+        ]
+        for ii in range(len(bubbles)):
+            if ii in drop_idx or not _is_outlined_or_halo(bubbles[ii].get("bubble_id")):
+                continue
+            sk_i = re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[ii].get("source_text") or "")
+            if len(sk_i) < 6:
+                continue
+            if any(jj != ii and (sk_i in sk_c or sk_c in sk_i) for jj, sk_c in classic_keys if len(sk_c) >= 6):
+                drop_idx.add(ii)
 
         if drop_idx:
             total_dropped += len(drop_idx)
@@ -1174,10 +1195,164 @@ def _build_dialogue_name_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str
     return canonical
 
 
+_JP_KATA_PROPER_RE = re.compile(r"[\u30A1-\u30FA\u30FC]{4,14}")
+_JP_BRACKET_KATA_RE = re.compile(r'[『「“"]([\u30A1-\u30FA\u30FC]{4,14})[』」”"]')
+_THAI_QUOTED_NAME_RE = re.compile(r'["\']([\u0E00-\u0E5B][\u0E00-\u0E5B\s]{2,20}[\u0E00-\u0E5B])["\']')
+_THAI_VOWEL_STRIP_RE = re.compile(r"[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")
+_THAI_LEAD_VOWEL_SET = frozenset("เแโใไ")
+_THAI_PHONETIC_NORM_TBL = str.maketrans("สศษซปพภบตททธคขกจชฉลร", "ซซซซพพพพททททคคคจจจลล")
+
+
+def _thai_consonant_skeleton(s: str) -> str:
+    """Strips combining marks, silent karan letters, and leading vowels into a phonetic consonant skeleton."""
+    s2 = re.sub(r"[\u0E01-\u0E2E]\u0E4C", "", s)
+    s2 = _THAI_VOWEL_STRIP_RE.sub("", s2)
+    s2 = "".join(ch for ch in s2 if ch not in _THAI_LEAD_VOWEL_SET)
+    return s2.translate(_THAI_PHONETIC_NORM_TBL)
+
+
+def _thai_aligned_phonetic_similarity(cand: str, canon: str) -> float:
+    """
+    Boundary-aligned Thai transliteration similarity (0..1):
+    Requires matching initial & final phonetic consonants so glued Thai text never slips across
+    word boundaries while catching transliteration drift across batches.
+    """
+    if not cand or not canon:
+        return 0.0
+    if cand == canon:
+        return 1.0
+    sk_a = _thai_consonant_skeleton(cand)
+    sk_b = _thai_consonant_skeleton(canon)
+    if len(sk_a) < 3 or len(sk_b) < 3:
+        return 0.0
+    if sk_a[0] != sk_b[0] or sk_a[-1] != sk_b[-1]:
+        return 0.0
+    if canon.endswith("ร์") and not cand.endswith(("ร์", "ร")):
+        return 0.0
+    la, lb = len(sk_a), len(sk_b)
+    if abs(la - lb) > max(2, int(max(la, lb) * 0.35)):
+        return 0.0
+    dp = [0] * (lb + 1)
+    for ca in sk_a:
+        prev = 0
+        for j, cb in enumerate(sk_b, 1):
+            cur = dp[j]
+            if ca == cb:
+                dp[j] = prev + 1
+            elif dp[j - 1] > dp[j]:
+                dp[j] = dp[j - 1]
+            prev = cur
+    lcs_sim = (2.0 * dp[lb]) / float(la + lb)
+    suf_match = 0
+    for ca, cb in zip(reversed(sk_a), reversed(sk_b)):
+        if ca == cb:
+            suf_match += 1
+        else:
+            break
+    suf_ratio = suf_match / float(min(la, lb))
+    return (lcs_sim * 0.65) + (suf_ratio * 0.35)
+
+
+def _replace_thai_phonetic_variant_in_text(text: str, canon_th: str, min_sim: float = 0.72) -> tuple[str, str]:
+    """
+    Replaces the strongest boundary-aligned Thai phonetic variant of `canon_th` inside `text`.
+    Returns `(updated_text, replaced_variant_or_empty)`.
+    """
+    if not text or not canon_th or canon_th in text or len(canon_th) < 4:
+        return text, ""
+    best = None
+    best_sim = 0.0
+    c_len = len(canon_th)
+    for m_run in re.finditer(r"[\u0E00-\u0E5B]+", text):
+        run_s = m_run.group(0)
+        r_start = m_run.start()
+        if len(run_s) < max(4, c_len - 4):
+            continue
+        for wlen in range(max(4, c_len - 4), min(len(run_s), c_len + 4) + 1):
+            for pos in range(0, len(run_s) - wlen + 1):
+                cand = run_s[pos : pos + wlen]
+                if "\u0E31" <= cand[0] <= "\u0E3A" or "\u0E47" <= cand[0] <= "\u0E4E":
+                    continue
+                end_idx = pos + wlen
+                if end_idx < len(run_s) and ("\u0E31" <= run_s[end_idx] <= "\u0E3A" or "\u0E47" <= run_s[end_idx] <= "\u0E4E"):
+                    continue
+                if pos > 0 and run_s[pos - 1] in _THAI_LEAD_VOWEL_SET:
+                    continue
+                sim = _thai_aligned_phonetic_similarity(cand, canon_th)
+                if sim > best_sim:
+                    best_sim = sim
+                    best = (r_start + pos, r_start + end_idx, cand)
+    if best and best_sim >= min_sim:
+        s_i, e_i, old_seg = best
+        if old_seg != canon_th:
+            return text[:s_i] + canon_th + text[e_i:], old_seg
+    return text, ""
+
+
+def _build_katakana_proper_noun_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str, str]:
+    """
+    Extracts canonical Thai phonetic spellings for recurring Katakana proper nouns (e.g. hero/villain
+    names, codenames, titles with no Japanese honorific) from standalone/bracketed anchor bubbles so
+    every batch & chapter keeps 100% consistent spelling.
+    """
+    counts: dict[str, dict[str, int]] = {}
+    first_seen: dict[tuple[str, str], int] = {}
+    for idx_b, b in enumerate(flat_bubbles):
+        src_t = (b.get("source_text") or "").strip()
+        tr_t = (b.get("_raw_translated_text") or b.get("translated_text") or "").strip()
+        if not src_t or not tr_t:
+            continue
+        src_stripped = re.sub(r'[\s『』「」“”"\'・!！?？…—–\-]+', "", src_t)
+        if _JP_KATA_PROPER_RE.fullmatch(src_stripped):
+            tr_clean = re.sub(r'[\s"\'!?.,…\-]+', "", tr_t)
+            if 4 <= len(tr_clean) <= 22 and re.fullmatch(r"[\u0E00-\u0E5B]+", tr_clean):
+                m = counts.setdefault(src_stripped, {})
+                m[tr_clean] = m.get(tr_clean, 0) + 2
+                first_seen.setdefault((src_stripped, tr_clean), idx_b)
+            continue
+        bk_list = _JP_BRACKET_KATA_RE.findall(src_t)
+        tq_list = [
+            q.strip() for q in _THAI_QUOTED_NAME_RE.findall(tr_t)
+            if " " not in q.strip() and 4 <= len(q.strip()) <= 22
+        ]
+        if len(bk_list) == 1 and len(tq_list) == 1:
+            kt, th_q = bk_list[0], tq_list[0]
+            m = counts.setdefault(kt, {})
+            m[th_q] = m.get(th_q, 0) + 2
+            first_seen.setdefault((kt, th_q), idx_b)
+    canonical: dict[str, str] = {}
+    for kt, name_counts in counts.items():
+        best_th = max(
+            name_counts.keys(),
+            key=lambda nm: (name_counts[nm] >= 2, -first_seen.get((kt, nm), 9999), name_counts[nm]),
+        )
+        canonical[kt] = best_th
+    return canonical
+
+
+def _build_combined_thai_glossary(
+    completed_results: list[tuple[list[dict], str]],
+    degraded_flags: list[bool] | None = None,
+) -> dict[str, str]:
+    """Builds combined honorific + Katakana proper-noun Thai glossary from trusted pages."""
+    trusted = [
+        item for idx, item in enumerate(completed_results)
+        if not (degraded_flags and idx < len(degraded_flags) and degraded_flags[idx])
+    ]
+    flat_b = [b for bubs, _ in trusted for b in bubs]
+    if not flat_b:
+        return {}
+    merged = _build_dialogue_name_glossary_for_thai(flat_b)
+    for k, v in _build_katakana_proper_noun_glossary_for_thai(flat_b).items():
+        merged.setdefault(k, v)
+    return merged
+
+
 def _unify_thai_character_names_across_batch(
     batch_results: list[tuple[list[dict], str]],
     target_lang_name: str,
     req_id: str = "",
+    external_glossary: dict[str, str] | None = None,
 ) -> list[tuple[list[dict], str]]:
     """
     Deterministic cross-page character-name consistency pass for Thai translations (0 API cost):
@@ -1190,11 +1365,20 @@ def _unify_thai_character_names_across_batch(
         return batch_results
 
     flat_bubbles = [b for bubbles, _ in batch_results for b in bubbles]
-    if len(flat_bubbles) < 2:
+    if not flat_bubbles:
         return batch_results
 
-    canonical_jp_to_th = _build_dialogue_name_glossary_for_thai(flat_bubbles)
-    if not canonical_jp_to_th:
+    canonical_jp_to_th = dict(external_glossary or {})
+    for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_bubbles).items():
+        canonical_jp_to_th.setdefault(jp_s, th_n)
+    kata_jp_to_th = {
+        k: v for k, v in (external_glossary or {}).items()
+        if _JP_KATA_PROPER_RE.fullmatch(k) and len(v) >= 4
+    }
+    for kt, th_k in _build_katakana_proper_noun_glossary_for_thai(flat_bubbles).items():
+        kata_jp_to_th.setdefault(kt, th_k)
+        canonical_jp_to_th.setdefault(kt, th_k)
+    if not canonical_jp_to_th and not kata_jp_to_th:
         return batch_results
 
     speaker_romaji = _extract_speaker_romaji_names(flat_bubbles)
@@ -1278,9 +1462,35 @@ def _unify_thai_character_names_across_batch(
                 if len(fixed_samples) < 4:
                     fixed_samples.append(f"{rom_name}->{canon_th}")
 
+        # 2c. Fix recurring Katakana proper-noun transliteration drift across batches/chapters
+        for kt, canon_th in kata_jp_to_th.items():
+            if kt in src_t and canon_th not in new_tr:
+                upd_k, old_seg = _replace_thai_phonetic_variant_in_text(new_tr, canon_th)
+                if old_seg and upd_k != new_tr:
+                    new_tr = upd_k
+                    if len(fixed_samples) < 4:
+                        fixed_samples.append(f"{old_seg}->{canon_th}")
+
         if new_tr != tr_t:
             b["translated_text"] = new_tr
             fixed_count += 1
+
+    # 2d. Also unify Katakana proper-noun drift inside per-page summaries when that term appears on the page
+    if kata_jp_to_th:
+        synced_pages: list[tuple[list[dict], str]] = []
+        for p_bubs, p_sum in batch_results:
+            new_sum = p_sum
+            if new_sum:
+                for kt, canon_th in kata_jp_to_th.items():
+                    if canon_th not in new_sum and any(kt in (pb.get('source_text') or '') for pb in p_bubs):
+                        upd_s, old_s = _replace_thai_phonetic_variant_in_text(new_sum, canon_th)
+                        if old_s and upd_s != new_sum:
+                            new_sum = upd_s
+                            fixed_count += 1
+                            if len(fixed_samples) < 4:
+                                fixed_samples.append(f"sum:{old_s}->{canon_th}")
+            synced_pages.append((p_bubs, new_sum))
+        batch_results = synced_pages
 
     if fixed_count:
         api_log(
@@ -1586,6 +1796,7 @@ async def _polish_manga_translations_gemma_async(
     series_context_hint: str = "",
     req_id: str = "",
     progress_cb=None,
+    external_glossary: dict[str, str] | None = None,
 ) -> list[tuple[list[dict], str]]:
     """
     Adaptive Stage 2 Text-Only Proofreading & Localization Polish (Parallel-Chunked Gemma 4):
@@ -1665,9 +1876,14 @@ async def _polish_manga_translations_gemma_async(
     # v17.21: Also extract Japanese dialogue honorific names across ALL pages so parallel Stage 2
     # chunks (even on different fallback models) keep every name in consistent Thai script!
     if target_lang_name.lower() == "thai":
+        combined_pol_gloss = dict(external_glossary or {})
         for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_bubbles).items():
+            combined_pol_gloss.setdefault(jp_s, th_n)
+        for kt, th_k in _build_katakana_proper_noun_glossary_for_thai(flat_bubbles).items():
+            combined_pol_gloss.setdefault(kt, th_k)
+        for jp_s, th_n in combined_pol_gloss.items():
             nk = jp_s.lower()
-            if nk not in seen_names and len(name_pairs) < 12:
+            if nk not in seen_names and len(name_pairs) < 16:
                 seen_names.add(nk)
                 name_pairs.append(f"{jp_s}={th_n}")
 
@@ -1823,7 +2039,7 @@ async def _polish_manga_translations_gemma_async(
         polished_batch.append((bubbles, final_sum))
 
     polished_batch = _unify_thai_character_names_across_batch(
-        polished_batch, target_lang_name, req_id=req_id
+        polished_batch, target_lang_name, req_id=req_id, external_glossary=external_glossary
     )
 
     if used_models:
@@ -2384,7 +2600,7 @@ def _build_cross_batch_manga_carryover_hint(
     target_lang_name: str,
     degraded_flags: list[bool] | None = None,
 ) -> str:
-    """Extracts compact character-name glossary (skipping degraded fallback pages) + recent summaries."""
+    """Extracts compact character & hero-name glossary (skipping degraded fallback pages) + story arc."""
     if not completed_results:
         return ""
     notes: list[str] = []
@@ -2395,17 +2611,22 @@ def _build_cross_batch_manga_carryover_hint(
     flat_b = [b for bubs, _ in trusted_results for b in bubs]
     if target_lang_name.lower() == "thai" and flat_b:
         gloss = _build_dialogue_name_glossary_for_thai(flat_b)
+        kata_gloss = _build_katakana_proper_noun_glossary_for_thai(flat_b)
+        for k, v in kata_gloss.items():
+            gloss.setdefault(k, v)
         if gloss:
-            pairs = [f"{k}={v}" for k, v in list(gloss.items())[:10]]
-            notes.append("Consistent character names from earlier pages (ALWAYS keep exact Thai spelling): " + ", ".join(pairs))
-    spk_names = sorted(_extract_speaker_romaji_names(flat_b))[:8]
+            pairs = [f"{k}={v}" for k, v in list(gloss.items())[:14]]
+            notes.append("Consistent character & hero names from earlier pages (ALWAYS keep exact Thai spelling): " + ", ".join(pairs))
+    spk_names = sorted(_extract_speaker_romaji_names(flat_b))[:10]
     if spk_names:
         notes.append("Known characters so far: " + ", ".join(spk_names))
-    recent_sums = [s.strip() for _, s in completed_results[-2:] if s and s.strip()]
-    if recent_sums:
-        notes.append("Previous pages story context: " + " | ".join(recent_sums))
-    return "\n".join(notes)[:650]
-
+    all_sums = [(i + 1, s.strip()) for i, (_, s) in enumerate(completed_results) if s and s.strip()]
+    if all_sums:
+        picked = all_sums[-3:]
+        if len(all_sums) > 4 and all_sums[0] not in picked:
+            picked = [all_sums[0]] + picked
+        notes.append("Story context so far: " + " | ".join(f"P{p}: {s}" for p, s in picked))
+    return "\n".join(notes)[:1000]
 
 async def extract_and_translate_manga_pages_batch(
     pages_input: list[tuple[bytes | str, str]],
@@ -2458,7 +2679,7 @@ async def extract_and_translate_manga_pages_batch(
             all_results, target_lang_name, degraded_flags=merged_degraded[:len(all_results)]
         )
         chunk_ctx = (
-            f"{series_context_hint}\n\n{carry_hint}".strip()[:1600]
+            f"{series_context_hint}\n\n{carry_hint}".strip()[:2000]
             if carry_hint
             else series_context_hint
         )
@@ -2576,7 +2797,7 @@ async def _extract_and_translate_manga_single_batch(
 
     mime_type = "image/jpeg"
     context_block = (
-        f"\nSeries / Post Context & Character Roster (use accurate names & terms):\n{series_context_hint[:1400]}\n"
+        f"\nSeries / Post Context & Character Roster (use accurate names & terms):\n{series_context_hint[:2000]}\n"
         if series_context_hint else ""
     )
     en_preserve_rule = _build_english_preservation_prompt_rule(target_lang_name)
@@ -3467,11 +3688,16 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                             if total_chapters > 1
                             else ""
                         )
+                        prior_glossary = (
+                            _build_combined_thai_glossary(prior_results, degraded_flags=prior_degraded)
+                            if target_lang_name.lower() == "thai"
+                            else None
+                        )
                         carry_hint = _build_cross_batch_manga_carryover_hint(
                             prior_results, target_lang_name, degraded_flags=prior_degraded
                         )
                         ch_ctx = (
-                            f"{series_context_hint}\n\n{carry_hint}".strip()[:1600]
+                            f"{series_context_hint}\n\n{carry_hint}".strip()[:2000]
                             if carry_hint
                             else series_context_hint
                         )
@@ -3532,6 +3758,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                             series_context_hint=ch_ctx,
                             req_id=ch_req_id,
                             progress_cb=lambda txt, _p=ch_prefix_note: _update_progress(f"{_p}{txt}", force=True),
+                            external_glossary=prior_glossary,
                         )
                         prior_results.extend(batch_results)
                         prior_degraded.extend(ch_deg[:ch_len])

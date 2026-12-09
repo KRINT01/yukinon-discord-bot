@@ -329,5 +329,14 @@ class MangaAckMessageTests(unittest.TestCase):
         self.assertIn("Part 2/2", out)
 
 
+    def test_v17_29_batch_ocr_encode_params_preserve_furigana_sharpness(self):
+        dim12, q12, _ = mc.get_batch_ocr_encode_params(12)
+        dim6, q6, _ = mc.get_batch_ocr_encode_params(6)
+        self.assertGreaterEqual(dim12, 960)
+        self.assertGreaterEqual(q12, 82)
+        self.assertGreaterEqual(dim6, 1024)
+        self.assertGreaterEqual(q6, 84)
+
+
 if __name__ == "__main__":
     unittest.main()
