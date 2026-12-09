@@ -556,6 +556,59 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertTrue(all(len(c) <= 40 for c in chunks))
 
 
+    def test_v17_33_furigana_contradiction_override_adjacent_suffix_dedupe_and_furi_unify(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 33))
+
+        # 1) Adjacent suffix-overlap trimmer strips duplicated neighbor text & sets `_suffix_trimmed=True`
+        p31_in = [
+            (
+                [
+                    {"id": 3, "bubble_id": 3, "source_text": "シルバーは？魔力源消失したまま", "translated_text": "แล้วซิลเวอร์ล่ะ? แหล่งพลังเวทยังคงหายไปอยู่"},
+                    {"id": 4, "bubble_id": 4, "source_text": "魔力源消失したまま", "translated_text": "แหล่งพลังเวทยังคงหายไปอยู่"},
+                ],
+                "s",
+            )
+        ]
+        cv_p31 = [
+            [
+                {"bubble_id": 3, "bbox_norm": [360, 460, 490, 560], "glyph_count": 8, "rect_fill": 0.8, "solidity": 0.92},
+                {"bubble_id": 4, "bbox_norm": [380, 360, 495, 470], "glyph_count": 10, "rect_fill": 0.82, "solidity": 0.92},
+            ]
+        ]
+        deduped = mt._dedupe_hallucinated_page_bubbles(p31_in, cv_p31, req_id="req-v33-sfx")
+        self.assertEqual(deduped[0][0][0]["source_text"], "シルバーは？")
+        self.assertEqual(deduped[0][0][0]["translated_text"], "แล้วซิลเวอร์ล่ะ?")
+        self.assertTrue(deduped[0][0][0].get("_suffix_trimmed"))
+        self.assertEqual(deduped[0][0][1]["source_text"], "魔力源消失したまま")
+
+        # 2) Furigana-contradiction detector catches `静(せい)` contradicting earlier un-furigana'd guess `ชิซุกะ`!
+        ch1_bubs = [
+            {"speaker_or_note": "Friend (female)", "source_text": "静くんもう来てるわよ", "translated_text": "ชิซุกะคุงมาถึงแล้วนะ"},
+            {"speaker_or_note": "Kokoro (male)", "source_text": "ナニを言ってんだ静(せい)!!!", "translated_text": "พูดอะไรของนายเนี่ย ชิซุกะ!!!"},
+            {"speaker_or_note": "Friend (female)", "source_text": "魂(こころ)が襲われた", "translated_text": "โคโคโระถูกโจมตี"},
+        ]
+        pol_gloss = {"静": "ชิซุกะ", "魂": "โคโคโระ"}
+        overrides = mt._detect_furigana_contradictions_for_thai(ch1_bubs, pol_gloss)
+        self.assertEqual(overrides, [("静", "せい", "ชิซุกะ")])
+        self.assertNotIn("静", pol_gloss)
+        self.assertEqual(pol_gloss.get("魂"), "โคโคโระ")
+
+        # 3) Once furigana confirms `静(せい)=เซย์`, `_unify_thai_character_names_across_batch` fixes
+        #    any remaining `ชิซุกะคุง` -> `เซย์คุง` even with 0 shared Thai characters!
+        unify_in = [
+            (
+                [
+                    {"speaker_or_note": "Friend (female)", "source_text": "静くんもう来てるわよ", "translated_text": "ชิซุกะคุงมาถึงแล้วนะ"},
+                    {"speaker_or_note": "Sei (male)", "source_text": "静(せい)くんおはよう", "translated_text": "เซย์คุง อรุณสวัสดิ์"},
+                ],
+                "s",
+            )
+        ]
+        synced = mt._unify_thai_character_names_across_batch(unify_in, "Thai", req_id="req-v33-furi")
+        self.assertEqual(synced[0][0][0]["translated_text"], "เซย์คุงมาถึงแล้วนะ")
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

@@ -1225,6 +1225,122 @@ def _detect_two_lobe_render_rects_cv2(
     return [r1, r2]
 
 
+
+def _extend_airbrush_oval_tail_cv2(
+    img_bgr: "np.ndarray",
+    rx1: int,
+    ry1: int,
+    rx2: int,
+    ry2: int,
+    mask_full: "np.ndarray",
+    other_cv_boxes: list[tuple[int, int, int, int]] | None = None,
+) -> tuple[int, int, int, int, "np.ndarray"]:
+    """
+    Leak-proof vertical tail-glyph extension for borderless soft-shaded airbrush ovals
+    (`is_airbrush_oval=True`):
+    - Scans up to 14% of image height below `ry2` (and above `ry1`) strictly within the oval's
+      inner x-span (inset 8% on each side so white page margins never leak), stopping at dark
+      panel borders, non-halo art, or neighboring CV bubbles (`other_cv_boxes`).
+    - Requires soft-gray/darker halo surroundings on the left/right (`p25 < 225`) AND >= 2
+      contiguous compact dark kanji glyphs starting within `<= max(18, 2.5% H)` of the oval
+      edge so distant artwork (e.g. floating objects above an oval) is NEVER touched!
+    """
+    h, w = img_bgr.shape[:2]
+    bw, bh = rx2 - rx1, ry2 - ry1
+    if bw < 20 or bh < 32:
+        return rx1, ry1, rx2, ry2, mask_full
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    max_ext = min(int(h * 0.14), max(28, int(bh * 0.45)))
+    max_gap_start = max(18, int(h * 0.025))
+    ix1 = rx1 + max(2, int(bw * 0.08))
+    ix2 = rx2 - max(2, int(bw * 0.08))
+    if (ix2 - ix1) < 12:
+        return rx1, ry1, rx2, ry2, mask_full
+
+    def _scan_dir(direction: int) -> int:
+        step_lim = min(max_ext, (h - ry2) if direction > 0 else ry1)
+        if step_lim < 10:
+            return 0
+        if other_cv_boxes:
+            for ox1, oy1, ox2, oy2 in other_cv_boxes:
+                if min(rx2, ox2) - max(rx1, ox1) <= 0:
+                    continue
+                if direction > 0 and oy1 >= ry2:
+                    step_lim = min(step_lim, max(0, oy1 - ry2 - 2))
+                elif direction < 0 and oy2 <= ry1:
+                    step_lim = min(step_lim, max(0, ry1 - oy2 - 2))
+        if step_lim < 10:
+            return 0
+        halo_reach = 0
+        for dy in range(1, step_lim + 1):
+            yy = (ry2 + dy - 1) if direction > 0 else (ry1 - dy)
+            row = gray[yy, ix1:ix2]
+            light_frac = float(np.count_nonzero(row >= 165)) / float(max(1, row.size))
+            dk_frac = float(np.count_nonzero(row < 75)) / float(max(1, row.size))
+            if dk_frac >= 0.65 or light_frac < 0.32:
+                break
+            halo_reach = dy
+        if halo_reach < 8:
+            return 0
+        sy1, sy2 = (ry2, ry2 + halo_reach) if direction > 0 else (ry1 - halo_reach, ry1)
+        strip = gray[sy1:sy2, ix1:ix2]
+        outer_l = gray[sy1:sy2, max(0, rx1 - 6) : ix1]
+        outer_r = gray[sy1:sy2, ix2 : min(w, rx2 + 6)]
+        if outer_l.size or outer_r.size:
+            outer_vals = np.concatenate([outer_l.ravel(), outer_r.ravel()])
+            if float(np.percentile(outer_vals, 25)) >= 225.0:
+                return 0
+        dk_ink = np.where(strip < 135, np.uint8(255), np.uint8(0))
+        ncc, _, st, _ = cv2.connectedComponentsWithStats(dk_ink, connectivity=8)
+        max_g = max(44, int(max(w, h) * 0.048))
+        gly_ranges: list[tuple[int, int]] = []
+        for k in range(1, ncc):
+            gx = int(st[k, cv2.CC_STAT_LEFT])
+            gy = int(st[k, cv2.CC_STAT_TOP])
+            gw = int(st[k, cv2.CC_STAT_WIDTH])
+            gh = int(st[k, cv2.CC_STAT_HEIGHT])
+            ga = int(st[k, cv2.CC_STAT_AREA])
+            if gx <= 0 or (gx + gw) >= (ix2 - ix1):
+                continue
+            if 2 <= gw <= max_g and 2 <= gh <= max_g and ga >= 6:
+                d_near = gy if direction > 0 else (halo_reach - (gy + gh))
+                d_far = (gy + gh) if direction > 0 else (halo_reach - gy)
+                gly_ranges.append((d_near, d_far))
+        if len(gly_ranges) < 2:
+            return 0
+        gly_ranges.sort()
+        if gly_ranges[0][0] > max_gap_start:
+            return 0
+        cur_far = gly_ranges[0][1]
+        kept = 1
+        for d_n, d_f in gly_ranges[1:]:
+            if d_n > cur_far + max_gap_start:
+                break
+            cur_far = max(cur_far, d_f)
+            kept += 1
+        if kept < 2:
+            return 0
+        return min(halo_reach, cur_far + 6)
+
+    ext_dn = _scan_dir(+1)
+    ext_up = _scan_dir(-1)
+    if ext_dn == 0 and ext_up == 0:
+        return rx1, ry1, rx2, ry2, mask_full
+
+    new_y1 = ry1 - ext_up
+    new_y2 = ry2 + ext_dn
+    new_h = new_y2 - new_y1
+    new_mask = np.zeros((new_h, bw), dtype=np.uint8)
+    new_mask[ext_up : ext_up + bh, :] = mask_full
+    tail_spans = ([(ext_up + bh, new_h)] if ext_dn else []) + ([(0, ext_up)] if ext_up else [])
+    for sy_loc, ey_loc in tail_spans:
+        strip_g = gray[new_y1 + sy_loc : new_y1 + ey_loc, rx1:rx2]
+        halo_t = np.where(strip_g >= 165, np.uint8(255), np.uint8(0))
+        halo_t = cv2.morphologyEx(halo_t, cv2.MORPH_CLOSE, _CV2_K7)
+        new_mask[sy_loc:ey_loc, :] = _fill_mask_holes_cv2(halo_t)
+    new_mask = cv2.morphologyEx(new_mask, cv2.MORPH_CLOSE, _CV2_K7)
+    return rx1, new_y1, rx2, new_y2, new_mask
+
 def _refine_cv_bubble_mask_locally_cv2(
     img_bgr: "np.ndarray",
     cv_obj: dict,
@@ -1249,15 +1365,30 @@ def _refine_cv_bubble_mask_locally_cv2(
     if orig_mask_np is None and cv_obj.get("mask_small") is not None:
         orig_mask_np = np.array(cv_obj["mask_small"], dtype=np.uint8)
 
+    is_airbrush_oval = False
+
     def _fallback_orig():
         m_full = np.where(
             cv2.resize(orig_mask_np, (bw, bh), interpolation=cv2.INTER_LINEAR) >= 128,
             np.uint8(255),
             np.uint8(0),
         )
+        if is_airbrush_oval:
+            ex1, ey1, ex2, ey2, ex_m = _extend_airbrush_oval_tail_cv2(img_bgr, x1, y1, x2, y2, m_full, other_cv_boxes=other_cv_boxes)
+            if isinstance(meta_out, dict):
+                meta_out["is_airbrush_oval"] = True
+            return ex1, ey1, ex2, ey2, ex_m, orig_fill
         return x1, y1, x2, y2, m_full, orig_fill
 
-    if bool(cv_obj.get("is_dark")) or bool(cv_obj.get("is_pastel")) or bw < 16 or bh < 14 or orig_mask_np is None:
+    if bool(cv_obj.get("is_dark")) or bw < 16 or bh < 14 or orig_mask_np is None:
+        return _fallback_orig()
+    if bool(cv_obj.get("is_pastel")):
+        _sub_p = img_bgr[y1:y2, x1:x2]
+        _p_ch = float((_sub_p.max(axis=2) - _sub_p.min(axis=2)).mean()) if _sub_p.size else 255.0
+        if _p_ch >= 12.0:
+            return _fallback_orig()
+        # B&W soft-shaded airbrush oval from Pass A3-BW: extend tail cleanly without leaking!
+        is_airbrush_oval = True
         return _fallback_orig()
 
     pad_x = min(int(width * 0.12), max(24, int(bw * 0.35)))
@@ -1299,7 +1430,7 @@ def _refine_cv_bubble_mask_locally_cv2(
             win_bdr_p15 = float(np.percentile(win_gray[bdr_m], 15))
             is_airbrush_oval = (hard_bdr_r <= 0.22 and soft_halo_r >= 0.08 and win_bdr_p15 < 170.0)
     dark_floor = 155 if is_airbrush_oval else 185
-    gray_floor = 175 if is_airbrush_oval else 220
+    gray_floor = 205 if is_airbrush_oval else 220
     win_dark_full = np.where(win_full_gray < dark_floor, np.uint8(255), np.uint8(0))
     win_dark_box = cv2.resize(win_dark_full, (sw, sh), interpolation=cv2.INTER_AREA)
     local_bin = np.where(
@@ -1396,6 +1527,8 @@ def _refine_cv_bubble_mask_locally_cv2(
         np.uint8(255),
         np.uint8(0),
     )
+    if is_airbrush_oval:
+        rx1, ry1, rx2, ry2, m_full = _extend_airbrush_oval_tail_cv2(img_bgr, rx1, ry1, rx2, ry2, m_full, other_cv_boxes=other_cv_boxes)
     if isinstance(meta_out, dict):
         meta_out["is_airbrush_oval"] = bool(is_airbrush_oval)
     return rx1, ry1, rx2, ry2, m_full, new_rect_fill
@@ -1628,10 +1761,14 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
 
             did_direct_dark_fill = False
             if is_dark_aura_cloud:
-                # v35/v37: Pitch-black cloud/aura bubble — erase ALL white text, halos, furigana, `!!!` & rim dashes cleanly
-                wp_dk = in_sub & (sub_g >= 145) & (sub_ch <= 38)
+                # v40: Pitch-black cloud/aura bubble — compute `cloud_core` across the full padded
+                # window so edge-touching text stays sealed while white paper in bbox corners is NEVER painted black!
+                dk_cloud_seed = np.where((sub_g <= 115) & (sub_ch <= 38), np.uint8(255), np.uint8(0))
+                dk_cloud_cl = cv2.morphologyEx(dk_cloud_seed, cv2.MORPH_CLOSE, _CV2_K7)
+                cloud_core = (_fill_mask_holes_cv2(dk_cloud_cl) > 0) & in_sub
+                wp_dk = cloud_core & (sub_g >= 145) & (sub_ch <= 38)
                 e_dil = cv2.dilate(np.where(wp_dk, np.uint8(255), np.uint8(0)), _CV2_K5, iterations=1)
-                erase_bool = (_fill_mask_holes_cv2(e_dil) > 0) & in_sub
+                erase_bool = (_fill_mask_holes_cv2(e_dil) > 0) & cloud_core
                 # Absorb stray compact white punctuation/dashes floating inside the dark cloud just outside `in_sub`
                 rim_white = (~in_sub) & (sub_g >= 155) & (sub_ch <= 36)
                 if np.any(rim_white):

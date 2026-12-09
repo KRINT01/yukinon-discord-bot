@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v38"
+MANGA_CV_RENDER_VERSION = "v40"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -110,14 +110,19 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
                 drop_indices.add(j)
                 break
 
-    # Drop tiny white text-glow halos inside surviving pastel speech bubbles
+    # Drop tiny white text-glow halos inside surviving pastel bubbles OR dark-aura halo clouds
     for i, a in enumerate(detected):
-        if i in drop_indices or a.get("is_pastel"):
+        if i in drop_indices or a.get("is_pastel") or a.get("is_halo_whisper"):
             continue
+        ay1, ax1, ay2, ax2 = a["bbox_norm"]
+        a_tiny_speck = (((ay2 - ay1) * (ax2 - ax1)) < 4500 and int(a.get("glyph_count") or 0) <= 3)
         for j, b in enumerate(detected):
-            if i == j or j in drop_indices or not b.get("is_pastel"):
+            if i == j or j in drop_indices:
                 continue
-            if _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.70:
+            if b.get("is_pastel") and _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.70:
+                drop_indices.add(i)
+                break
+            if a_tiny_speck and b.get("is_halo_whisper") and _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.55:
                 drop_indices.add(i)
                 break
 
@@ -1096,13 +1101,13 @@ def _detect_uncovered_flash_and_open_text_cv2(
     if n_cc <= 1:
         return []
 
-    g_scale = vh / 1024.0
+    g_scale = max(vw, vh) / 1024.0
     max_gw = int(round(34 * g_scale))
     max_gh = int(round(36 * g_scale))
     max_ga = int(round(490 * g_scale * g_scale))
-    max_bgw = int(round(64 * g_scale))
-    max_bgh = int(round(68 * g_scale))
-    max_bga = int(round(2100 * g_scale * g_scale))
+    max_bgw = int(round(88 * g_scale))
+    max_bgh = int(round(92 * g_scale))
+    max_bga = int(round(3600 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
     for k in range(1, n_cc):
@@ -1116,8 +1121,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
             14 <= gw <= max_bgw
             and 14 <= gh <= max_bgh
             and 180 <= ga <= max_bga
-            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 2.2
-            and (ga / float(max(1, gw * gh))) >= 0.20
+            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 2.6
+            and (ga / float(max(1, gw * gh))) >= 0.18
         )
         is_punct = (2 <= gw <= 8 and 2 <= gh <= 8 and 4 <= ga <= 36)
         if not (is_char or is_bold_char or is_punct):
@@ -1147,7 +1152,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
     k_grp = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
-        (max(19, int(vw * 0.028)) | 1, max(17, int(vh * 0.022)) | 1),
+        (max(19, int(vw * 0.028)) | 1, max(25, int(vh * 0.036)) | 1),
     )
     grp = cv2.dilate(glyph_mask, k_grp, iterations=1)
     grp[p_borders > 0] = 0
@@ -1189,7 +1194,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
         w_bg = float(w_cnt) / float(non_ink_cnt)
         c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
         gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
-        is_sparkle_col = (n_gly >= 18 and th >= int(tw * 1.15) and w_box >= 0.50 and w_bg >= 0.65)
+        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58)
         if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
             continue
         # v30/v35: Solid black printed-ink purity guard (rejects light-gray hollow SFX like `ドタ` [0.25],
@@ -1251,12 +1256,27 @@ def _detect_uncovered_white_halo_whispers_cv2(
         if np.any(already_covered)
         else np.zeros((vh, vw), dtype=np.uint8)
     )
+    # Unmask ONLY pitch-black-surrounded tiny white specks (<0.45% page, <=3 glyphs) so a tiny
+    # white kana cutout inside a dark cloud never blocks Pass A5b on the full dark cloud!
     for d in existing_detected:
         y1n, x1n, y2n, x2n = d["bbox_norm"]
-        cov_vis[
-            max(0, int(y1n * vh / 1000.0) - 4) : min(vh, int(y2n * vh / 1000.0) + 4),
-            max(0, int(x1n * vw / 1000.0) - 4) : min(vw, int(x2n * vw / 1000.0) + 4),
-        ] = 255
+        dy1 = max(0, int(y1n * vh / 1000.0) - 4)
+        dy2 = min(vh, int(y2n * vh / 1000.0) + 4)
+        dx1 = max(0, int(x1n * vw / 1000.0) - 4)
+        dx2 = min(vw, int(x2n * vw / 1000.0) + 4)
+        if (
+            (not d.get("is_dark"))
+            and (not d.get("is_halo_whisper"))
+            and ((y2n - y1n) * (x2n - x1n)) < 4500
+            and int(d.get("glyph_count") or 0) <= 3
+        ):
+            sy1_p, sy2_p = max(0, dy1 - 14), min(vh, dy2 + 14)
+            sx1_p, sx2_p = max(0, dx1 - 14), min(vw, dx2 + 14)
+            _sur = vis_gray[sy1_p:sy2_p, sx1_p:sx2_p]
+            if _sur.size >= 64 and float(np.percentile(_sur, 25)) <= 45.0:
+                cov_vis[dy1:dy2, dx1:dx2] = 0
+                continue
+        cov_vis[dy1:dy2, dx1:dx2] = 255
 
     # Panel border barrier so whisper clusters never cross black panel frames
     p_dk = np.where((vis_gray <= 85) & (vis_chroma <= 25), np.uint8(255), np.uint8(0))
@@ -2288,7 +2308,8 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                 gw_d = int(vst_d[k_d, cv2.CC_STAT_WIDTH])
                 gh_d = int(vst_d[k_d, cv2.CC_STAT_HEIGHT])
                 ga_d = int(vst_d[k_d, cv2.CC_STAT_AREA])
-                if (3 <= gw_d <= 36 and 3 <= gh_d <= 38 and ga_d >= 8) or (2 <= gw_d <= 5 and 2 <= gh_d <= 5 and 4 <= ga_d <= 16):
+                is_hair_streak = (min(gw_d, gh_d) <= 4 and (max(gw_d, gh_d) / float(max(1, min(gw_d, gh_d)))) > 3.5)
+                if (not is_hair_streak) and ((3 <= gw_d <= 36 and 3 <= gh_d <= 38 and ga_d >= 8) or (2 <= gw_d <= 5 and 2 <= gh_d <= 5 and 4 <= ga_d <= 16)):
                     w_gly += 1
                 elif max(gw_d, gh_d) > 48 and ga_d > 220:
                     w_big += 1
@@ -2422,6 +2443,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                 is_color=page_is_color,
             )
         )
+        detected = _prune_nested_child_bubbles(detected, close_pil=False)
     elif not page_is_color:
         # B&W pages with 0 classic enclosed bubbles (e.g. radial-line flash bubbles or
         # figure-8 fused edge bubbles) run Pass A5 first (filters thin radial spokes &

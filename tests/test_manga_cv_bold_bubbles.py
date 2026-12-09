@@ -443,5 +443,60 @@ class MangaCvV39AirbrushAndHaloCloudTests(unittest.TestCase):
             self.assertEqual(mcr._wrap_text_to_pixel_width(None, "เขาเสียชีวิตแล้ว", None, 60), ["เขา", "เสีย", "ชีวิต", "แล้ว"])
 
 
+class MangaCvV40DarkCloudCoreAndOpenShoutTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v40_dark_aura_cloud_never_paints_white_corners_black_and_airbrush_bw_tail_extends(self):
+        # 1) Oval dark cloud inside a white-cornered bbox (`is_halo_whisper=True`):
+        #    MUST erase white text INSIDE the cloud while keeping ALL 4 white corners untouched (255)!
+        img_bgr = np.full((320, 220, 3), 255, dtype=np.uint8)
+        cv2.ellipse(img_bgr, (110, 160), (70, 120), 0, 0, 360, (14, 14, 14), -1)
+        cv2.rectangle(img_bgr, (85, 110), (135, 210), (248, 248, 248), -1)
+        cv2.rectangle(img_bgr, (93, 118), (127, 202), (12, 12, 12), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        halo_obj = {
+            "bbox_norm": [80, 120, 920, 880],
+            "is_outlined_text": True,
+            "is_halo_whisper": True,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, halo_obj, "ถ้ายังรักตัวกลัวตายก็หนีไปซะ!"
+        )
+        self.assertEqual(len(slots), 1)
+        self.assertLessEqual(int(img_bgr[160, 110].mean()), 45)
+        self.assertGreaterEqual(int(img_bgr[32, 32].mean()), 240)
+        self.assertGreaterEqual(int(img_bgr[288, 188].mean()), 240)
+
+        # 2) B&W airbrush oval (`is_pastel=True`, chroma=0): extends cleanly over contiguous bottom tail
+        #    kanji strokes (y=360..392 inside soft gray=190 halo) while NEVER touching distant artwork above!
+        ab_bgr = np.full((600, 300, 3), 85, dtype=np.uint8)
+        # Pure white space + distant dark object ABOVE oval (y=50..120) — MUST remain untouched!
+        ab_bgr[30:130, 60:180] = (252, 252, 252)
+        cv2.rectangle(ab_bgr, (108, 60), (128, 85), (20, 20, 20), -1)
+        # Airbrush oval with soft gray=190 halo extending down to y=410 and bright white core y=150..350
+        cv2.ellipse(ab_bgr, (120, 280), (50, 145), 0, 0, 360, (190, 190, 190), -1)
+        cv2.ellipse(ab_bgr, (120, 250), (36, 100), 0, 0, 360, (252, 252, 252), -1)
+        # Contiguous bottom tail kanji strokes right below y=350 (y=358..392)
+        cv2.rectangle(ab_bgr, (106, 358), (118, 376), (15, 15, 15), -1)
+        cv2.rectangle(ab_bgr, (122, 372), (134, 392), (15, 15, 15), -1)
+        ab_gray = cv2.cvtColor(ab_bgr, cv2.COLOR_BGR2GRAY)
+        ab_obj = {
+            "bbox_norm": [250, 286, 583, 513],
+            "mask_np": np.full((64, 32), 255, dtype=np.uint8),
+            "rect_fill": 0.84,
+            "solidity": 0.94,
+            "is_dark": False,
+            "is_pastel": True,
+        }
+        ab_slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            ab_bgr, ab_gray, ab_obj, "แผ่นหลังของ Pure Silver"
+        )
+        self.assertEqual(len(ab_slots), 1)
+        # Bottom tail kanji inside halo MUST be erased (>= 165)
+        self.assertGreater(int(ab_bgr[368, 112].mean()), 165)
+        self.assertGreater(int(ab_bgr[382, 128].mean()), 165)
+        # Distant dark object above oval MUST remain untouched (<= 30)
+        self.assertLessEqual(int(ab_bgr[72, 118].mean()), 30)
+
+
 if __name__ == "__main__":
     unittest.main()
