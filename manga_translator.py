@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.31"
+MANGA_TRANSLATOR_VERSION = "v17.32"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -410,7 +410,7 @@ async def _discover_manga_batch_models() -> list[tuple[str, bool]]:
     gemini_candidates = (
         ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
         + newer_flash_lites
-        + [m for m in (GEMINI_PREVIEW_MODEL, GEMINI_CODE_FLASH_MODEL) if m]
+        + [m for m in (GEMINI_PREVIEW_MODEL, GEMINI_CODE_FLASH_MODEL, "gemini-3.6-flash") if m]
     )
     for m_id in gemini_candidates:
         if m_id and m_id not in seen:
@@ -1200,6 +1200,9 @@ _JP_BRACKET_KATA_RE = re.compile(r'[『「“"]([\u30A1-\u30FA\u30FC]{4,14})[』
 _JP_KANJI_FURI_HON_RE = re.compile(
     r"([\u4E00-\u9FFF]{1,4})\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,10})\s*[）)]\s*(ちゃん|くん|君|さん|様|さま|先輩|せんぱい)"
 )
+_JP_KANJI_INLINE_FURI_RE = re.compile(
+    r"([\u4E00-\u9FFF]{1,4})\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,8})\s*[）)]([^\u4E00-\u9FFF\s]?)"
+)
 _JP_KANJI_SPACE_FURI_HON_RE = re.compile(
     r"([\u4E00-\u9FFF]{1,4})[…\s]+([\u3041-\u3096]{2,8})[…\s]*(ちゃん|ちゃ[…\.]+ん|くん|君|さん|様|さま|先輩|せんぱい)"
 )
@@ -1212,8 +1215,54 @@ _JP_BRACKET_KANJI_FURI_RE = re.compile(
 _THAI_QUOTED_NAME_RE = re.compile(r'["\']([\u0E00-\u0E5B][\u0E00-\u0E5B\s]{2,24}[\u0E00-\u0E5B])["\']')
 _ENG_QUOTED_NAME_RE = re.compile(r'["\']([A-Za-z][A-Za-z0-9\s\-\']{2,24}[A-Za-z0-9])["\']')
 _THAI_VOWEL_STRIP_RE = re.compile(r"[\u0E31\u0E34-\u0E3A\u0E47-\u0E4E]")
+_THAI_VOWEL_ALL_RE = re.compile(r"[\u0E30-\u0E3A\u0E47-\u0E4E]")
 _THAI_LEAD_VOWEL_SET = frozenset("เแโใไ")
 _THAI_PHONETIC_NORM_TBL = str.maketrans("สศษซปพภบตททธคขกจชฉลร", "ซซซซพพพพททททคคคจจจลล")
+_KANA_TO_THAI_CONS_MAP = {
+    "あ": "อ", "い": "อ", "う": "อ", "え": "อ", "お": "อ",
+    "か": "ค", "き": "ค", "く": "ค", "け": "ค", "こ": "ค",
+    "が": "ค", "ぎ": "ค", "ぐ": "ค", "げ": "ค", "ご": "ค",
+    "さ": "ซ", "し": "จ", "す": "ซ", "せ": "ซ", "そ": "ซ",
+    "ざ": "ซ", "じ": "จ", "ず": "ซ", "ぜ": "ซ", "ぞ": "ซ",
+    "た": "ท", "ち": "จ", "つ": "ซ", "て": "ท", "と": "ท",
+    "だ": "ด", "ぢ": "จ", "づ": "ซ", "で": "ด", "ど": "ด",
+    "な": "น", "に": "น", "ぬ": "น", "ね": "น", "の": "น",
+    "は": "ฮ", "ひ": "ฮ", "ふ": "ฟ", "へ": "ฮ", "ほ": "ฮ",
+    "ば": "พ", "び": "พ", "ぶ": "พ", "べ": "พ", "ぼ": "พ",
+    "ぱ": "พ", "ぴ": "พ", "ぷ": "พ", "ぺ": "พ", "ぽ": "พ",
+    "ま": "ม", "み": "ม", "む": "ม", "め": "ม", "も": "ม",
+    "や": "ย", "ゆ": "ย", "よ": "ย",
+    "ら": "ล", "り": "ล", "る": "ล", "れ": "ล", "ろ": "ล",
+    "わ": "ว", "を": "ว", "ん": "น",
+    "ア": "อ", "イ": "อ", "ウ": "อ", "エ": "อ", "オ": "อ",
+    "カ": "ค", "キ": "ค", "ク": "ค", "ケ": "ค", "コ": "ค",
+    "ガ": "ค", "ギ": "ค", "グ": "ค", "ゲ": "ค", "ゴ": "ค",
+    "サ": "ซ", "シ": "จ", "ス": "ซ", "セ": "ซ", "ソ": "ซ",
+    "ザ": "ซ", "ジ": "จ", "ズ": "ซ", "ゼ": "ซ", "ゾ": "ซ",
+    "タ": "ท", "チ": "จ", "ツ": "ซ", "テ": "ท", "ト": "ท",
+    "ダ": "ด", "ヂ": "จ", "ヅ": "ซ", "デ": "ด", "ド": "ด",
+    "ナ": "น", "ニ": "น", "ヌ": "น", "ネ": "น", "ノ": "น",
+    "ハ": "ฮ", "ヒ": "ฮ", "フ": "ฟ", "ヘ": "ฮ", "ホ": "ฮ",
+    "バ": "พ", "ビ": "พ", "ブ": "พ", "ベ": "พ", "ボ": "พ",
+    "パ": "พ", "ピ": "พ", "プ": "พ", "ペ": "พ", "ポ": "พ",
+    "マ": "ม", "ミ": "ม", "ム": "ม", "メ": "ม", "モ": "ม",
+    "ヤ": "ย", "ユ": "ย", "ヨ": "ย",
+    "ラ": "ล", "リ": "ล", "ル": "ล", "レ": "ล", "ロ": "ล",
+    "ワ": "ว", "ヲ": "ว", "ン": "น",
+}
+_ROMAJI_TO_PHON_PAIRS = (("sh", "จ"), ("ch", "จ"), ("ts", "ซ"), ("dz", "ซ"), ("ph", "ฟ"))
+_ROMAJI_CHAR_TO_PHON = {
+    "k": "ค", "g": "ค", "c": "ค", "q": "ค",
+    "s": "ซ", "z": "ซ", "j": "จ",
+    "t": "ท", "d": "ด", "n": "น",
+    "h": "ฮ", "f": "ฟ", "b": "พ", "p": "พ",
+    "m": "ม", "y": "ย", "r": "ล", "l": "ล", "w": "ว",
+}
+_JP_OKURIGANA_TAIL_SET = frozenset("しなくてたれらるいうえおっ")
+_JP_NON_PERSON_STEMS = frozenset({
+    "魔物", "人間", "魔法少女", "魔法戦士", "正義", "悪魔", "神官", "魔人",
+    "ヒーロー", "ヒロイン", "身体", "握力", "政府", "機関", "管理",
+})
 
 
 def _thai_consonant_skeleton(s: str) -> str:
@@ -1222,6 +1271,115 @@ def _thai_consonant_skeleton(s: str) -> str:
     s2 = _THAI_VOWEL_STRIP_RE.sub("", s2)
     s2 = "".join(ch for ch in s2 if ch not in _THAI_LEAD_VOWEL_SET)
     return s2.translate(_THAI_PHONETIC_NORM_TBL)
+
+
+def _thai_span_to_phon_skel(s: str) -> str:
+    """Strips ALL Thai vowels (including ะ/า/ำ & leading vowels) + silent karan for kana-reading matching."""
+    s2 = re.sub(r"[\u0E01-\u0E2E]\u0E4C", "", s)
+    s2 = _THAI_VOWEL_ALL_RE.sub("", s2)
+    s2 = "".join(ch for ch in s2 if ch not in _THAI_LEAD_VOWEL_SET)
+    return s2.translate(_THAI_PHONETIC_NORM_TBL)
+
+
+def _kana_to_phon_skels(kana: str) -> set[str]:
+    """Converts Hiragana/Katakana reading into acceptable normalized Thai phonetic skeletons."""
+    raw_seq = []
+    for ch in kana:
+        if ch in "ぁぃぅぇぉゃゅょっァィゥェォャュョッー":
+            continue
+        mapped = _KANA_TO_THAI_CONS_MAP.get(ch, "")
+        if mapped:
+            raw_seq.append((ch, mapped))
+    full = "".join(m for _, m in raw_seq)
+    variants = {full} if full else set()
+    if len(raw_seq) >= 2 and raw_seq[-1][0] in ("い", "う", "イ", "ウ"):
+        trimmed = "".join(m for _, m in raw_seq[:-1])
+        if trimmed:
+            variants.add(trimmed)
+    return {v for v in variants if v}
+
+
+def _romaji_to_phon_skels(rom: str) -> set[str]:
+    """Converts a Romaji speaker name into normalized Thai phonetic skeletons for speaker-verified furigana."""
+    s = re.sub(r"[^a-z]", "", (rom or "").lower())
+    if len(s) < 2:
+        return set()
+    out = []
+    i = 0
+    while i < len(s):
+        matched_dig = False
+        for dg, ph in _ROMAJI_TO_PHON_PAIRS:
+            if s.startswith(dg, i):
+                out.append(ph)
+                i += len(dg)
+                matched_dig = True
+                break
+        if matched_dig:
+            continue
+        ch = s[i]
+        if ch in "aeiou":
+            if i == 0:
+                out.append("อ")
+            elif i > 0 and s[i - 1] in "aeiou" and s[i - 1 : i + 1] not in ("ei", "ou", "oo", "ee", "uu", "aa", "ii"):
+                out.append("อ")
+        elif ch in _ROMAJI_CHAR_TO_PHON:
+            if not (i > 0 and s[i - 1] == ch):
+                out.append(_ROMAJI_CHAR_TO_PHON[ch])
+        i += 1
+    full = "".join(out)
+    res = {full} if full else set()
+    if len(full) >= 2 and full.endswith("อ"):
+        res.add(full[:-1])
+    return res
+
+
+def _match_thai_name_for_kana_reading(tr_text: str, kana_reading: str, allow_short: bool = False) -> str:
+    """
+    Finds a Thai proper-name span inside `tr_text` (including unspaced Thai sentences) whose
+    phonetic consonant skeleton matches `kana_reading`.
+    Requires >=3 phonetic consonants unless `allow_short=True` (speaker-verified proper name),
+    preventing false positives on common Thai vocabulary while confirming inline furigana names!
+    """
+    k_skels = _kana_to_phon_skels(kana_reading)
+    if not k_skels:
+        return ""
+    min_req_cons = 1 if allow_short else 3
+    if max(len(sk) for sk in k_skels) < min_req_cons:
+        return ""
+    min_k = min(len(sk) for sk in k_skels)
+    max_k = max(len(sk) for sk in k_skels)
+    min_w = max(3, min_k)
+    max_w = max(6, max_k * 4 + 2)
+    best = ""
+    for m_run in re.finditer(r"[\u0E00-\u0E5B]{2,}", tr_text):
+        run_s = m_run.group(0)
+        r_len = len(run_s)
+        for pos in range(0, r_len - min_w + 1):
+            if "\u0E30" <= run_s[pos] <= "\u0E3A" or "\u0E47" <= run_s[pos] <= "\u0E4E":
+                continue
+            if pos > 0 and run_s[pos - 1] in _THAI_LEAD_VOWEL_SET:
+                continue
+            for wlen in range(min_w, min(r_len - pos, max_w) + 1):
+                end_i = pos + wlen
+                if end_i < r_len and ("\u0E30" <= run_s[end_i] <= "\u0E3A" or "\u0E47" <= run_s[end_i] <= "\u0E4E"):
+                    continue
+                if run_s[end_i - 1] in _THAI_LEAD_VOWEL_SET:
+                    continue
+                if end_i < r_len and run_s[end_i] == "\u0E4C":
+                    continue
+                cand = run_s[pos:end_i]
+                if cand.endswith(("จัง", "คุง", "ซัง", "ซามะ")):
+                    continue
+                if not (_THAI_VOWEL_ALL_RE.search(cand) or any(ch in _THAI_LEAD_VOWEL_SET for ch in cand)):
+                    continue
+                t_skel = _thai_span_to_phon_skel(cand)
+                if len(t_skel) >= (2 if allow_short else 3) and t_skel in k_skels:
+                    if len(cand) > len(best):
+                        best = cand
+                elif allow_short and len(t_skel) == 1 and t_skel in k_skels and len(cand) <= 6 and "ย์" in cand:
+                    if len(cand) > len(best):
+                        best = cand
+    return best
 
 
 def _thai_aligned_phonetic_similarity(cand: str, canon: str) -> float:
@@ -1302,33 +1460,44 @@ def _replace_thai_phonetic_variant_in_text(text: str, canon_th: str, min_sim: fl
     return text, ""
 
 
-def _extract_furigana_confirmed_names_for_thai(flat_bubbles: list[dict]) -> dict[str, str]:
+def _extract_furigana_confirmed_names_for_thai(
+    flat_bubbles: list[dict],
+    return_kana_readings: bool = False,
+) -> dict[str, str] | tuple[dict[str, str], dict[str, str]]:
     """
     Extracts Kanji character names whose reading was explicitly confirmed on the page via
     printed ruby furigana in any common OCR layout:
     - Parenthesized honorific: `<Kanji>(<furigana>)ちゃん/くん/さん/...`
     - Space-after honorific:   `<Kanji> <furigana> ちゃん/...`
     - Space-before honorific:  `<furigana> <Kanji>ちゃん/...`
-    - Bracketed furigana:      `『<Kanji>(<furigana>)』` + quoted Thai name (single word or `Surname GivenName`)
-    Never matches ordinary furigana'd vocabulary sentences (zero false positives) and always
-    overrides earlier un-furigana'd single-Kanji dictionary guesses!
+    - Bracketed furigana:      `『<Kanji>(<furigana>)』` + quoted Thai name
+    - Inline non-honorific furigana (`<Kanji>(<furigana>)`): confirmed when EITHER the kana
+      matches a `speaker_or_note` proper name OR has >=3 phonetic consonants without verb/adj
+      okurigana and matches a Thai name span cleanly (zero vocabulary false positives!).
+    When `return_kana_readings=True`, returns `(confirmed_kanji_to_th, confirmed_kanji_to_kana)`.
     """
     confirmed: dict[str, str] = {}
+    kana_map: dict[str, str] = {}
     hon_dict = dict(_JP_HONORIFIC_MAP)
+    speaker_phon_skels: set[str] = set()
+    for rom_sn in _extract_speaker_romaji_names(flat_bubbles):
+        speaker_phon_skels |= _romaji_to_phon_skels(rom_sn)
+
     for b in flat_bubbles:
         src_t = (b.get("source_text") or "").strip()
         tr_t = (b.get("translated_text") or b.get("_raw_translated_text") or "").strip()
         if not src_t or not tr_t:
             continue
-        for kanji_stem, _furi, jp_hon in _JP_KANJI_FURI_HON_RE.findall(src_t):
-            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS:
+        for kanji_stem, furi, jp_hon in _JP_KANJI_FURI_HON_RE.findall(src_t):
+            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS or kanji_stem in _JP_NON_PERSON_STEMS:
                 continue
             th_hon = hon_dict.get(jp_hon, "")
             th_nm = _extract_thai_name_before_honorific(tr_t, th_hon) if th_hon else ""
             if th_nm:
                 confirmed[kanji_stem] = th_nm
-        for kanji_stem, _furi, jp_hon in _JP_KANJI_SPACE_FURI_HON_RE.findall(src_t):
-            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS:
+                kana_map[kanji_stem] = furi
+        for kanji_stem, furi, jp_hon in _JP_KANJI_SPACE_FURI_HON_RE.findall(src_t):
+            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS or kanji_stem in _JP_NON_PERSON_STEMS:
                 continue
             norm_hon = "ちゃん" if jp_hon.startswith("ちゃ") else jp_hon
             th_hon = hon_dict.get(norm_hon, "")
@@ -1337,22 +1506,38 @@ def _extract_furigana_confirmed_names_for_thai(flat_bubbles: list[dict]) -> dict
                 th_nm = _extract_thai_name_before_honorific(tr_norm, th_hon)
                 if th_nm:
                     confirmed[kanji_stem] = th_nm
-        for _furi, kanji_stem, jp_hon in _JP_FURI_BEFORE_KANJI_HON_RE.findall(src_t):
-            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS:
+                    kana_map[kanji_stem] = furi
+        for furi, kanji_stem, jp_hon in _JP_FURI_BEFORE_KANJI_HON_RE.findall(src_t):
+            if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS or kanji_stem in _JP_NON_PERSON_STEMS:
                 continue
             th_hon = hon_dict.get(jp_hon, "")
             th_nm = _extract_thai_name_before_honorific(tr_t, th_hon) if th_hon else ""
             if th_nm:
                 confirmed[kanji_stem] = th_nm
+                kana_map[kanji_stem] = furi
         bk_furi = _JP_BRACKET_KANJI_FURI_RE.findall(src_t)
         tq_list = [
             q.strip() for q in _THAI_QUOTED_NAME_RE.findall(tr_t)
             if q.strip().count(" ") <= 1 and 2 <= len(q.strip()) <= 26
         ]
         if len(bk_furi) == 1 and len(tq_list) == 1:
-            k_stem = bk_furi[0][0]
-            if k_stem not in _JP_GENERIC_HONORIFIC_STEMS:
+            k_stem, furi = bk_furi[0]
+            if k_stem not in _JP_GENERIC_HONORIFIC_STEMS and k_stem not in _JP_NON_PERSON_STEMS:
                 confirmed[k_stem] = tq_list[0]
+                kana_map[k_stem] = furi
+        for kanji_stem, furi, tail_ch in _JP_KANJI_INLINE_FURI_RE.findall(src_t):
+            if kanji_stem in confirmed or kanji_stem in _JP_GENERIC_HONORIFIC_STEMS or kanji_stem in _JP_NON_PERSON_STEMS:
+                continue
+            k_skels = _kana_to_phon_skels(furi)
+            matches_speaker = bool(k_skels & speaker_phon_skels)
+            if (not matches_speaker) and (tail_ch in _JP_OKURIGANA_TAIL_SET):
+                continue
+            th_matched = _match_thai_name_for_kana_reading(tr_t, furi, allow_short=matches_speaker)
+            if th_matched:
+                confirmed[kanji_stem] = th_matched
+                kana_map[kanji_stem] = furi
+    if return_kana_readings:
+        return confirmed, kana_map
     return confirmed
 
 
@@ -1421,7 +1606,7 @@ def _build_combined_thai_glossary(
 ) -> dict[str, str]:
     """
     Builds cross-chapter Thai glossary from trusted pages:
-    - Furigana-confirmed Kanji names (`Kanji(kana)`, `Kanji kana`, `kana Kanji` + honorific/brackets) always win.
+    - Furigana-confirmed Kanji names (`Kanji(kana)` + honorific/brackets/inline phonetic match) always win.
     - Pure-Kana names and multi-character (2+ Kanji) honorific names are kept as usual.
     - Single-Kanji stems WITHOUT printed ruby furigana are NOT hard-locked across chapters so an
       early un-furigana'd dictionary guess can NEVER override a later page's printed ruby furigana!
@@ -1436,6 +1621,8 @@ def _build_combined_thai_glossary(
         return {}
     merged: dict[str, str] = _extract_furigana_confirmed_names_for_thai(flat_b)
     for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_b).items():
+        if jp_s in _JP_NON_PERSON_STEMS or th_n in ("สัตว์ประหลาด", "มนุษย์", "สาวน้อยเวทมนตร์"):
+            continue
         is_single_kanji = (len(jp_s) == 1 and "\u4E00" <= jp_s <= "\u9FFF")
         if not is_single_kanji:
             merged.setdefault(jp_s, th_n)
@@ -1486,11 +1673,19 @@ def _unify_thai_character_names_across_batch(
     if not canonical_jp_to_th and not kata_jp_to_th:
         return batch_results
 
-    speaker_romaji = _extract_speaker_romaji_names(flat_bubbles)
+    english_codename_tokens: set[str] = set()
+    for _v in list((external_glossary or {}).values()) + list(_build_katakana_proper_noun_glossary_for_thai(flat_bubbles).values()):
+        if _v and re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", _v):
+            for _tok in re.findall(r"[A-Za-z]{2,}", _v):
+                english_codename_tokens.add(_tok.lower())
+    speaker_romaji = {
+        r for r in _extract_speaker_romaji_names(flat_bubbles)
+        if r.lower() not in english_codename_tokens
+    }
     romaji_to_th: dict[str, str] = {}
     hon_dict = dict(_JP_HONORIFIC_MAP)
 
-    # First pass: learn explicit Romaji -> Thai links from honorific matches & speaker tags
+    # First pass: learn explicit Romaji -> Thai links ONLY from `<Romaji> <ThaiHonorific>` pairs
     for b in flat_bubbles:
         src_t = (b.get("source_text") or "").strip()
         tr_t = (b.get("translated_text") or "").strip()
@@ -1502,15 +1697,8 @@ def _unify_thai_character_names_across_batch(
             if not canon_th or not th_hon:
                 continue
             rom_found = _extract_romaji_name_before_honorific(tr_t, th_hon, src_t)
-            if rom_found:
+            if rom_found and rom_found.lower() not in english_codename_tokens:
                 romaji_to_th[rom_found] = canon_th
-        for rom_spk in speaker_romaji:
-            if rom_spk.lower() in src_t.lower():
-                continue
-            if re.search(rf"(?<![A-Za-z]){re.escape(rom_spk)}(?![A-Za-z])", tr_t):
-                matched_stems = [jp_s for jp_s in canonical_jp_to_th if jp_s in src_t]
-                if len(matched_stems) == 1:
-                    romaji_to_th[rom_spk] = canonical_jp_to_th[matched_stems[0]]
 
     # Second pass: apply deterministic replacements cleanly
     fixed_samples: list[str] = []
@@ -1695,7 +1883,7 @@ async def _polish_single_chunk_gemma_async(
         lang_guidance = (
             "- แปลและเกลาทุกช่องให้เป็นภาษาไทยธรรมชาติ ลื่นไหล สะกดถูกต้อง 100% (ไม่มีคำสะกดผิด ไม่มีสระ/วรรณยุกต์สลับตำแหน่ง และห้ามตัดพยางค์สำคัญของคำไทยขาด)\n"
             "- ยึดเสียงอ่านฟูริคานะของชื่อตัวละครจาก `draft` เป็นหลัก (`<คันจิ>(<ฟูริคานะ>)` -> `<ชื่อภาษาไทยตามเสียงฟูริคานะ>`) ห้ามแปลความหมายคันจิของชื่อตัวละครเป็นคำสามัญหรือคำภาษาอังกฤษเด็ดขาด\n"
-            "- หากตัวละครเรียกชื่อเพื่อน/คนรู้จักแบบย่อหรือพูดติดอ่างด้วยเสียงคานะ 1-2 พยางค์แรกของชื่อตัวละครในเรื่อง (เช่นในฉากตกใจหรือจำใครได้) ให้แปลเป็นเสียงเรียกชื่อย่อของตัวละครนั้นตามบริบท ห้ามแปลเป็นคำบอกสถานที่หรือคำสรรพนามตรงตัว\n"
+            "- เฉพาะกรณีที่ตัวละครตกใจหรือพูดติดอ่างด้วยเสียงคานะ 1-3 พยางค์แรกที่ตรงกับเสียงขึ้นต้นของชื่อตัวละครหรือโค้ดเนมที่มีอยู่จริงในรายชื่อตัวละครของตอนนี้เท่านั้น ให้แปลเป็นเสียงเรียกชื่อย่อของตัวละคร/โค้ดเนมนั้นตามบริบท (หากไม่มีชื่อในรายชื่อตัวละครที่ขึ้นต้นด้วยเสียงนั้น ให้แปลตามความหมายปกติ)\n"
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
@@ -2662,7 +2850,7 @@ async def _invoke_manga_batch_single_model(
         if status == 429:
             _mark_gemini_model_cooldown(model_id, 60.0)
         elif status in (500, 503):
-            _mark_gemini_model_cooldown(model_id, 180.0)
+            _mark_gemini_model_cooldown(model_id, 75.0)
         elif status == 404:
             _mark_gemini_model_cooldown(model_id, 3600.0)
 
@@ -2692,7 +2880,7 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
     return (
         "  - FURIGANA / RUBY READING PRIORITY: Whenever small ruby kana (furigana) is printed beside/above a character's Kanji name or surname, "
         "ALWAYS transcribe it inline in `source_text` as `<คันจิ>(<ฟูริคานะ>)` FIRST, and read the character's name STRICTLY from that printed ruby kana (transcribing EVERY mora accurately into phonetic Thai matching your `speaker_or_note` — NEVER dropping syllables, NEVER using the Kanji's standalone dictionary reading, and NEVER translating the Kanji into a common noun/English word)!\n"
-        "  - SHORTENED NICKNAME / REACTION CALLOUTS: When a character reacts in surprise or recognizes someone using a truncated 1-2 mora kana fragment matching a known character's name from the chapter roster, translate it as that character's shortened/hesitant name rather than a literal location or unrelated word!\n"
+        "  - SHORTENED NICKNAME / KANA STAMMER REACTIONS: ONLY when a character reacts in shock or stammers with a `<1-3 kana prefix>…` that matches the opening moras of a character reading or codename listed in the CURRENT chapter roster, translate it as that name/codename's truncated stammer rather than an unrelated literal word; if NO active roster name starts with that prefix, translate the kana normally by its literal meaning!\n"
         "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
         "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
@@ -2732,7 +2920,10 @@ def _build_cross_batch_manga_carryover_hint(
     target_lang_name: str,
     degraded_flags: list[bool] | None = None,
 ) -> str:
-    """Extracts verified character & codename glossary (skipping un-furigana'd single-Kanji guesses) + recent story arc."""
+    """
+    Extracts verified character & codename glossary (including inline `<Kanji>(<kana>)` readings
+    so shortened kana stammers like `ここ…` or `ぴ…` resolve accurately) + recent story arc.
+    """
     if not completed_results:
         return ""
     notes: list[str] = []
@@ -2741,19 +2932,25 @@ def _build_cross_batch_manga_carryover_hint(
         if not (degraded_flags and idx < len(degraded_flags) and degraded_flags[idx])
     ]
     flat_b = [b for bubs, _ in trusted_results for b in bubs]
-    confirmed_furi = _extract_furigana_confirmed_names_for_thai(flat_b) if target_lang_name.lower() == "thai" else {}
+    confirmed_furi: dict[str, str] = {}
+    kana_readings: dict[str, str] = {}
     unconfirmed_single_kanji_th: dict[str, str] = {}
     if target_lang_name.lower() == "thai" and flat_b:
+        confirmed_furi, kana_readings = _extract_furigana_confirmed_names_for_thai(flat_b, return_kana_readings=True)
         raw_dlg = _build_dialogue_name_glossary_for_thai(flat_b)
         for jp_s, th_n in raw_dlg.items():
             if len(jp_s) == 1 and "\u4E00" <= jp_s <= "\u9FFF" and jp_s in confirmed_furi and confirmed_furi[jp_s] != th_n:
                 unconfirmed_single_kanji_th[th_n] = confirmed_furi[jp_s]
         gloss = _build_combined_thai_glossary(completed_results, degraded_flags=degraded_flags)
         if gloss:
-            pairs = [f"{k}={v}" for k, v in list(gloss.items())[:12]]
+            pairs = [
+                f"{k}({kana_readings[k]})={v}" if k in kana_readings else f"{k}={v}"
+                for k, v in list(gloss.items())[:12]
+            ]
             notes.append(
-                "Character names & codenames seen in earlier pages (keep spelling consistent, EXCEPT if printed ruby "
-                "furigana on a new page shows a different reading — ALWAYS follow the printed ruby furigana!): "
+                "Character names & codenames seen in earlier pages (keep spelling consistent, and resolve truncated "
+                "kana stammers only when they match the start of a name/codename listed here; if printed ruby "
+                "furigana on a new page shows a different reading, follow the printed ruby furigana): "
                 + ", ".join(pairs)
             )
     recent_sums = []
@@ -2767,7 +2964,7 @@ def _build_cross_batch_manga_carryover_hint(
         recent_sums.append(sc)
     if recent_sums:
         notes.append("Previous pages story context: " + " | ".join(recent_sums))
-    return "\n".join(notes)[:750]
+    return "\n".join(notes)[:850]
 
 async def extract_and_translate_manga_pages_batch(
     pages_input: list[tuple[bytes | str, str]],
@@ -2776,6 +2973,8 @@ async def extract_and_translate_manga_pages_batch(
     req_id: str = "",
     progress_cb=None,
     prefer_anchor_model: bool = False,
+    prior_chapter_results: list[tuple[list[dict], str]] | None = None,
+    prior_chapter_degraded: list[bool] | None = None,
 ) -> tuple[list[tuple[list[dict], str]], list[list[dict]], bool]:
     """
     Auto Multi-Batch Manga Translation Orchestrator:
@@ -2819,13 +3018,20 @@ async def extract_and_translate_manga_pages_batch(
                 await progress_cb(f"🔍 **1/3** กำลังหาช่องคำพูด ({b_label})...")
             except Exception:
                 pass
+        combined_prior_res = list(prior_chapter_results or []) + all_results
+        combined_prior_deg = list(prior_chapter_degraded or []) + merged_degraded[:len(all_results)]
         carry_hint = _build_cross_batch_manga_carryover_hint(
-            all_results, target_lang_name, degraded_flags=merged_degraded[:len(all_results)]
+            combined_prior_res, target_lang_name, degraded_flags=combined_prior_deg
+        )
+        base_ctx_no_dup = (
+            re.split(r"\n\n(?:Character names & codenames seen in earlier pages|Previous pages story context:)", series_context_hint, maxsplit=1)[0].strip()
+            if prior_chapter_results
+            else series_context_hint
         )
         chunk_ctx = (
-            f"{series_context_hint}\n\n{carry_hint}".strip()[:2000]
+            f"{base_ctx_no_dup}\n\n{carry_hint}".strip()[:2000]
             if carry_hint
-            else series_context_hint
+            else base_ctx_no_dup
         )
         async def _chunk_progress(txt: str, _lbl=b_label):
             if progress_cb is not None:
@@ -3047,7 +3253,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
         # Dynamic Parallel Hedge on primary `gemini-3.5-flash-lite` -> races `gemini-3.1-flash-lite`!
         if (
             len(active_chain) >= 2
-            and active_chain[0][0] in ("gemini-3.5-flash-lite", GEMINI_PREVIEW_MODEL)
+            and not active_chain[0][1]
             and not active_chain[1][1]
         ):
             m1_id, m1_gemma = active_chain[0]
@@ -3881,6 +4087,8 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                                 req_id=ch_req_id,
                                 progress_cb=_ch_prog,
                                 prefer_anchor_model=(ch_idx == 1 and num_pages > 1),
+                                prior_chapter_results=prior_results,
+                                prior_chapter_degraded=prior_degraded,
                             )
 
                             batch_results = _dedupe_hallucinated_page_bubbles(
@@ -3980,11 +4188,13 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                                 continue
 
                             for idx, b in enumerate(bubbles, 1):
-                                speaker = re.sub(r"\s+", " ", (b.get("speaker_or_note") or f"ช่องคำพูด {idx}")).strip()
-                                src_txt = re.sub(r"\s+", " ", (b.get("source_text") or "")).strip()
-                                tr_txt = re.sub(r"\s+", " ", (b.get("translated_text") or "")).strip()
+                                speaker = re.sub(r"\s+", " ", (b.get("speaker_or_note") or f"ช่องคำพูด {idx}")).replace("`", "").replace("**", "").strip()
+                                src_txt = re.sub(r"\s+", " ", (b.get("source_text") or "")).replace("`", "").strip()
+                                tr_txt = re.sub(r"\s+", " ", (b.get("translated_text") or "")).replace("`", "").replace("**", "").strip()
                                 if tr_txt:
-                                    transcript_lines.append(f"**[#{idx} | {speaker}]** `{src_txt}`\n ↳ **{tr_txt}**")
+                                    src_disp = f"`{src_txt}`" if src_txt else ""
+                                    hdr_sp = f" {src_disp}" if src_disp else ""
+                                    transcript_lines.append(f"**[#{idx} | {speaker}]**{hdr_sp}\n ↳ **{tr_txt}**")
 
                             try:
                                 out_jpg_path = os.path.join(job_dir, f"out_p{global_idx:02d}.jpg")

@@ -397,5 +397,51 @@ class MangaCvV38AirbrushAndThoughtCloudTests(unittest.TestCase):
         self.assertFalse(meta_out.get("is_airbrush_oval"))
 
 
+class MangaCvV39AirbrushAndHaloCloudTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v39_airbrush_tail_erasure_dark_cloud_halo_and_thai_compound_wrap(self):
+        # 1) Airbrush oval with 175-184 soft-gray halo tail + black kanji strokes inside the tail
+        img_bgr = np.full((1024, 668, 3), 90, dtype=np.uint8)
+        cv2.ellipse(img_bgr, (100, 420), (48, 185), 0, 0, 360, (180, 180, 180), -1)
+        cv2.ellipse(img_bgr, (100, 420), (32, 95), 0, 0, 360, (252, 252, 252), -1)
+        cv2.rectangle(img_bgr, (88, 550), (112, 580), (15, 15, 15), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        cv_obj = {
+            "bbox_norm": [317, 102, 503, 198],
+            "mask_np": np.full((64, 32), 255, dtype=np.uint8),
+            "rect_fill": 0.85,
+            "solidity": 0.94,
+            "is_dark": False,
+            "is_pastel": False,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, cv_obj, "แผ่นหลังของ Pure Silver"
+        )
+        self.assertEqual(len(slots), 1)
+        self.assertGreater(int(img_bgr[565, 100].mean()), 165)
+
+        # 2) Dark aura cloud with `is_halo_whisper=True` & fuzzy gray rim (`p50 ~ 125`) fills dark
+        cloud_bgr = np.full((400, 220, 3), 140, dtype=np.uint8)
+        cloud_bgr[30:370, 25:195] = (15, 15, 15)
+        cv2.rectangle(cloud_bgr, (85, 120), (135, 260), (245, 245, 245), -1)
+        cv2.rectangle(cloud_bgr, (92, 128), (128, 252), (12, 12, 12), -1)
+        cloud_gray = cv2.cvtColor(cloud_bgr, cv2.COLOR_BGR2GRAY)
+        halo_obj = {
+            "bbox_norm": [50, 90, 950, 910],
+            "is_outlined_text": True,
+            "is_halo_whisper": True,
+        }
+        h_slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            cloud_bgr, cloud_gray, halo_obj, "จงเปลี่ยนมนุษย์คนนั้นให้กลายเป็นสัตว์ประหลาดซะ!!"
+        )
+        self.assertEqual(len(h_slots), 1)
+        self.assertLessEqual(int(cloud_bgr[190, 110].mean()), 45)
+
+        # 3) Balanced DP + Thai word tokenizer wraps `เขาเสียชีวิตแล้ว` cleanly without hardcoded pairs!
+        from unittest.mock import patch
+        with patch.object(mcr, "_measure_text_width", side_effect=lambda d, t, f: len(t) * 10):
+            self.assertEqual(mcr._wrap_text_to_pixel_width(None, "เขาเสียชีวิตแล้ว", None, 60), ["เขา", "เสีย", "ชีวิต", "แล้ว"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,11 @@ import functools
 from PIL import Image, ImageDraw, ImageFont
 
 from config import THAI_CHAR_REGEX
+from thai_text_utils import (
+    tokenize_thai_words,
+    wrap_tokens_balanced_dp,
+    split_thai_text_ratio,
+)
 from manga_cv_detect import (
     OPENCV_THREADS,
     HAS_CV2,
@@ -671,20 +676,23 @@ def _split_thai_word_cleanly(
     max_width: int,
     allow_midword_split: bool = False,
 ) -> list[str]:
-    syllables = _tokenize_thai_syllables(word)
-    out_lines: list[str] = []
-    current = ""
-
-    for syl in syllables:
-        test_line = current + syl
-        if _measure_text_width(draw, test_line, font) <= max_width or not current:
-            current = test_line
+    # Tokenize into real Thai dictionary words (`pythainlp` `newmm` via shared `thai_text_utils`),
+    # falling back to syllable splitting ONLY for individual words wider than `max_width`,
+    # then wrap via Knuth-Plass Balanced DP for visually even lines with zero hardcoded word lists!
+    dict_words = tokenize_thai_words(word, fallback_fn=_tokenize_thai_syllables, attach_punct=True)
+    units: list[str] = []
+    for dw in dict_words:
+        if _measure_text_width(draw, dw, font) > max_width:
+            units.extend(_tokenize_thai_syllables(dw))
         else:
-            out_lines.append(current)
-            current = syl
+            units.append(dw)
 
-    if current:
-        out_lines.append(current)
+    out_lines = wrap_tokens_balanced_dp(
+        units,
+        lambda s: _measure_text_width(draw, s, font),
+        max_width,
+        default_joiner="",
+    )
 
     # Keep whole Thai syllables intact while binary-searching font sizes (`allow_midword_split=False`)
     # so `_fit_text_binary_search` shrinks the font cleanly instead of splitting `ฉัน...` -> `ฉั/น...`!
@@ -728,42 +736,64 @@ def _wrap_text_to_pixel_width(
     allow_midword_split: bool = False,
 ) -> list[str]:
     clean_text = re.sub(r"\s+", " ", text).strip()
-    is_thai = bool(THAI_CHAR_REGEX.search(clean_text))
-    has_spaces = " " in clean_text
-    words = clean_text.split(" ") if has_spaces else [clean_text]
-    lines = []
-    current = ""
+    if not clean_text:
+        return []
+    if _measure_text_width(draw, clean_text, font) <= max_width:
+        return [clean_text]
 
-    for word in words:
+    is_thai = bool(THAI_CHAR_REGEX.search(clean_text))
+    words = clean_text.split(" ") if " " in clean_text else [clean_text]
+
+    # Build `(token, space_before)` units across the whole bubble so Balanced DP balances
+    # every line cleanly across BOTH explicit spaces AND `pythainlp` Thai word boundaries!
+    units: list[tuple[str, bool]] = []
+    for w_idx, word in enumerate(words):
         if not word:
             continue
-        test_line = f"{current} {word}".strip() if current else word
-        if _measure_text_width(draw, test_line, font) <= max_width:
-            current = test_line
+        sp_first = w_idx > 0
+        if is_thai and THAI_CHAR_REGEX.search(word):
+            dict_words = tokenize_thai_words(word, fallback_fn=_tokenize_thai_syllables, attach_punct=True)
+            sub_idx = 0
+            for dw in dict_words:
+                if _measure_text_width(draw, dw, font) > max_width:
+                    for syl in _tokenize_thai_syllables(dw):
+                        units.append((syl, sp_first if sub_idx == 0 else False))
+                        sub_idx += 1
+                else:
+                    units.append((dw, sp_first if sub_idx == 0 else False))
+                    sub_idx += 1
+        elif (not is_thai) and allow_midword_split and _measure_text_width(draw, word, font) > max_width:
+            chunk = ""
+            sub_idx = 0
+            for ch in word:
+                test_ch = chunk + ch
+                if _measure_text_width(draw, test_ch, font) > max_width and chunk:
+                    units.append((chunk, sp_first if sub_idx == 0 else False))
+                    sub_idx += 1
+                    chunk = ch
+                else:
+                    chunk = test_ch
+            if chunk:
+                units.append((chunk, sp_first if sub_idx == 0 else False))
         else:
-            if current:
-                lines.append(current)
-                current = ""
-            if _measure_text_width(draw, word, font) <= max_width or (not is_thai and not allow_midword_split):
-                current = word
-            elif is_thai:
-                thai_parts = _split_thai_word_cleanly(draw, word, font, max_width, allow_midword_split=allow_midword_split)
-                lines.extend(thai_parts[:-1])
-                current = thai_parts[-1] if thai_parts else ""
-            else:
-                chunk = ""
-                for ch in word:
-                    test_ch = chunk + ch
-                    if _measure_text_width(draw, test_ch, font) > max_width and chunk:
-                        lines.append(chunk)
-                        chunk = ch
-                    else:
-                        chunk = test_ch
-                current = chunk
-    if current:
-        lines.append(current)
-    return lines
+            units.append((word, sp_first))
 
+    out_lines = wrap_tokens_balanced_dp(
+        units,
+        lambda s: _measure_text_width(draw, s, font),
+        max_width,
+        default_joiner="",
+    )
+    if not (allow_midword_split and is_thai):
+        return out_lines
+
+    final_lines: list[str] = []
+    for ln in out_lines:
+        if _measure_text_width(draw, ln, font) <= max_width or len(ln) <= 3:
+            final_lines.append(ln)
+        else:
+            final_lines.extend(_split_thai_word_cleanly(draw, ln, font, max_width, allow_midword_split=True))
+    return final_lines
 
 def _split_text_for_two_lobes(text: str, ratio_first: float) -> tuple[str, str] | None:
     s = re.sub(r"\s+", " ", text).strip()
@@ -792,6 +822,9 @@ def _split_text_for_two_lobes(text: str, ratio_first: float) -> tuple[str, str] 
                 return p1, p2
 
     if THAI_CHAR_REGEX.search(s):
+        word_split = split_thai_text_ratio(s, ratio_first, fallback_fn=_tokenize_thai_syllables)
+        if word_split is not None:
+            return word_split
         syls = _tokenize_thai_syllables(s)
         if len(syls) >= 4:
             acc = 0
@@ -1241,8 +1274,6 @@ def _refine_cv_bubble_mask_locally_cv2(
 
     win_full_bgr = img_bgr[wy1:wy2, wx1:wx2]
     win_full_gray = cv2.cvtColor(win_full_bgr, cv2.COLOR_BGR2GRAY)
-    win_dark_full = np.where(win_full_gray < 185, np.uint8(255), np.uint8(0))
-    win_dark_box = cv2.resize(win_dark_full, (sw, sh), interpolation=cv2.INTER_AREA)
 
     # Detect borderless soft-shaded airbrush flashback ovals (bright white core surrounded
     # by soft gray halo 145..231 with NO hard black outline AND darker outer scene border)
@@ -1267,12 +1298,17 @@ def _refine_cv_bubble_mask_locally_cv2(
             bdr_m[:, -3:] = True
             win_bdr_p15 = float(np.percentile(win_gray[bdr_m], 15))
             is_airbrush_oval = (hard_bdr_r <= 0.22 and soft_halo_r >= 0.08 and win_bdr_p15 < 170.0)
+    dark_floor = 155 if is_airbrush_oval else 185
     gray_floor = 175 if is_airbrush_oval else 220
+    win_dark_full = np.where(win_full_gray < dark_floor, np.uint8(255), np.uint8(0))
+    win_dark_box = cv2.resize(win_dark_full, (sw, sh), interpolation=cv2.INTER_AREA)
     local_bin = np.where(
         (win_gray >= gray_floor) & (win_chroma < 16) & (win_dark_box < 24),
         np.uint8(255),
         np.uint8(0),
     )
+    if is_airbrush_oval:
+        local_bin = cv2.morphologyEx(local_bin, cv2.MORPH_CLOSE, np.ones((7, 3), np.uint8))
 
     ox_s = int(round((x1 - wx1) * scale))
     oy_s = int(round((y1 - wy1) * scale))
@@ -1574,8 +1610,10 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             stroke_rgb = (255, 255, 255)
         else:
             p50_e = float(np.median(sub_g_raw))
-            is_very_dark_bg = float(np.percentile(sub_g_raw, 25)) < 55.0
-            pad_e = 14 if (is_halo_whisper and is_very_dark_bg and p50_e < 110.0) else 8
+            p25_e = float(np.percentile(sub_g_raw, 25))
+            is_very_dark_bg = p25_e < 55.0
+            is_dark_aura_cloud = bool(is_halo_whisper and p25_e <= 45.0 and p50_e < 145.0)
+            pad_e = 14 if is_dark_aura_cloud else 8
             ex1, ey1 = max(0, x1 - pad_e), max(0, y1 - pad_e)
             ex2, ey2 = min(width, x2 + pad_e), min(height, y2 + pad_e)
             ebw, ebh = ex2 - ex1, ey2 - ey1
@@ -1589,7 +1627,7 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             k_e = _CV2_K7 if is_hi_e else _CV2_K5
 
             did_direct_dark_fill = False
-            if is_halo_whisper and is_very_dark_bg and p50_e < 110.0:
+            if is_dark_aura_cloud:
                 # v35/v37: Pitch-black cloud/aura bubble — erase ALL white text, halos, furigana, `!!!` & rim dashes cleanly
                 wp_dk = in_sub & (sub_g >= 145) & (sub_ch <= 38)
                 e_dil = cv2.dilate(np.where(wp_dk, np.uint8(255), np.uint8(0)), _CV2_K5, iterations=1)

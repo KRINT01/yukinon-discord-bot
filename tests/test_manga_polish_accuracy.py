@@ -477,6 +477,85 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual([b["bubble_id"] for b in cleaned], [1])
 
 
+    def test_v17_32_no_english_codename_to_monster_corruption_and_inline_furigana_confirmation(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 32))
+
+        # 1) `_unify_thai_character_names_across_batch` NEVER maps `Pure` or `Silver` to `สัตว์ประหลาด`!
+        ch3_bubs = [
+            (
+                [
+                    {"speaker_or_note": "Narration", "source_text": "ピュアシルバー、魔物と接敵っ!!!", "translated_text": "Pure Silver ปะทะกับสัตว์ประหลาดแล้ว!"},
+                    {"speaker_or_note": "Operator (male)", "source_text": "頼んだぞピュアシルバー", "translated_text": "ฝากด้วยนะ Pure Silver"},
+                    {"speaker_or_note": "Pure Silver (female)", "source_text": "しまっ", "translated_text": "แย่แล้ว"},
+                    {"speaker_or_note": "Boy (male)", "source_text": "俺は純姉の…ピュアシルバーみたいな！", "translated_text": "ฉันอยากจะเหมือนกับพี่จุน... Pure Silver ยังไงล่ะ!"},
+                ],
+                "Pure Silver เผชิญหน้ากับสัตว์ประหลาด",
+            )
+        ]
+        synced = mt._unify_thai_character_names_across_batch(
+            ch3_bubs, "Thai", req_id="req-v32-clean", external_glossary={"ピュアシルバー": "Pure Silver", "純": "จุน"}
+        )
+        for b in synced[0][0]:
+            self.assertNotIn("สัตว์ประหลาด สัตว์ประหลาด", b["translated_text"])
+        self.assertEqual(synced[0][0][1]["translated_text"], "ฝากด้วยนะ Pure Silver")
+
+        # 2) Inline non-honorific furigana confirms real character names & surnames while rejecting
+        #    vocabulary/okurigana false positives (`魔物`, `少(すこ)し`, `出来(でき)なくって`, `何(なん)たって`)!
+        inline_bubs = [
+            {"speaker_or_note": "Sei (male)", "source_text": "魂(こころ)が魔物(まもの)に襲(おそ)われた", "translated_text": "ครั้งนั้นคือตอนที่โคโคโระถูกสัตว์ประหลาดโจมตี"},
+            {"speaker_or_note": "Kokoro (male)", "source_text": "なななっナニを言ってんだ静(せい)!!!", "translated_text": "พูดเรื่องอะไรของนายน่ะเซย์!!!"},
+            {"speaker_or_note": "Kokoro (male)", "source_text": "ピュアシルバーに少(すこ)し似(に)てるな", "translated_text": "รู้สึกว่าคล้ายๆ กับ Pure Silver นิดหน่อย"},
+            {"speaker_or_note": "Kokoro (male)", "source_text": "震(ふる)えることしか出来(でき)なくって…", "translated_text": "ฉันทำได้แค่ยืนตัวสั่น..."},
+            {"speaker_or_note": "Bully (male)", "source_text": "なんだよ ちび赤井(あかい)！", "translated_text": "อะไรของแกวะไอ้เตี้ยอาคาอิ!"},
+        ]
+        f_map, k_map = mt._extract_furigana_confirmed_names_for_thai(inline_bubs, return_kana_readings=True)
+        self.assertEqual(f_map.get("魂"), "โคโคโระ")
+        self.assertEqual(k_map.get("魂"), "こころ")
+        self.assertEqual(f_map.get("静"), "เซย์")
+        self.assertEqual(f_map.get("赤井"), "อาคาอิ")
+        self.assertEqual(k_map.get("赤井"), "あかい")
+        for non_name in ("魔物", "少", "出来"):
+            self.assertNotIn(non_name, f_map)
+
+        # 3) Carryover hint includes `魂(こころ)=โคโคโระ` so `ここ…` on Page 41 connects to `โคโคโระ`
+        hint = mt._build_cross_batch_manga_carryover_hint([(inline_bubs, "ฉาก")], "Thai")
+        self.assertIn("魂(こころ)=โคโคโระ", hint)
+        self.assertIn("赤井(あかい)=อาคาอิ", hint)
+
+
+    def test_v17_32_1_generic_stammer_prompts_and_shared_thai_text_utils(self):
+        import thai_text_utils as ttu
+
+        # 1) Zero concrete manga stammer examples in permanent Stage 1 / Stage 2 / carryover prompts
+        rule_th = mt._build_english_preservation_prompt_rule("Thai")
+        for forbidden_ex in ("ここ…", "โคโค...", "ぴ…", "เพี...", "ที่นี่"):
+            self.assertNotIn(forbidden_ex, rule_th)
+
+        hint = mt._build_cross_batch_manga_carryover_hint(
+            [([{"speaker_or_note": "Girl (female)", "source_text": "明乃ちゃん", "translated_text": "อาเกโนะจัง"}], "ฉาก")],
+            "Thai",
+        )
+        self.assertNotIn("ここ…", hint)
+        self.assertNotIn("ぴ…", hint)
+
+        # 2) Shared `thai_text_utils` Balanced DP wraps `เขาเสียชีวิตแล้ว` cleanly (NEVER `เสียชี / วิต`)
+        #    BOTH when `pythainlp` is present AND when mocked unavailable (syllable fallback)!
+        import manga_cv_render as mcr
+        with patch.object(mcr, "_measure_text_width", side_effect=lambda d, t, f: len(t) * 10):
+            wrapped_auto = mcr._wrap_text_to_pixel_width(None, "เขาเสียชีวิตแล้ว", None, 60, allow_midword_split=False)
+            self.assertEqual(wrapped_auto, ["เขา", "เสีย", "ชีวิต", "แล้ว"])
+            with patch.object(ttu, "_get_word_tokenize", return_value=None):
+                wrapped_fb = mcr._wrap_text_to_pixel_width(None, "เขาเสียชีวิตแล้ว", None, 60, allow_midword_split=False)
+                self.assertEqual(wrapped_fb, ["เขา", "เสีย", "ชีวิต", "แล้ว"])
+
+        # 3) Shared `split_thai_text_for_chunks` splits cleanly under max_chars
+        long_th = "เขาเสียชีวิตแล้ว " * 10
+        chunks = ttu.split_thai_text_for_chunks(long_th, max_chars=40, fallback_fn=mcr._tokenize_thai_syllables)
+        self.assertGreater(len(chunks), 1)
+        self.assertTrue(all(len(c) <= 40 for c in chunks))
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!
