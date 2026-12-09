@@ -1503,8 +1503,8 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             sub_h, sub_w = sub_g.shape[:2]
             non_chroma = _build_true_chroma_art_shield_cv2(sub_bgr, chroma_thresh=30, is_dark=False)
 
-            max_gly_dim = max(44, int(max(width, height) * 0.045))
-            max_gly_area = max(650, int(max_gly_dim * max_gly_dim * 0.35))
+            max_gly_dim = max(92, int(max(width, height) * 0.11)) if is_flash_open else max(44, int(max(width, height) * 0.045))
+            max_gly_area = max(3200, int(max_gly_dim * max_gly_dim * 0.55)) if is_flash_open else max(650, int(max_gly_dim * max_gly_dim * 0.35))
             dark_all = np.where((sub_g < 240) & (sub_ch < 35), np.uint8(255), np.uint8(0))
             dn_cc, d_lbls, d_st, _ = cv2.connectedComponentsWithStats(dark_all, connectivity=8)
             glyph_only = np.zeros_like(dark_all)

@@ -284,5 +284,42 @@ class MangaCvV35DarkAuraAndSparkleTests(unittest.TestCase):
         self.assertLess(float(np.percentile(cleaned_patch, 95)), 60.0)
 
 
+class MangaCvV36ScalingAndGiantShoutTests(unittest.TestCase):
+    def test_version_at_least_v36(self):
+        ver_num = int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v"))
+        self.assertGreaterEqual(ver_num, 36)
+
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_pass_a5_giant_bold_shout_kanji_is_erased_cleanly_inside_open_bubble(self):
+        # 1024x793 canvas with an open flash/shout bubble containing 2 giant 72x76px bold kanji
+        # (non-border-touching) + a border-touching outer flash spoke that must stay intact!
+        img_bgr = np.full((793, 1024, 3), 255, dtype=np.uint8)
+        # Giant bold kanji strokes (72x76px) strictly inside (x=820..960, y=60..340)
+        cv2.rectangle(img_bgr, (852, 95), (924, 171), (12, 12, 12), -1)
+        cv2.rectangle(img_bgr, (856, 195), (926, 268), (12, 12, 12), -1)
+        # Border-touching spoke at left edge x=818..838
+        cv2.rectangle(img_bgr, (818, 60), (832, 110), (12, 12, 12), -1)
+        base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+        cv_obj = {
+            "bbox_norm": [75, 800, 428, 938],
+            "mask_np": np.full((64, 32), 255, dtype=np.uint8),
+            "rect_fill": 0.92,
+            "solidity": 0.96,
+            "is_dark": False,
+            "is_pastel": False,
+            "is_outlined_text": True,
+            "is_flash_or_open_text": True,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(
+            img_bgr, base_gray, cv_obj, "ฉันเป็นผู้ชายเว้ย!!!!"
+        )
+        self.assertEqual(len(slots), 1)
+        # Both giant 72x76px bold kanji must be cleanly erased to pure white (>=245)!
+        self.assertGreater(int(img_bgr[130, 885].mean()), 245)
+        self.assertGreater(int(img_bgr[230, 885].mean()), 245)
+        # Border-touching outer spoke remains preserved (<80)!
+        self.assertLess(int(cv2.cvtColor(img_bgr[62:105, 818:830], cv2.COLOR_BGR2GRAY).min()), 80)
+
+
 if __name__ == "__main__":
     unittest.main()

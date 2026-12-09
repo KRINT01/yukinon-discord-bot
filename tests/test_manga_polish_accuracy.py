@@ -225,6 +225,90 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertNotIn("โคโคโระ", rule_th)
 
 
+    def test_v17_28_stage2_english_flip_guard_and_zero_bubble_splash_fast_exit(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 28))
+
+        # 1) Blocks Stage 2 from flipping pure-Thai character/hero/villain names into English
+        self.assertTrue(
+            mt._stage2_introduced_unexpected_latin(
+                "ピュアシルバーになんつぅ～…",
+                "ทำอะไรกับเพียวซิลเวอร์น่ะ...",
+                "ทำอะไรกับ Pure Silver น่ะ...",
+                "Thai",
+            )
+        )
+        self.assertTrue(
+            mt._stage2_introduced_unexpected_latin(
+                "アタシは悪魔具神官『ジェンダレス』",
+                "ข้าคือข้ารับใช้แห่งอาวุธปีศาจ \"เจนดาเลส\"",
+                "ข้าคือข้ารับใช้แห่งอาวุธปีศาจ \"Genderless\"",
+                "Thai",
+            )
+        )
+        # Preserves legitimate English terms when Stage 1 draft OR source_text already had English
+        self.assertFalse(
+            mt._stage2_introduced_unexpected_latin(
+                "ブースト発動",
+                "เปิดใช้งาน Boost",
+                "เปิดใช้งาน Boost!",
+                "Thai",
+            )
+        )
+        self.assertFalse(
+            mt._stage2_introduced_unexpected_latin(
+                "HP 100 回復",
+                "ฟื้นฟู HP 100",
+                "ฟื้นฟู HP 100 หน่วย",
+                "Thai",
+            )
+        )
+
+        # 2) MangaSingle fast-exits cleanly on Tier 1 Gemini HTTP 200 OK with explicit 0-dialogue splash page
+        #    (NEVER cascades through 5 fallback tiers for 69 seconds!)
+        fallback_called = []
+
+        async def _fake_gemini_zero(payload, **kwargs):
+            return {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "summary": "ฉากเปิดตัวแบบไม่มีบทพูด",
+                                            "bubbles": [
+                                                {"id": 1, "bubble_id": 1, "should_translate": False, "speaker_or_note": "Background", "source_text": "", "translated_text": ""},
+                                                {"id": 2, "bubble_id": 2, "should_translate": False, "speaker_or_note": "Artwork", "source_text": "", "translated_text": ""},
+                                            ],
+                                        },
+                                        ensure_ascii=False,
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+
+        async def _unexpected_fb(*args, **kwargs):
+            fallback_called.append("called")
+            return ""
+
+        with (
+            patch.object(mt, "GEMINI_API_KEY", "test-key"),
+            patch.object(mt, "_detect_page_bubbles_from_source_sync", return_value=("BASE64IMG", [{"bubble_id": 1}, {"bubble_id": 2}])),
+            patch.object(mt, "call_gemini_generate_content_self_healing", side_effect=_fake_gemini_zero),
+            patch.object(mt, "call_gemma_ai_studio_vision", side_effect=_unexpected_fb),
+            patch.object(mt, "call_cloudflare_vision_chat", side_effect=_unexpected_fb),
+        ):
+            bubs, summ, _ = asyncio.run(mt.extract_and_translate_manga_bubbles(b"IMG", "p29.jpg", "Thai", req_id="req-splash"))
+        self.assertEqual(bubs, [])
+        self.assertIn("ไม่มีบทพูด", summ)
+        self.assertEqual(fallback_called, [])
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

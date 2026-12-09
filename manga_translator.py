@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.27"
+MANGA_TRANSLATOR_VERSION = "v17.28"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -1385,7 +1385,7 @@ async def _polish_single_chunk_gemma_async(
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
             "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นทุกแบบ (ทั้งคันจิ ฮิรางานะ และคาตาคานะ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อตัวละครเป็นตัวอักษรโรมัน/อังกฤษในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุชื่อผู้พูดเป็นภาษาอังกฤษก็ตาม เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ต้องใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ` และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
-            "  2) ศัพท์เฉพาะ/ศัพท์เทคนิค ชื่อระบบ ชื่อร่าง ชื่ออาวุธ ชื่อสกิล และโค้ดเนมที่มาจากคำคาตาคานะภาษาอังกฤษแท้เท่านั้น (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษอย่างสม่ำเสมอเหมือนกันทุกแบนเนอร์และทุกหน้า ห้ามถอดเสียงคำภาษาญี่ปุ่น คำประสมคันจิ+คาตาคานะ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
+            "  2) เฉพาะศัพท์เทคนิค/ชื่อระบบ/ชื่อสเตตัสบนหน้าโปรไฟล์หรือป้าย UI เท่านั้นที่คงเป็นภาษาอังกฤษได้ (หาก `draft` เขียนเป็นภาษาไทยอยู่แล้ว เช่น ชื่อฮีโร่ ชื่อตัวละคร ชื่อศัตรู หรือฉายาในบทสนทนา ห้ามเปลี่ยนจากภาษาไทยเป็นภาษาอังกฤษเด็ดขาด!) ห้ามถอดเสียงคำภาษาญี่ปุ่น คำประสมคันจิ+คาตาคานะ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- รักษาความหมายของการกระทำทางกายภาพและน้ำเสียง/มาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ คงน้ำเสียงคำสั่ง/วิงวอน/ลุ้น (เช่น `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดทอนเป็นประโยคบอกเล่าธรรมดา และห้ามเติมคำเกินหรือหมายเหตุไวยากรณ์ต่อท้ายประโยคเด็ดขาด\n"
@@ -1521,6 +1521,34 @@ _SAFE_THAI_POST_ELLIPSIS_PARTICLES = frozenset({
     "จัง", "เลย", "ด้วย", "เถอะ", "นี่", "หรอก", "มั้ย", "ไหม", "เนอะ",
     "เหรอ", "หรอ", "จ๊ะ", "จ้ะ", "จ้า", "อ่ะ", "อะ", "น่ะ", "หน่า", "น่า", "ค่า",
 })
+
+
+def _stage2_introduced_unexpected_latin(src_txt: str, draft_txt: str, polished_txt: str, target_lang_name: str) -> bool:
+    """
+    Deterministic Stage 2 guardrail (Thai): blocks Stage 2 from flipping a pure-Thai Stage 1
+    draft into English proper nouns/names (e.g. `<ThaiName>` -> `<EnglishName>`)
+    when neither `src_txt` nor
+    Stage 1 `draft_txt` contained those Latin words. Preserves genuine character-sheet English
+    terms that Stage 1 ALREADY rendered in English (e.g. `Boost`, `Overdrive`, `HP`).
+    """
+    if target_lang_name.lower() != "thai" or not polished_txt:
+        return False
+    src_l = (src_txt or "").lower()
+    draft_l = (draft_txt or "").lower()
+    draft_latin = {
+        tok.lower()
+        for tok in _ASCII_LATIN_WORD_REGEX.findall(draft_l)
+        if tok.lower() not in _COMMON_SAFE_THAI_LOAN_ABBREVS
+    }
+    if draft_latin:
+        return False
+    for tok in _ASCII_LATIN_WORD_REGEX.findall(polished_txt):
+        tl = tok.lower()
+        if tl in _COMMON_SAFE_THAI_LOAN_ABBREVS:
+            continue
+        if tl not in src_l:
+            return True
+    return False
 
 
 def _strip_stray_post_ellipsis_artifact(src_txt: str, draft_txt: str, polished_txt: str, target_lang_name: str) -> str:
@@ -1723,6 +1751,8 @@ async def _polish_manga_translations_gemma_async(
         if cand_raw and _is_valid_target_script(cand_raw, src_txt, target_lang_name):
             polished_txt = _sanitize_text_for_manga_font(cand_raw)
             polished_txt = _strip_stray_post_ellipsis_artifact(src_txt, draft_vis, polished_txt, target_lang_name)
+            if _stage2_introduced_unexpected_latin(src_txt, draft_vis, polished_txt, target_lang_name):
+                polished_txt = _sanitize_text_for_manga_font(draft_vis)
             # v17.18: Deterministic Thai gender-particle guardrail!
             # Prevents text-only Stage 2 proofreader from flipping a visually female speaker's
             # ending (`ค่ะ`/`คะ`/`นะคะ`) into male `ครับ` (e.g. Page 6 `#3 Clerk: คะ... ค่ะ -> คะ... ครับ`)!
@@ -2274,7 +2304,7 @@ async def _invoke_manga_batch_single_model(
                 )
                 continue
 
-        if status == 503 and attempt == 0 and elapsed < 12.0 and (max_wall_budget - (time.monotonic() - wall_start)) > 25.0:
+        if status == 503 and (attempt + 1) < max_attempts and elapsed < 12.0 and (max_wall_budget - (time.monotonic() - wall_start)) > 25.0:
             api_log(
                 f"{label_prefix} [req={req_id}] RESPONSE -> model={model_id} fast HTTP 503 ({elapsed:.2f}s); retrying once in 1.5s"
             )
@@ -2313,8 +2343,7 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         )
     return (
         "  - FURIGANA / RUBY READING PRIORITY: Whenever small ruby kana (furigana) is printed beside/above a character's Kanji name "
-        "(`<คันจิ>(<ฟูริคานะ>)`), ให้ยึดเสียงอ่านตามฟูริคานะเป็นชื่อตัวละครเสมอ — "
-        "ห้ามแปลความหมายคันจิของชื่อตัวละครเป็นคำสามัญหรือคำภาษาอังกฤษ และห้ามเดาเสียงอ่านคันจิอื่นที่ขัดกับฟูริคานะเด็ดขาด!\n"
+        "(`<คันจิ>(<ฟูริคานะ>)`), ALWAYS read the character's name STRICTLY from the printed ruby kana (transcribing it into phonetic Thai matching your `speaker_or_note`, NEVER using the Kanji's standalone dictionary reading and NEVER translating the Kanji into a common noun/English word)!\n"
         "  - SHORTENED NICKNAME / REACTION CALLOUTS: When a character reacts in surprise or recognizes someone using a truncated 1-2 mora kana fragment matching a known character's name from the chapter roster, translate it as that character's shortened/hesitant name rather than a literal location or unrelated word!\n"
         "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
         "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
@@ -2728,45 +2757,89 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 
         # Tier 2.5: Cloudflare Workers AI Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`) Multi-Image Batch Failover
         # Runs before OpenRouter Nemotron because Gemma 4 26B reads Japanese Kanji/Furigana far more accurately.
+        # Downscales SoM JPEGs to 960px (q=80) and splits >3 pages into 2-3 page sub-chunks so CF never times out!
         try:
             from config import CF_ACCOUNT_ID, CF_API_TOKEN, CF_VISION_MODEL
             if CF_ACCOUNT_ID and CF_API_TOKEN and num_pages <= 6:
                 await _notify("🌐 **2/3** ฝั่ง Google ขัดข้องชั่วคราว กำลังสลับไปแปลผ่าน Cloudflare Gemma 4 ให้นะคะ...")
                 cf_url = f"{HTTPS}api.cloudflare.com/client/v4/accounts/{CF_ACCOUNT_ID}/ai/v1/chat/completions"
-                cf_content: list[dict] = []
-                for p_i, (b64_i, fn_i, cv_c) in enumerate(b64_pages, 1):
-                    cf_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_i}"}})
-                    cf_content.append({"type": "text", "text": f"[Above: PAGE {p_i}/{num_pages} ({fn_i}, badges=1..{cv_c})]"})
-                cf_content.append({"type": "text", "text": manga_batch_instruction})
-                cf_payload = {
-                    "model": CF_VISION_MODEL,
-                    "messages": [
-                        {"role": "system", "content": "Respond ONLY with the requested valid JSON object. Do NOT output thinking steps."},
-                        {"role": "user", "content": cf_content},
-                    ],
-                    "temperature": 0.0,
-                    "max_tokens": min(8192, max(3072, 1100 * num_pages)),
-                    "chat_template_kwargs": {"enable_thinking": False},
-                }
+                cf_sub_chunks = _split_pages_into_balanced_vision_batches(
+                    list(enumerate(b64_pages)), max_per_batch=3
+                )
+                cf_merged_results: list[tuple[list[dict], str]] = [([], "") for _ in range(num_pages)]
+                cf_merged_acc: list[set[int]] = [set() for _ in range(num_pages)]
                 cf_t0 = time.monotonic()
                 sess_cf = get_http_session()
-                async with sess_cf.post(
-                    cf_url,
-                    headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
-                    json=cf_payload,
-                    timeout=aiohttp.ClientTimeout(total=min(65.0, 28.0 + 5.0 * num_pages)),
-                ) as cf_resp:
-                    if cf_resp.status == 200:
-                        cf_data = await cf_resp.json()
-                        cf_raw = (((cf_data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
-                        if cf_raw:
-                            state.record_provider_call("cloudflare")
-                            cf_res = _parse_manga_pages_batch_json(cf_raw, num_pages, target_lang_name=target_lang_name, req_id=req_id)
-                            cf_b = sum(len(b) for b, _ in cf_res)
-                            cf_anc = sum(1 for bl, _ in cf_res for b in bl if b.get("bubble_id") is not None or (isinstance(b.get("box_2d"), list) and len(b["box_2d"]) == 4))
-                            if cf_b > 0 and cf_anc > 0:
-                                api_log(f"{label_prefix}/{MANGA_TRANSLATOR_VERSION} [req={req_id}] RESPONSE -> model=cf/{CF_VISION_MODEL} HTTP 200 OK ({time.monotonic() - cf_t0:.2f}s, {cf_b} bubbles)")
-                                return cf_res, cv_bubbles_per_page, False
+                cf_any_ok = False
+
+                for sub_i, sub_entries in enumerate(cf_sub_chunks, 1):
+                    sub_n = len(sub_entries)
+                    cf_content: list[dict] = []
+                    for local_p, (orig_idx, (b64_i, fn_i, cv_c)) in enumerate(sub_entries, 1):
+                        small_b64 = await asyncio.to_thread(_downscale_b64_jpeg_sync, b64_i, 960, 80)
+                        cf_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{small_b64}"}})
+                        cf_content.append({"type": "text", "text": f"[Above: PAGE {local_p}/{sub_n} ({fn_i}, badges=1..{cv_c})]"})
+                    sub_inst = manga_batch_instruction.replace(
+                        f"You are given {num_pages} sequential",
+                        f"You are given {sub_n} sequential",
+                    ).replace(
+                        f"PAGE 1 to PAGE {num_pages}",
+                        f"PAGE 1 to PAGE {sub_n}",
+                    )
+                    cf_content.append({"type": "text", "text": sub_inst})
+                    cf_payload = {
+                        "model": CF_VISION_MODEL,
+                        "messages": [
+                            {"role": "system", "content": "Respond ONLY with the requested valid JSON object. Do NOT output thinking steps."},
+                            {"role": "user", "content": cf_content},
+                        ],
+                        "temperature": 0.0,
+                        "max_tokens": min(4096, max(2048, 1200 * sub_n)),
+                        "chat_template_kwargs": {"enable_thinking": False},
+                    }
+                    sub_req_id = f"{req_id}-cf{sub_i}"
+                    try:
+                        async with sess_cf.post(
+                            cf_url,
+                            headers={"Authorization": f"Bearer {CF_API_TOKEN}", "Content-Type": "application/json"},
+                            json=cf_payload,
+                            timeout=aiohttp.ClientTimeout(total=45.0),
+                        ) as cf_resp:
+                            if cf_resp.status == 200:
+                                cf_data = await cf_resp.json()
+                                cf_raw = (((cf_data.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+                                if cf_raw:
+                                    state.record_provider_call("cloudflare")
+                                    sub_res = _parse_manga_pages_batch_json(
+                                        cf_raw, sub_n, target_lang_name=target_lang_name, req_id=sub_req_id
+                                    )
+                                    sub_acc = _LAST_BATCH_ACCOUNTED_BIDS.pop(sub_req_id, None) or [set() for _ in range(sub_n)]
+                                    for local_j, (orig_idx, _) in enumerate(sub_entries):
+                                        if local_j < len(sub_res):
+                                            cf_merged_results[orig_idx] = sub_res[local_j]
+                                        if local_j < len(sub_acc):
+                                            cf_merged_acc[orig_idx] = sub_acc[local_j]
+                                    if any(b for b, _ in sub_res):
+                                        cf_any_ok = True
+                    except Exception as sub_err:
+                        api_log(f"{label_prefix} [req={req_id}] Cloudflare sub-chunk {sub_i}/{len(cf_sub_chunks)} note ({type(sub_err).__name__})")
+
+                if cf_any_ok:
+                    cf_b = sum(len(b) for b, _ in cf_merged_results)
+                    cf_anc = sum(
+                        1 for bl, _ in cf_merged_results for b in bl
+                        if b.get("bubble_id") is not None or (isinstance(b.get("box_2d"), list) and len(b["box_2d"]) == 4)
+                    )
+                    if cf_b > 0 and cf_anc > 0:
+                        if req_id:
+                            _LAST_BATCH_ACCOUNTED_BIDS[req_id] = cf_merged_acc
+                            _LAST_BATCH_DEGRADED_PAGES[req_id] = [False] * num_pages
+                        api_log(
+                            f"{label_prefix}/{MANGA_TRANSLATOR_VERSION} [req={req_id}] RESPONSE -> "
+                            f"model=cf/{CF_VISION_MODEL} HTTP 200 OK ({time.monotonic() - cf_t0:.2f}s, "
+                            f"{cf_b} bubbles, sub_chunks={len(cf_sub_chunks)})"
+                        )
+                        return cf_merged_results, cv_bubbles_per_page, False
         except Exception as cf_err:
             api_log(f"{label_prefix} [req={req_id}] Cloudflare batch fallback note ({type(cf_err).__name__})")
 
@@ -3033,6 +3106,14 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                 )
                 if bubbles and _consider_candidate("Tier 1 Gemini", bubbles, summary):
                     return bubbles, summary, cv_bubbles
+                if (not bubbles) and raw_json_str and '"bubbles"' in raw_json_str:
+                    try:
+                        _raw_obj = json.loads(raw_json_str)
+                        if isinstance(_raw_obj, dict) and isinstance(_raw_obj.get("bubbles"), list):
+                            api_log(f"MangaSingle [req={req_id}] RESPONSE -> Tier 1 Gemini confirmed 0 dialogue bubbles (splash/art page)")
+                            return [], summary, cv_bubbles
+                    except Exception:
+                        pass
         except Exception as e:
             api_log(f"MangaSingle [req={req_id}] Tier 1 Gemini warning ({type(e).__name__}): {e}")
 
@@ -3297,7 +3378,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
             context_hints.append("\n".join(embed_meta_sections)[:800])
         if cached_hit and channel and getattr(channel, "id", None):
             cached_ocr = get_cached_channel_attachments(channel.id, ttl_sec=1800, max_total_chars=5000)
-            if cached_ocr:
+            if cached_ocr and "[VisionFallback: non_gemini]" not in cached_ocr:
                 id_matches = re.findall(
                     r"((?:1\.\s*\[(?:Series\s*/\s*Franchise|Identification\s*&\s*Visual\s*Context)|2\.\s*\[Deduced\s*Character\s*/\s*Franchise)[\s\S]{0,800}?(?=\n(?:2\.\s*\[Ordered|3\.\s*\[Verbatim|2\.\s*\[Page-by-Page|===)|\Z))",
                     cached_ocr,

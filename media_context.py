@@ -2062,8 +2062,8 @@ async def _call_gemini_multi_image_batch(
             payload,
             timeout_sec=timeout_sec,
             purpose=purpose,
-            max_models=3,
-            max_wall_sec=65.0,
+            max_models=4,
+            max_wall_sec=75.0,
         )
         out_txt = _extract_gemini_vision_text_with_diag(data, purpose) if data else ""
         # Only run Empty-200 retry when HTTP 200 actually returned empty text (NOT when all Tier-1 models hit 503/Timeout!)
@@ -2112,50 +2112,74 @@ async def _call_cf_multi_image_batch(
         "Authorization": f"Bearer {CF_API_TOKEN}",
         "Content-Type": "application/json",
     }
-    # Official Gemma 4 multimodal best practice: place images BEFORE the main instruction text
-    user_content: list[dict] = []
-    for idx, (b64_img, mime_type, fname) in enumerate(encoded_images, 1):
-        user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_img}"}})
-        user_content.append({"type": "text", "text": f"[Above: Image {page_offset + idx}/{total_all_pages or len(encoded_images)} (`{fname}`)]"})
-    user_content.append({"type": "text", "text": batch_prompt})
 
-    cf_payload = {
-        "model": CF_VISION_MODEL,
-        "messages": [
-            {
-                "role": "system",
-                "content": "Respond directly and concisely with the requested analysis. Do NOT output internal thinking steps.",
-            },
-            {"role": "user", "content": user_content},
-        ],
-        "temperature": 0.1,
-        "max_tokens": max_tokens,
-        "chat_template_kwargs": {"enable_thinking": False},
-    }
-    t0 = time.monotonic()
-    try:
-        session = get_http_session()
-        async with session.post(
-            cf_chat_url, headers=headers, json=cf_payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
-        ) as resp:
-            elapsed = time.monotonic() - t0
-            if resp.status == 200:
-                data = await resp.json()
-                choices = data.get("choices") or []
-                if choices:
-                    content = _strip_vision_thought_blocks((choices[0].get("message") or {}).get("content") or "")
-                    if content:
-                        state.record_provider_call("cloudflare")
-                        api_log(f"MultiImageOCR (Tier 2 CF) -> {CF_VISION_MODEL} 200 OK ({elapsed:.2f}s)")
-                        prefix = f"{triage_header}\n" if triage_header else ""
-                        return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{content}"
-            api_log(f"MultiImageOCR (Tier 2 CF) -> HTTP {resp.status} ({elapsed:.2f}s)")
-    except asyncio.CancelledError:
-        raise
-    except Exception as e:
-        api_log(f"MultiImageOCR (Tier 2 CF) -> error ({type(e).__name__})")
+    async def _call_cf_one_sub(
+        sub_imgs: list[tuple[str, str, str]],
+        sub_offset: int,
+        sub_timeout: float,
+        sub_max_tok: int,
+    ) -> str:
+        user_content: list[dict] = []
+        tot_d = total_all_pages or len(encoded_images)
+        for idx, (b64_img, mime_type, fname) in enumerate(sub_imgs, 1):
+            user_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{b64_img}"}})
+            user_content.append({"type": "text", "text": f"[Above: Image {sub_offset + idx}/{tot_d} (`{fname}`)]"})
+        user_content.append({"type": "text", "text": batch_prompt})
+        cf_payload = {
+            "model": CF_VISION_MODEL,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "Respond directly and concisely with the requested analysis. Do NOT output internal thinking steps.",
+                },
+                {"role": "user", "content": user_content},
+            ],
+            "temperature": 0.1,
+            "max_tokens": sub_max_tok,
+            "chat_template_kwargs": {"enable_thinking": False},
+        }
+        t0 = time.monotonic()
+        try:
+            session = get_http_session()
+            async with session.post(
+                cf_chat_url, headers=headers, json=cf_payload, timeout=aiohttp.ClientTimeout(total=sub_timeout)
+            ) as resp:
+                elapsed = time.monotonic() - t0
+                if resp.status == 200:
+                    data = await resp.json()
+                    choices = data.get("choices") or []
+                    if choices:
+                        content = _strip_vision_thought_blocks((choices[0].get("message") or {}).get("content") or "")
+                        if content:
+                            state.record_provider_call("cloudflare")
+                            api_log(f"MultiImageOCR (Tier 2 CF {len(sub_imgs)}p) -> {CF_VISION_MODEL} 200 OK ({elapsed:.2f}s)")
+                            return content
+                api_log(f"MultiImageOCR (Tier 2 CF {len(sub_imgs)}p) -> HTTP {resp.status} ({elapsed:.2f}s)")
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            api_log(f"MultiImageOCR (Tier 2 CF {len(sub_imgs)}p) -> error ({type(e).__name__})")
+        return ""
+
+    # Sub-chunk >6 images into balanced <=6-image sub-calls so Cloudflare never times out on 10-12p OCR!
+    prefix = f"{triage_header}\n" if triage_header else ""
+    if len(encoded_images) <= 6:
+        single_out = await _call_cf_one_sub(encoded_images, page_offset, float(timeout_sec), max_tokens)
+        if single_out:
+            return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{single_out}"
+        return ""
+
+    sub_chunks = _split_items_into_balanced_batches(encoded_images, max_per_batch=6)
+    sub_outputs: list[str] = []
+    sub_off = page_offset
+    for s_idx, sub_imgs in enumerate(sub_chunks, 1):
+        s_out = await _call_cf_one_sub(sub_imgs, sub_off, min(38.0, float(timeout_sec)), min(2400, max_tokens))
+        if s_out:
+            sub_outputs.append(f"--- Part {s_idx}/{len(sub_chunks)} (Pages {sub_off + 1}-{sub_off + len(sub_imgs)}) ---\n{s_out}")
+        sub_off += len(sub_imgs)
+    if sub_outputs:
+        return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}" + "\n\n".join(sub_outputs)
     return ""
-
 
 async def _extract_multi_images_single_vision_batch(
     images_list: list[tuple[bytes, str, str]],
@@ -2272,7 +2296,7 @@ async def _extract_multi_images_single_vision_batch(
 
     has_gemini = bool(GEMINI_API_KEY)
     has_cf = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
-    gemini_timeout = min(38, 18 + (2 * len(encoded_images)))
+    gemini_timeout = min(48, 20 + int(2.5 * len(encoded_images)))
     cf_timeout = min(55, 25 + (3 * len(encoded_images)))
     ocr_hedge_delay = 22.0 if len(encoded_images) >= 5 else 16.0
     multi_thinking_level = "MINIMAL" if triage_type in ("code_or_error", "document_table") else "LOW"
@@ -2315,7 +2339,7 @@ async def _extract_multi_images_single_vision_batch(
         return cleaned_out
 
     async def _run_multi_vision_fallbacks() -> str:
-        prefix = f"{triage_header}\n" if triage_header else ""
+        prefix = (f"{triage_header}\n" if triage_header else "") + "[VisionFallback: non_gemini]\n"
         # For 3+ frames, OpenRouter (`nemotron-3.5-super-vl:free`, 1M ctx, $0) sees ALL pages in one shot
         # ahead of Groq (capped at 2 frames for 8K TPM) and 10x heavier Cloudflare Qwen (~291K output N/M).
         if len(encoded_images) >= 3:

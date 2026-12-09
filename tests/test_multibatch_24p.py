@@ -299,5 +299,35 @@ class MangaAckMessageTests(unittest.TestCase):
         self.assertEqual(acc[5:], [{1, 2}] * 5)
 
 
+    def test_v17_28_cf_multi_image_ocr_subchunks_12_images_into_6_plus_6(self):
+        # 12 images sent to `_call_cf_multi_image_batch` must split into 2 balanced 6-image sub-calls
+        # so Cloudflare Workers AI never times out on 12-page multi-image OCR batches!
+        posted_img_counts = []
+
+        class _FakeResp:
+            status = 200
+            async def __aenter__(self): return self
+            async def __aexit__(self, *a): return False
+            async def json(self):
+                return {"choices": [{"message": {"content": "1. [Series]: OK\n2. [Story]: OK"}}]}
+
+        class _FakeSess:
+            def post(self, url, headers=None, json=None, timeout=None):
+                imgs_in = [p for p in json["messages"][1]["content"] if p.get("type") == "image_url"]
+                posted_img_counts.append(len(imgs_in))
+                return _FakeResp()
+
+        enc_12 = [("B64", "image/jpeg", f"p{i:02d}.jpg") for i in range(1, 13)]
+        with (
+            patch.object(mc, "CF_ACCOUNT_ID", "acc"),
+            patch.object(mc, "CF_API_TOKEN", "tok"),
+            patch.object(mc, "get_http_session", return_value=_FakeSess()),
+        ):
+            out = asyncio.run(mc._call_cf_multi_image_batch(enc_12, "Analyze pages", timeout_sec=50))
+        self.assertEqual(posted_img_counts, [6, 6])
+        self.assertIn("Part 1/2", out)
+        self.assertIn("Part 2/2", out)
+
+
 if __name__ == "__main__":
     unittest.main()

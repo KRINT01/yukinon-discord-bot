@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v35"
+MANGA_CV_RENDER_VERSION = "v36"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1084,7 +1084,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
         else np.zeros((vh, vw), dtype=np.uint8)
     )
 
-    white_px = (vis_gray >= 216) & (vis_chroma <= 24)
+    white_px = (vis_gray >= 230) & (vis_chroma <= 22)
     col_art_px = (vis_chroma >= 28)
     dark_ink = (vis_gray <= 135) & (vis_chroma <= 26)
     white_near = cv2.dilate(white_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
@@ -1097,9 +1097,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
         return []
 
     g_scale = vh / 1024.0
-    max_gw = int(round(36 * g_scale))
-    max_gh = int(round(38 * g_scale))
-    max_ga = int(round(520 * g_scale * g_scale))
+    max_gw = int(round(34 * g_scale))
+    max_gh = int(round(36 * g_scale))
+    max_ga = int(round(490 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
     for k in range(1, n_cc):
@@ -1137,7 +1137,7 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
     k_grp = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
-        (max(23, int(vw * 0.036)) | 1, max(21, int(vh * 0.026)) | 1),
+        (max(19, int(vw * 0.028)) | 1, max(17, int(vh * 0.022)) | 1),
     )
     grp = cv2.dilate(glyph_mask, k_grp, iterations=1)
     grp[p_borders > 0] = 0
@@ -1173,13 +1173,14 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
         sg = vis_gray[ty1:ty2, tx1:tx2]
         sc_ = vis_chroma[ty1:ty2, tx1:tx2]
-        w_cnt = int(np.count_nonzero((sg >= 216) & (sc_ <= 24)))
+        w_cnt = int(np.count_nonzero((sg >= 225) & (sc_ <= 24)))
         non_ink_cnt = max(1, int(np.count_nonzero(sg >= 150)))
         w_box = float(w_cnt) / float(max(1, sg.size))
         w_bg = float(w_cnt) / float(non_ink_cnt)
         c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
         gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
-        if w_box < 0.48 or w_bg < 0.60 or c_box > 0.08 or gly_fill < 0.038:
+        is_sparkle_col = (n_gly >= 18 and th >= int(tw * 1.15) and w_box >= 0.50 and w_bg >= 0.65)
+        if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
             continue
         # v30/v35: Solid black printed-ink purity guard (rejects light-gray hollow SFX like `ドタ` [0.25],
         # while keeping 100% of crisp black flash & soft-sparkle dialogue [>= 0.50] across all resolutions!)
@@ -1255,7 +1256,9 @@ def _detect_uncovered_white_halo_whispers_cv2(
     p_bar = cv2.dilate((p_h | p_v) & cv2.bitwise_not(solid_dark_b), _CV2_K3, iterations=1)
     del p_dk, solid_dark_b, p_h, p_v
 
-    loc_bg = cv2.medianBlur(vis_gray, 21)
+    g_scale_b = max(1.0, vh / 1024.0)
+    med_k_b = int(round(21 * g_scale_b)) | 1
+    loc_bg = cv2.medianBlur(vis_gray, med_k_b)
     halo_px = (
         (vis_gray >= 182)
         & (vis_chroma <= 32)
@@ -1284,6 +1287,8 @@ def _detect_uncovered_white_halo_whispers_cv2(
     if n_cc <= 1:
         return []
 
+    max_gw_b = int(round((28 if is_color else 36) * g_scale_b))
+    max_ga_b = int(round((260 if is_color else 480) * g_scale_b * g_scale_b))
     gly_m = np.zeros((vh, vw), dtype=np.uint8)
     gly_stats: list[tuple[int, int, float, float]] = []
     for k in range(1, n_cc):
@@ -1292,7 +1297,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
         gw = int(st[k, cv2.CC_STAT_WIDTH])
         gh = int(st[k, cv2.CC_STAT_HEIGHT])
         ga = int(st[k, cv2.CC_STAT_AREA])
-        if not (2 <= gw <= 28 and 2 <= gh <= 28 and 3 <= ga <= 260):
+        if not (2 <= gw <= max_gw_b and 2 <= gh <= max_gw_b and 3 <= ga <= max_ga_b):
             continue
         if (max(gw, gh) / float(max(1, min(gw, gh)))) > 4.2 and min(gw, gh) <= 2:
             continue
@@ -1311,7 +1316,9 @@ def _detect_uncovered_white_halo_whispers_cv2(
     if not np.any(gly_m):
         return []
 
-    k_grp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (17 if is_color else 21, 25))
+    kw_b = int(round((17 if is_color else 25) * g_scale_b)) | 1
+    kh_b = int(round(25 * g_scale_b)) | 1
+    k_grp = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (kw_b, kh_b))
     grp = cv2.dilate(gly_m, k_grp, iterations=1)
     grp[p_bar > 0] = 0
     grp[cov_vis > 0] = 0
@@ -1358,8 +1365,9 @@ def _detect_uncovered_white_halo_whispers_cv2(
             if avg_w < 0.50 or avg_c > 0.28:
                 continue
         if not is_color:
+            p25_g = float(np.percentile(vis_gray[ty1:ty2, tx1:tx2], 25))
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
-            if mean_loc_bg > 95.0:
+            if p25_g > 35.0 or mean_loc_bg > 125.0:
                 continue
 
         raw_clusters.append({"x1": tx1, "y1": ty1, "x2": tx2, "y2": ty2, "ng": int(ng)})
