@@ -53,6 +53,7 @@ from search_engine import (
 )
 from llm import (
     is_google_ai_studio_congested,
+    get_google_model_cooldown,
     call_gemma_ai_studio_vision,
     call_cloudflare_vision_chat,
     call_cloudflare_vision_fallback_qwen,
@@ -167,6 +168,26 @@ def _split_items_into_balanced_batches(items: list, max_per_batch: int = MAX_VIS
         chunks.append(list(items[idx : idx + sz]))
         idx += sz
     return chunks
+
+
+_X_AUTHOR_PROMO_SIGNAL_RE = re.compile(
+    r"(?:コミ|連載|単行本|発売|ホール|日目|C\d{2,3}|BOOTH|FANBOX|Skeb|Fantia|Pixiv|お仕事|募集|通販|新刊|既刊|更新|配信中|販売中|個人|単行|告知)",
+    re.IGNORECASE,
+)
+_X_AUTHOR_PROMO_SPLIT_RE = re.compile(r"[☆★＠@｜|/／【『「・\s]+")
+
+
+def _clean_social_author_display_name(raw_name: str) -> tuple[str, str]:
+    """Keeps the core author/artist name verbatim in its original script while separating long event/promo bio tails."""
+    s = (raw_name or "").strip()
+    if len(s) <= 22 or not _X_AUTHOR_PROMO_SIGNAL_RE.search(s):
+        return s, ""
+    for m in _X_AUTHOR_PROMO_SPLIT_RE.finditer(s):
+        left = s[: m.start()].strip()
+        right = s[m.end() :].strip()
+        if len(left) >= 2 and right and _X_AUTHOR_PROMO_SIGNAL_RE.search(right):
+            return left, right
+    return s, ""
 
 
 def _extract_x_page_range_bounds(text: str) -> tuple[int, int] | None:
@@ -1016,16 +1037,18 @@ async def _fetch_x_twitter_post_info(
                     merged_photo_urls.append(pu)
 
     primary = ordered_tweets[0]
+    _core_author, _author_promo = _clean_social_author_display_name(primary["author_name"])
     a_disp = (
-        f"{primary['author_name']} (@{primary['author_handle']})"
+        f"{_core_author} (@{primary['author_handle']})"
         if primary["author_handle"]
-        else primary["author_name"]
+        else _core_author
     )
 
     if len(ordered_tweets) == 1:
         lines = [
             f"Platform: X (Twitter) | Post URL: {primary['url']}",
             f"Author / Artist: {a_disp}",
+            *( [f"Author Profile Tag: {_author_promo}"] if _author_promo else [] ),
             f"Post Caption / Title Text: {primary['text'] or '(No text caption)'}",
         ]
         if primary["created_at"]:
@@ -1039,6 +1062,7 @@ async def _fetch_x_twitter_post_info(
         lines = [
             f"Platform: X (Twitter) Multi-Part Thread ({len(ordered_tweets)} Connected Parts) | Root URL: {primary['url']}",
             f"Author / Artist: {a_disp}",
+            *( [f"Author Profile Tag: {_author_promo}"] if _author_promo else [] ),
             f"Total Collected Images Across Thread: {len(merged_photo_urls)} (capped at {effective_max_imgs})",
         ]
         for idx, tw in enumerate(ordered_tweets, 1):
@@ -2037,6 +2061,7 @@ async def _call_gemini_multi_image_batch(
     thinking_level: str = "LOW",
     page_offset: int = 0,
     total_all_pages: int = 0,
+    preferred_models: list[str] | None = None,
 ) -> str:
     if not GEMINI_API_KEY:
         return ""
@@ -2064,6 +2089,7 @@ async def _call_gemini_multi_image_batch(
             purpose=purpose,
             max_models=4,
             max_wall_sec=75.0,
+            preferred_models=preferred_models,
         )
         out_txt = _extract_gemini_vision_text_with_diag(data, purpose) if data else ""
         # Only run Empty-200 retry when HTTP 200 actually returned empty text (NOT when all Tier-1 models hit 503/Timeout!)
@@ -2282,8 +2308,7 @@ async def _extract_multi_images_single_vision_batch(
             " - If the franchise or character names are not 100% certain from the visuals or caption, write 'Unknown / Unconfirmed Series' "
             "and describe the characters strictly by appearance rather than guessing.\n"
             " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script from metadata (NEVER translate or transliterate artist/author names into Thai).\n"
-            " - [Canonical Character Names & Terms]: Record all Japanese character names (whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS transcribe `<Kanji>(<furigana>)` and use the printed furigana pronunciation — NEVER translate Kanji names literally or guess a conflicting reading; when a single-kanji Japanese given name has NO furigana, prefer its standard Japanese given-name reading over raw Chinese on'yomi) and specific anime/manga terms "
-            "in canonical `Japanese / Romaji / accurate Japanese-phonetic Thai` form (e.g., `<Japanese Name> / <Romaji> / <Accurate Phonetic Thai>`; NEVER translate native Japanese proper names literally). For English-origin Katakana hero/villain codenames, titles, and system/skill terms, ALWAYS write them cleanly in English (NEVER garbled Thai approximations!). (Thai phonetic rule for native Japanese names: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว; つ [tsu] as สึ/ซึ; keep Japanese diphthongs `-ai/-ei/-ou` smooth.)\n"
+            " - [Canonical Character Names & Terms]: Use `Japanese / Romaji / accurate Japanese-phonetic Thai` form ONLY for proper character names and unique in-world proper nouns/titles (NEVER output phonetic reading glosses for ordinary common nouns like monster, magic, or magical girl — translate common nouns directly into natural language!). Whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS transcribe `<Kanji>(<furigana>)` and follow that exact printed furigana reading (NEVER guess a conflicting reading or translate a Kanji name literally; if a character is called by both surname and given name across pages, explicitly link both as ONE person so they are never split into two characters!). For English-origin Katakana hero/villain codenames, titles, and system/skill terms, ALWAYS write them cleanly in English (NEVER garbled Thai approximations!). (Thai phonetic rule for native Japanese names: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว; つ [tsu] as สึ/ซึ; keep Japanese diphthongs `-ai/-ei/-ou` smooth.)\n"
             "2. [Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX (Right-to-Left, Top-to-Bottom)]:\n"
             " - For each page (Page 1, Page 2, ...), state the exact panel count and summarize only what is literally drawn inside the frame "
             "(note if a face/head is cropped out; on outfit-swap or role-reversal scenes, explicitly bind each character by hair/face & Left/Right position to whose outfit they are currently wearing and cross-check possessives against the dialogue), "
@@ -2387,6 +2412,18 @@ async def _extract_multi_images_single_vision_batch(
             return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{cfq_out}"
         return ""
 
+    # Anchor Batch (Batch 1 of manga_comic): prefer healthy full-tier Flash models ahead of flash-lite
+    # so small printed ruby furigana on character introductions is read accurately!
+    ocr_preferred_models: list[str] | None = None
+    if triage_type == "manga_comic" and page_offset == 0:
+        _full_flash = [
+            m
+            for m in (GEMINI_PREVIEW_MODEL, GEMINI_CODE_FLASH_MODEL, "gemini-3.6-flash")
+            if m and get_google_model_cooldown(m) <= 0.0
+        ]
+        if _full_flash:
+            ocr_preferred_models = _full_flash + [m for m in (GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL) if m and m not in _full_flash]
+
     try:
         if (not has_gemini or _is_google_ai_studio_congested()) and has_cf:
             res = await _call_cf_multi_image_batch(
@@ -2395,7 +2432,7 @@ async def _extract_multi_images_single_vision_batch(
             return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks(), used_gemini_tier1=bool(res and has_gemini and not _is_google_ai_studio_congested())), triage
         if has_gemini and not has_cf:
             res = await _call_gemini_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages
+                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages, preferred_models=ocr_preferred_models
             )
             return await _finalize_multi_ocr(res or await _run_multi_vision_fallbacks(), used_gemini_tier1=bool(res and has_gemini and not _is_google_ai_studio_congested())), triage
         if not has_gemini and not has_cf:
@@ -2403,7 +2440,7 @@ async def _extract_multi_images_single_vision_batch(
 
         gemini_task = asyncio.create_task(
             _call_gemini_multi_image_batch(
-                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages
+                encoded_images, batch_prompt, timeout_sec=gemini_timeout, max_output_tokens=out_tokens, triage_header=triage_header, thinking_level=multi_thinking_level, page_offset=page_offset, total_all_pages=total_all_pages, preferred_models=ocr_preferred_models
             )
         )
         done, _ = await asyncio.wait({gemini_task}, timeout=ocr_hedge_delay)

@@ -392,5 +392,56 @@ class MangaAckMessageTests(unittest.TestCase):
         self.assertEqual(seen_anchor_flags, [True, False])
 
 
+class EmbedSummaryAnchorAndAuthorCleanTests(unittest.TestCase):
+    def test_clean_social_author_display_name_strips_promo_tail_and_preserves_normal_names(self):
+        core, tail = mc._clean_social_author_display_name(
+            "林哲也☆ 冬コミ3日目(木)“ね”49a(西1ホール) 漫画『テスト』個人連載中！"
+        )
+        self.assertEqual(core, "林哲也")
+        self.assertIn("冬コミ", tail)
+
+        # Normal Japanese & English artist names stay 100% verbatim
+        for intact in ("林哲也", "KOTATSU ROOM", "水あさと", "Artist Name Illustration"):
+            c2, t2 = mc._clean_social_author_display_name(intact)
+            self.assertEqual(c2, intact)
+            self.assertEqual(t2, "")
+
+    def test_manga_batch1_multi_image_ocr_promotes_full_flash_ahead_of_lite(self):
+        seen_pref = []
+
+        async def _fake_triage(*args, **kwargs):
+            return {
+                "image_type": "manga_comic",
+                "image_type_confidence": 0.96,
+                "has_japanese_dialogue": True,
+                "needs_source_lookup": False,
+            }
+
+        async def _fake_gemini_batch(encoded_images, batch_prompt, **kwargs):
+            seen_pref.append((kwargs.get("page_offset", 0), kwargs.get("preferred_models")))
+            self.assertIn("ONLY for proper character names", batch_prompt)
+            return "=== Unified Multi-Image Visual & OCR Analysis (2 Images) ===\n1. [Series]: OK"
+
+        imgs = [(b"a", "p1.jpg", "https://x.com/1"), (b"b", "p2.jpg", "https://x.com/2")]
+        with (
+            patch.object(mc, "GEMINI_API_KEY", "k"),
+            patch.object(mc, "CF_ACCOUNT_ID", ""),
+            patch.object(mc, "CF_API_TOKEN", ""),
+            patch.object(mc, "_compress_image_for_vision_ocr_sync", return_value=("AAA", "image/jpeg", True)),
+            patch.object(mc, "triage_image_with_decision_1", side_effect=_fake_triage),
+            patch.object(mc, "_call_gemini_multi_image_batch", side_effect=_fake_gemini_batch),
+            patch.object(mc, "get_google_model_cooldown", return_value=0.0),
+        ):
+            asyncio.run(mc._extract_multi_images_single_vision_batch(imgs, page_offset=0, total_all_pages=2))
+            asyncio.run(mc._extract_multi_images_single_vision_batch(imgs, page_offset=12, total_all_pages=24))
+
+        self.assertEqual(len(seen_pref), 2)
+        # Batch 1 (`page_offset=0`) promotes full-tier Flash ahead of flash-lite!
+        self.assertIsNotNone(seen_pref[0][1])
+        self.assertEqual(seen_pref[0][1][0], mc.GEMINI_PREVIEW_MODEL)
+        # Batch 2 (`page_offset=12`) stays on fast default chain (`None`)
+        self.assertIsNone(seen_pref[1][1])
+
+
 if __name__ == "__main__":
     unittest.main()

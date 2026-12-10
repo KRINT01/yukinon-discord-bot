@@ -106,6 +106,38 @@ def _infer_target_output_language(raw_query: str, plan: dict) -> str:
 _ALL_PROVIDERS_FAILED_SENTINEL = "\x00__ALL_PROVIDERS_FAILED__\x00"
 
 
+_PROTECTED_SPAN_SPLIT_RE = re.compile(
+    r"(```[\s\S]*?```|`[^`\n]+`|https?://\S+|@[A-Za-z0-9_]{2,32})"
+)
+_THAI_BEFORE_JP_RE = re.compile(r"([\u0E00-\u0E5B])([\u3041-\u30FF\u4E00-\u9FFF]{1,16})")
+_JP_BEFORE_THAI_RE = re.compile(r"([\u3041-\u30FF\u4E00-\u9FFF]{1,16})([\u0E00-\u0E5B])")
+
+
+def _space_grounded_thai_cjk_boundaries(text: str, source_context: str = "", user_prompt: str = "") -> str:
+    """Deterministically separates Thai glued directly onto grounded Japanese Kanji/Kana (never hides ungrounded foreign leaks)."""
+    if not text:
+        return text
+    grounded_blob = f"{user_prompt or ''}\n{source_context or ''}"
+    if not grounded_blob.strip():
+        return text
+
+    def _fix_seg(seg: str) -> str:
+        def _rep_before(m: re.Match) -> str:
+            jp = m.group(2)
+            return f"{m.group(1)} {jp}" if jp in grounded_blob else m.group(0)
+
+        def _rep_after(m: re.Match) -> str:
+            jp = m.group(1)
+            return f"{jp} {m.group(2)}" if jp in grounded_blob else m.group(0)
+
+        out = _THAI_BEFORE_JP_RE.sub(_rep_before, seg)
+        out = _JP_BEFORE_THAI_RE.sub(_rep_after, out)
+        return out
+
+    parts = _PROTECTED_SPAN_SPLIT_RE.split(text)
+    return "".join(p if (i % 2 == 1) else _fix_seg(p) for i, p in enumerate(parts))
+
+
 def _extract_script_repair_source_hint(working_prompt: str, raw_user_query: str) -> str:
     """Extracts a compact caption/title/canonical-name hint (<= 420 chars) for ScriptRepair."""
     lines: list[str] = []
@@ -1282,13 +1314,14 @@ async def query_ai_chat(
             {
                 "role": "system",
                 "content": (
-                    "You are a precision Thai/English proofreader. Fix corrupted mixed-script words or leaked "
-                    "foreign-script characters (such as Arabic, Cyrillic, Korean/Hangul, Chinese, Devanagari, "
-                    "Lao, Khmer, extended-Latin diacritics, or Thai fused with Romaji fragments) into natural "
-                    "Thai or clean English matching the surrounding sentence context, and remove stray leading "
-                    "symbols like '°- '. Preserve original artist names/handles and verified titles from "
-                    "Reference Source Context verbatim. If a Japanese name was garbled, verify its standard "
-                    "Japanese reading from Reference Source Context and keep spellings consistent. "
+                    "You are a precision Thai/English proofreader. Fix corrupted mixed-script words, leaked "
+                    "foreign-script characters (Arabic, Cyrillic, Korean/Hangul, Chinese, Devanagari, Lao, Khmer, "
+                    "extended-Latin diacritics, or Thai fused with Romaji fragments), AND Thai words glued directly "
+                    "onto Japanese Kanji/Kana with no space! Whenever a glued Japanese token is an ordinary common "
+                    "noun (e.g. monster, magic, magical girl), replace it (and any redundant phonetic reading gloss) "
+                    "with clean natural Thai; if it is a genuine proper name/title from Reference Source Context, "
+                    "ALWAYS insert a clean space between Thai and Japanese. Remove stray leading symbols like '°- '. "
+                    "Preserve original artist names/handles and verified titles from Reference Source Context verbatim. "
                     "Preserve the exact meaning, Yukino tone, paragraph breaks, and valid links verbatim. "
                     "Return ONLY the corrected text with zero explanations."
                 ),
@@ -1324,6 +1357,11 @@ async def query_ai_chat(
             if len(remaining_corrupted) < len(corrupted_tokens):
                 debug_log("llm", "ScriptRepairApplied", f"before={len(corrupted_tokens)} after={len(remaining_corrupted)}")
                 raw_answer = repaired_out
+        # Deterministic fallback: separate any remaining grounded Thai<->Japanese Kanji/Kana glue cleanly
+        spaced_answer = _space_grounded_thai_cjk_boundaries(raw_answer, source_context=working_prompt, user_prompt=raw_user_query)
+        if spaced_answer != raw_answer:
+            debug_log("llm", "ScriptRepairSpacedFallback", "inserted space at grounded Thai<->CJK boundary")
+            raw_answer = spaced_answer
 
     if "suppress_social_embeds" in plan:
         suppress_social_embeds_flag = bool(plan["suppress_social_embeds"])

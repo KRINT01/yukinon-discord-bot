@@ -235,5 +235,28 @@ class UniversalUnicodeScriptValidatorTests(unittest.TestCase):
         )
 
 
+    def test_grounded_thai_cjk_spacing_fallback_fixes_glued_terms_without_hiding_ungrounded_cjk(self):
+        import chat_pipeline as cp
+
+        src_ctx = "Post Caption / Title Text: 魔物 魔力 魔法少女"
+        glued = "สิ่งมีชีวิตที่เรียกว่า魔物 และแผ่พลังงาน魔力 รวมทั้ง `โค้ด魔物` และ https://x.com/u/1"
+        fixed = cp._space_grounded_thai_cjk_boundaries(glued, source_context=src_ctx)
+        self.assertIn("ที่เรียกว่า 魔物", fixed)
+        self.assertIn("พลังงาน 魔力", fixed)
+        # Inline backticks remain untouched verbatim
+        self.assertIn("`โค้ด魔物`", fixed)
+        # Grounded spaced text now passes mixed-script validation cleanly!
+        self.assertEqual(
+            persona.detect_mixed_script_corruption(fixed, "สรุปโพสต์นี้", source_context=src_ctx),
+            [],
+        )
+
+        # Ungrounded Chinese BPE leak (`พูด才行`) is NOT silently spaced away — remains flagged!
+        ungrounded = "เรื่องนี้มันพูด才行จริงๆ"
+        untouched = cp._space_grounded_thai_cjk_boundaries(ungrounded, source_context=src_ctx)
+        self.assertEqual(untouched, ungrounded)
+        self.assertTrue(persona.detect_mixed_script_corruption(untouched, "สรุป", source_context=src_ctx))
+
+
 if __name__ == "__main__":
     unittest.main()
