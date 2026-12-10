@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v40"
+MANGA_CV_RENDER_VERSION = "v41"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -115,14 +115,14 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
         if i in drop_indices or a.get("is_pastel") or a.get("is_halo_whisper"):
             continue
         ay1, ax1, ay2, ax2 = a["bbox_norm"]
-        a_tiny_speck = (((ay2 - ay1) * (ax2 - ax1)) < 4500 and int(a.get("glyph_count") or 0) <= 3)
+        a_tiny_speck = (((ay2 - ay1) * (ax2 - ax1)) < 4500)
         for j, b in enumerate(detected):
             if i == j or j in drop_indices:
                 continue
             if b.get("is_pastel") and _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.70:
                 drop_indices.add(i)
                 break
-            if a_tiny_speck and b.get("is_halo_whisper") and _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.55:
+            if a_tiny_speck and b.get("is_halo_whisper") and _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.65:
                 drop_indices.add(i)
                 break
 
@@ -532,7 +532,7 @@ def _extract_and_filter_white_components_cv2(
                         and 16 <= gh_v <= max_bold_dim_v
                         and 220 <= ga_v <= int(max_bold_dim_v * max_bold_dim_v * 0.72)
                         and (max(gw_v, gh_v) / float(max(1, min(gw_v, gh_v)))) <= 2.2
-                        and (ga_v / float(max(1, gw_v * gh_v))) >= 0.22
+                        and 0.22 <= (ga_v / float(max(1, gw_v * gh_v))) <= 0.62
                     ):
                         bold_glyphs += 1
                 glyph_count = reg_glyphs + dot_glyphs + bold_glyphs
@@ -1093,7 +1093,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
     col_art_px = (vis_chroma >= 28)
     dark_ink = (vis_gray <= 135) & (vis_chroma <= 26)
     white_near = cv2.dilate(white_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
-    cand_ink = np.where(dark_ink & white_near & (cov_vis == 0), np.uint8(255), np.uint8(0))
+    # v41: Run CC on solid `dark_ink` (not hollowed by `white_near`) so thick bold shout
+    # strokes keep their full solid area & white-ring ratio while O(1) size filtering skips art!
+    cand_ink = np.where(dark_ink & (cov_vis == 0), np.uint8(255), np.uint8(0))
     if not np.any(cand_ink):
         return []
 
@@ -1103,8 +1105,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
 
     g_scale = max(vw, vh) / 1024.0
     max_gw = int(round(34 * g_scale))
-    max_gh = int(round(36 * g_scale))
-    max_ga = int(round(490 * g_scale * g_scale))
+    max_gh = int(round(38 * g_scale))
+    max_ga = int(round(520 * g_scale * g_scale))
     max_bgw = int(round(88 * g_scale))
     max_bgh = int(round(92 * g_scale))
     max_bga = int(round(3600 * g_scale * g_scale))
@@ -1120,9 +1122,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
         is_bold_char = (
             14 <= gw <= max_bgw
             and 14 <= gh <= max_bgh
-            and 180 <= ga <= max_bga
-            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 2.6
-            and (ga / float(max(1, gw * gh))) >= 0.18
+            and 150 <= ga <= max_bga
+            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 3.2
+            and (ga / float(max(1, gw * gh))) >= 0.20
         )
         is_punct = (2 <= gw <= 8 and 2 <= gh <= 8 and 4 <= ga <= 36)
         if not (is_char or is_bold_char or is_punct):
@@ -1132,6 +1134,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
         px1, py1 = max(0, x1 - 4), max(0, y1 - 4)
         px2, py2 = min(vw, x1 + gw + 4), min(vh, y1 + gh + 4)
         sc = (lbls[py1:py2, px1:px2] == k).astype(np.uint8)
+        if not np.any((sc > 0) & white_near[py1:py2, px1:px2]):
+            continue
         ring = cv2.dilate(sc, _CV2_K7, iterations=1) - sc
         rcnt = float(max(1, int(np.count_nonzero(ring))))
         wr = int(np.count_nonzero((ring > 0) & white_px[py1:py2, px1:px2])) / rcnt
@@ -1147,8 +1151,11 @@ def _detect_uncovered_flash_and_open_text_cv2(
     solid_dark = cv2.dilate(cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((12, 12), np.uint8)), _CV2_K3, iterations=1)
     p_h = cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8))
     p_v = cv2.morphologyEx(panel_dark, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8))
-    p_borders = cv2.dilate((p_h | p_v) & cv2.bitwise_not(solid_dark), _CV2_K3, iterations=1)
-    del panel_dark, solid_dark, p_h, p_v
+    w_gut_a5 = np.where((vis_gray >= 230) & (vis_chroma <= 22), np.uint8(255), np.uint8(0))
+    gw_h_a5 = cv2.dilate(cv2.morphologyEx(w_gut_a5, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8)), np.ones((9, 1), np.uint8), iterations=1)
+    gw_v_a5 = cv2.dilate(cv2.morphologyEx(w_gut_a5, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8)), np.ones((1, 9), np.uint8), iterations=1)
+    p_borders = cv2.dilate(((p_h | p_v) & cv2.bitwise_not(solid_dark)) | (p_h & gw_h_a5) | (p_v & gw_v_a5), _CV2_K3, iterations=1)
+    del panel_dark, solid_dark, p_h, p_v, w_gut_a5, gw_h_a5, gw_v_a5
 
     k_grp = cv2.getStructuringElement(
         cv2.MORPH_ELLIPSE,
@@ -1268,12 +1275,11 @@ def _detect_uncovered_white_halo_whispers_cv2(
             (not d.get("is_dark"))
             and (not d.get("is_halo_whisper"))
             and ((y2n - y1n) * (x2n - x1n)) < 4500
-            and int(d.get("glyph_count") or 0) <= 3
         ):
             sy1_p, sy2_p = max(0, dy1 - 14), min(vh, dy2 + 14)
             sx1_p, sx2_p = max(0, dx1 - 14), min(vw, dx2 + 14)
             _sur = vis_gray[sy1_p:sy2_p, sx1_p:sx2_p]
-            if _sur.size >= 64 and float(np.percentile(_sur, 25)) <= 45.0:
+            if _sur.size >= 64 and float(np.percentile(_sur, 25)) <= 40.0 and float(np.median(_sur)) <= 90.0:
                 cov_vis[dy1:dy2, dx1:dx2] = 0
                 continue
         cov_vis[dy1:dy2, dx1:dx2] = 255
@@ -1283,8 +1289,11 @@ def _detect_uncovered_white_halo_whispers_cv2(
     solid_dark_b = cv2.dilate(cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((12, 12), np.uint8)), _CV2_K3, iterations=1)
     p_h = cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8))
     p_v = cv2.morphologyEx(p_dk, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8))
-    p_bar = cv2.dilate((p_h | p_v) & cv2.bitwise_not(solid_dark_b), _CV2_K3, iterations=1)
-    del p_dk, solid_dark_b, p_h, p_v
+    w_gut_b = np.where((vis_gray >= 230) & (vis_chroma <= 22), np.uint8(255), np.uint8(0))
+    gw_h_b = cv2.dilate(cv2.morphologyEx(w_gut_b, cv2.MORPH_OPEN, np.ones((1, max(45, int(vw * 0.08))), np.uint8)), np.ones((9, 1), np.uint8), iterations=1)
+    gw_v_b = cv2.dilate(cv2.morphologyEx(w_gut_b, cv2.MORPH_OPEN, np.ones((max(45, int(vh * 0.06)), 1), np.uint8)), np.ones((1, 9), np.uint8), iterations=1)
+    p_bar = cv2.dilate(((p_h | p_v) & cv2.bitwise_not(solid_dark_b)) | (p_h & gw_h_b) | (p_v & gw_v_b), _CV2_K3, iterations=1)
+    del p_dk, solid_dark_b, p_h, p_v, w_gut_b, gw_h_b, gw_v_b
 
     g_scale_b = max(1.0, vh / 1024.0)
     med_k_b = int(round(21 * g_scale_b)) | 1
@@ -1400,7 +1409,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
         if not is_color:
             p25_g = float(np.percentile(vis_gray[ty1:ty2, tx1:tx2], 25))
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
-            is_solid_cloud = (p25_g <= 35.0 and mean_loc_bg <= 112.0)
+            is_solid_cloud = (p25_g <= 35.0 and mean_loc_bg <= 112.0) or (p25_g <= 25.0 and mean_loc_bg <= 132.0 and avg_w >= 0.62)
             is_half_cloud_caption = (avg_w >= 0.62 and ng >= 16 and p25_g <= 65.0 and mean_loc_bg <= 125.0)
             if ng < 8 and not (is_solid_cloud and avg_w >= 0.60):
                 continue
@@ -2303,19 +2312,27 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
             v_br_d = np.where((vin_d > 0) & (vg_d >= 185) & (vc_d < 35), np.uint8(255), np.uint8(0))
             vn_cc_d, _, vst_d, _ = cv2.connectedComponentsWithStats(v_br_d, connectivity=8)
             w_gly = 0
+            w_dot = 0
             w_big = 0
+            w_streak = 0
             for k_d in range(1, vn_cc_d):
                 gw_d = int(vst_d[k_d, cv2.CC_STAT_WIDTH])
                 gh_d = int(vst_d[k_d, cv2.CC_STAT_HEIGHT])
                 ga_d = int(vst_d[k_d, cv2.CC_STAT_AREA])
-                is_hair_streak = (min(gw_d, gh_d) <= 4 and (max(gw_d, gh_d) / float(max(1, min(gw_d, gh_d)))) > 3.5)
-                if (not is_hair_streak) and ((3 <= gw_d <= 36 and 3 <= gh_d <= 38 and ga_d >= 8) or (2 <= gw_d <= 5 and 2 <= gh_d <= 5 and 4 <= ga_d <= 16)):
+                asp_d = max(gw_d, gh_d) / float(max(1, min(gw_d, gh_d)))
+                fill_d = ga_d / float(max(1, gw_d * gh_d))
+                is_hair_streak = ((min(gw_d, gh_d) <= 6 and asp_d > 2.8 and (fill_d < 0.55 or max(gw_d, gh_d) > 26)) or (max(gw_d, gh_d) >= 18 and asp_d >= 2.5 and fill_d <= 0.42))
+                if is_hair_streak:
+                    w_streak += 1
+                elif 3 <= gw_d <= 36 and 3 <= gh_d <= 38 and ga_d >= 8:
                     w_gly += 1
+                elif 2 <= gw_d <= 5 and 2 <= gh_d <= 5 and 4 <= ga_d <= 16:
+                    w_dot += 1
                 elif max(gw_d, gh_d) > 48 and ga_d > 220:
                     w_big += 1
-            if w_gly < 3:
+            if w_gly < 3 or w_streak >= max(4, w_gly):
                 return None
-            if w_big >= 2 and w_gly < w_big * 3:
+            if w_big >= 2 and (w_gly + w_dot) < w_big * 3:
                 return None
 
             already_covered[by1:by2, bx1:bx2] |= f_crop

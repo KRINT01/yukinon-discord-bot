@@ -498,5 +498,71 @@ class MangaCvV40DarkCloudCoreAndOpenShoutTests(unittest.TestCase):
         self.assertLessEqual(int(ab_bgr[72, 118].mean()), 30)
 
 
+class MangaCvV41SolidPassA5SpokeDetachAndGuardsTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v41_version_solid_pass_a5_and_spoke_detached_flash_erasure(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 41)
+
+        # 1) Pass A1 skull guard: solid-black ovals (fill ~0.70) inside a white circle must NOT
+        #    count as bold kanji, while real hollow-counter bold kanji (fill ~0.40) still pass!
+        skull_bgr = np.full((420, 420, 3), 24, dtype=np.uint8)
+        cv2.circle(skull_bgr, (210, 210), 90, (252, 252, 252), -1)
+        cv2.ellipse(skull_bgr, (172, 182), (24, 30), 0, 0, 360, (10, 10, 10), -1)
+        cv2.ellipse(skull_bgr, (248, 182), (24, 30), 0, 0, 360, (10, 10, 10), -1)
+        cv2.ellipse(skull_bgr, (210, 255), (22, 30), 0, 0, 360, (10, 10, 10), -1)
+        _, raw_sk = cv2.imencode(".png", skull_bgr)
+        _, det_sk = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_sk.tobytes(), vision_max_dim=420)
+        self.assertEqual(len(det_sk), 0)
+
+        # 2) Pass B streak-dominance guard: dark shadow with many thin diagonal white highlight
+        #    streaks (`w_streak >= max(4, w_gly)`) must NOT be badged as a dark speech bubble!
+        shad_bgr = np.full((480, 360, 3), 248, dtype=np.uint8)
+        cv2.ellipse(shad_bgr, (180, 240), (75, 110), 0, 0, 360, (12, 12, 12), -1)
+        for idx_s in range(6):
+            yy = 160 + idx_s * 24
+            cv2.line(shad_bgr, (135, yy), (185, yy + 6), (250, 250, 250), 2)
+        for idx_d in range(3):
+            cv2.rectangle(shad_bgr, (195, 175 + idx_d * 28), (206, 187 + idx_d * 28), (250, 250, 250), -1)
+        _, raw_sh = cv2.imencode(".png", shad_bgr)
+        _, det_sh = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_sh.tobytes(), vision_max_dim=480)
+        self.assertFalse(any(d.get("is_dark") for d in det_sh))
+
+        # 3) Pass A5 spoke-detached erasure (`is_flash_or_open_text=True`): thick bold shout kanji
+        #    connected by a 1px radial flash spoke to the outer rim MUST still erase cleanly!
+        fl_bgr = np.full((360, 240, 3), 255, dtype=np.uint8)
+        # Draw thick 10px-stroke bold character in center AND a 1px radial spoke touching rim (x=0)
+        cv2.rectangle(fl_bgr, (85, 80), (155, 155), (12, 12, 12), 10)
+        cv2.line(fl_bgr, (85, 118), (155, 118), (12, 12, 12), 10)
+        cv2.line(fl_bgr, (120, 80), (120, 155), (12, 12, 12), 10)
+        cv2.line(fl_bgr, (0, 118), (85, 118), (15, 15, 15), 1)
+        fl_gray = cv2.cvtColor(fl_bgr, cv2.COLOR_BGR2GRAY)
+        fl_obj = {
+            "bbox_norm": [150, 150, 650, 850],
+            "is_outlined_text": True,
+            "is_flash_or_open_text": True,
+        }
+        slots = mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(fl_bgr, fl_gray, fl_obj, "ฉันคือผู้ชายเว้ย!!!!")
+        self.assertEqual(len(slots), 1)
+        # Center of the thick bold kanji MUST be erased to white (>= 240)
+        self.assertGreaterEqual(int(fl_bgr[118, 120].mean()), 240)
+        self.assertGreaterEqual(int(fl_bgr[82, 120].mean()), 240)
+
+
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v41_1_pass_b_keeps_real_dark_shout_bubble_with_exclamation_bars(self):
+        # Real dark shout bubble with 4 axis-aligned vertical `!` bars (4x21, fill=1.0) + 4 kanji
+        # MUST NOT be rejected as hair streaks!
+        dk_bgr = np.full((480, 360, 3), 248, dtype=np.uint8)
+        cv2.ellipse(dk_bgr, (180, 240), (75, 110), 0, 0, 360, (12, 12, 12), -1)
+        for i in range(4):
+            cv2.rectangle(dk_bgr, (145 + i * 16, 260), (148 + i * 16, 280), (252, 252, 252), -1)
+            cv2.rectangle(dk_bgr, (145 + i * 16, 285), (148 + i * 16, 288), (252, 252, 252), -1)
+        for i in range(4):
+            cv2.rectangle(dk_bgr, (160, 155 + i * 24), (178, 173 + i * 24), (252, 252, 252), 2)
+        _, raw_dk = cv2.imencode(".png", dk_bgr)
+        _, det_dk = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_dk.tobytes(), vision_max_dim=480)
+        self.assertTrue(any(d.get("is_dark") for d in det_dk))
+
+
 if __name__ == "__main__":
     unittest.main()

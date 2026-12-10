@@ -136,7 +136,7 @@ def get_batch_ocr_encode_params(n_imgs: int) -> tuple[int, int, int]:
     are decoded only ONCE per request.
     """
     if n_imgs >= 9:
-        return 960, 82, 4096
+        return 1088, 84, 4096
     if n_imgs >= 5:
         return 1024, 84, 4096
     if n_imgs >= 3:

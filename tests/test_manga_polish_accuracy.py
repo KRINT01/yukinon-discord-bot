@@ -609,6 +609,106 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(synced[0][0][0]["translated_text"], "เซย์คุงมาถึงแล้วนะ")
 
 
+    def test_v17_34_kinship_normalizer_extended_overlap_trimmer_and_katakana_codename_unlock(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 34))
+
+        # 1) Universal kinship normalizer strips duplicated `พี่...เน่` / `พี่...นี่` and fixes vowel drift,
+        #    while preserving real character names that legitimately end in `นี่`/`เน่`!
+        self.assertEqual(mt._normalize_thai_kinship_phrase("ทะ...พี่จูนเน่...!!!?", "จุน"), "ทะ...พี่จุน...!!!?")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่จุนเน่เนี่ย...", "จุน"), "พี่จุนเนี่ย...")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("เดิมทีพี่ฉันนี่ก็...", "จุน"), "เดิมทีพี่จุนก็...")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่เรนนี่อยู่ไหน", "เรนนี่"), "พี่เรนนี่อยู่ไหน")
+
+        # 2) Extended adjacent overlap trimmer trims middle-embedded duplicates on the immediately next bubble,
+        #    without self-trimming exact duplicates or shorter substrings!
+        p_in = [
+            (
+                [
+                    {"id": 3, "bubble_id": 3, "source_text": "シルバーは? 魔力源 消失したまま", "translated_text": "แล้วซิลเวอร์ล่ะ? แหล่งพลังเวทยังคงหายไป"},
+                    {"id": 4, "bubble_id": 4, "source_text": "そっ 魔力源 消失したまま \"敵\"も驚き…?", "translated_text": "งั้นเหรอ... แม้แต่ศัตรูยังตกใจ...?"},
+                ],
+                "s",
+            )
+        ]
+        cv_in = [
+            [
+                {"bubble_id": 3, "bbox_norm": [360, 460, 490, 560], "glyph_count": 8, "rect_fill": 0.8, "solidity": 0.92},
+                {"bubble_id": 4, "bbox_norm": [380, 360, 495, 470], "glyph_count": 10, "rect_fill": 0.82, "solidity": 0.92},
+            ]
+        ]
+        deduped = mt._dedupe_hallucinated_page_bubbles(p_in, cv_in, req_id="req-v34-ov")
+        self.assertEqual(deduped[0][0][0]["source_text"], "シルバーは?")
+        self.assertTrue(deduped[0][0][0].get("_suffix_trimmed"))
+        self.assertIn("敵", deduped[0][0][1]["source_text"])
+
+        # 3) Kinship unification inside `_unify_thai_character_names_across_batch` fixes `純姉` -> `พี่จุน`
+        kin_batch = [
+            (
+                [
+                    {"speaker_or_note": "Boy (male)", "source_text": "純(じゅん)姉…", "translated_text": "พี่จุน..."},
+                    {"speaker_or_note": "Boy (male)", "source_text": "じ…純姉っ !!!?", "translated_text": "ทะ...พี่จูนเน่...!!!?"},
+                    {"speaker_or_note": "Boy (male)", "source_text": "でもどうして純姉の変身が", "translated_text": "แต่ทำไมการแปลงร่างของพี่ฉันนี่ถึงคลายลง"},
+                ],
+                "s",
+            )
+        ]
+        synced = mt._unify_thai_character_names_across_batch(kin_batch, "Thai", req_id="req-v34-kin")
+        self.assertEqual(synced[0][0][1]["translated_text"], "ทะ...พี่จุน...!!!?")
+        self.assertIn("พี่จุนถึงคลายลง", synced[0][0][2]["translated_text"])
+
+
+    def test_v17_34_1_precommit_edge_cases_kinship_furi_after_no_vowel_collisions_and_hiragana_overlap_guard(self):
+        # 1) Exact vowel-length normalizer never collides distinct names (`พี่จิน`/`พี่เจน`/`พี่ชิน`),
+        #    never matches inside `รุ่นพี่`/`ลูกพี่`, never strips Thai particles (`นี่`/`นี้`),
+        #    never breaks `พี่ฉันนี่แหละ`/`พี่ฉันนี่เอง` or 1st-person possessive (`allow_pron_corrupt=False`),
+        #    and works before ANY Thai word (`คุณพี่จูนเน่คะ`, `พี่จูนถูกจับ`)!
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่จินอยู่ไหน", "จุน"), "พี่จินอยู่ไหน")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่เจนมาแล้ว", "จุน"), "พี่เจนมาแล้ว")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่ชินเน่...", "จุน"), "พี่ชินเน่...")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่เมย์นี้ไม่ไหวเลย", "เมย์"), "พี่เมย์นี้ไม่ไหวเลย")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่จุนนี่เก่งจังเลยนะ", "จุน"), "พี่จุนนี่เก่งจังเลยนะ")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("รุ่นพี่จุนเน่มาแล้ว", "จุน"), "รุ่นพี่จุนเน่มาแล้ว")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่ฉันนี่แหละที่เป็นคนทำ", "จุน"), "พี่ฉันนี่แหละที่เป็นคนทำ")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่ฉันนี่...?", "จุน", allow_pron_corrupt=False), "พี่ฉันนี่...?")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("คุณพี่จูนเน่คะ", "จุน"), "คุณพี่จุนคะ")
+        self.assertEqual(mt._normalize_thai_kinship_phrase("พี่จูนถูกจับไปแล้ว!", "จุน"), "พี่จุนถูกจับไปแล้ว!")
+
+        # 2) Post-kinship furigana `純姉(じゅんねぇ)` confirms `純`->`จุน` & `じゅん`, while rejecting `義姉(ぎし)`
+        #    and keeping real names ending in `นี่` (`พี่เรนนี่`, `พี่มินนี่`) 100% intact!
+        furi_bubs = [
+            {"source_text": "俺は純姉（じゅんねぇ）の…", "translated_text": "แบบเดียวกับพี่จุนเน่..."},
+            {"source_text": "義姉(ぎし)が来た", "translated_text": "พี่สะใภ้มาแล้ว"},
+            {"source_text": "レニー(れにー)姉どこ？", "translated_text": "พี่เรนนี่อยู่ไหน?"},
+        ]
+        conf, kmap = mt._extract_furigana_confirmed_names_for_thai(furi_bubs, return_kana_readings=True)
+        self.assertEqual(conf.get("純"), "จุน")
+        self.assertEqual(kmap.get("純"), "じゅん")
+        self.assertNotIn("義", conf)
+        self.assertEqual(mt._extract_thai_name_after_phi("พี่เรนนี่อยู่ไหน", expected_kana="れにー"), "เรนนี่")
+        self.assertEqual(mt._extract_thai_name_after_phi("พี่ฉันนี่...?", expected_kana="じゅん"), "")
+
+        # 3) Middle-overlap trimmer does NOT false-trim shared pure-Hiragana grammatical endings
+        p_hira = [
+            (
+                [
+                    {"id": 1, "bubble_id": 1, "source_text": "ずっとそう思っているんだ", "translated_text": "คิดแบบนั้นมาตลอดเลยล่ะ"},
+                    {"id": 2, "bubble_id": 2, "source_text": "やっぱり思っているんだってさ", "translated_text": "ว่าแล้วเชียวว่าคิดแบบนั้น"},
+                ],
+                "s",
+            )
+        ]
+        cv_hira = [
+            [
+                {"bubble_id": 1, "bbox_norm": [100, 500, 220, 620], "glyph_count": 8, "rect_fill": 0.8, "solidity": 0.92},
+                {"bubble_id": 2, "bbox_norm": [120, 350, 240, 470], "glyph_count": 8, "rect_fill": 0.8, "solidity": 0.92},
+            ]
+        ]
+        kept_h = mt._dedupe_hallucinated_page_bubbles(p_hira, cv_hira, req_id="req-v34-1-hira")
+        self.assertEqual(kept_h[0][0][0]["source_text"], "ずっとそう思っているんだ")
+        self.assertFalse(kept_h[0][0][0].get("_suffix_trimmed", False))
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

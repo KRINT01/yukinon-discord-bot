@@ -1283,16 +1283,16 @@ def _extend_airbrush_oval_tail_cv2(
         if halo_reach < 8:
             return 0
         sy1, sy2 = (ry2, ry2 + halo_reach) if direction > 0 else (ry1 - halo_reach, ry1)
-        strip = gray[sy1:sy2, ix1:ix2]
         outer_l = gray[sy1:sy2, max(0, rx1 - 6) : ix1]
         outer_r = gray[sy1:sy2, ix2 : min(w, rx2 + 6)]
         if outer_l.size or outer_r.size:
             outer_vals = np.concatenate([outer_l.ravel(), outer_r.ravel()])
             if float(np.percentile(outer_vals, 25)) >= 225.0:
                 return 0
-        dk_ink = np.where(strip < 135, np.uint8(255), np.uint8(0))
+        full_strip = gray[sy1:sy2, rx1:rx2]
+        dk_ink = np.where(full_strip < 135, np.uint8(255), np.uint8(0))
         ncc, _, st, _ = cv2.connectedComponentsWithStats(dk_ink, connectivity=8)
-        max_g = max(44, int(max(w, h) * 0.048))
+        max_g = max(48, int(max(w, h) * 0.052))
         gly_ranges: list[tuple[int, int]] = []
         for k in range(1, ncc):
             gx = int(st[k, cv2.CC_STAT_LEFT])
@@ -1300,7 +1300,7 @@ def _extend_airbrush_oval_tail_cv2(
             gw = int(st[k, cv2.CC_STAT_WIDTH])
             gh = int(st[k, cv2.CC_STAT_HEIGHT])
             ga = int(st[k, cv2.CC_STAT_AREA])
-            if gx <= 0 or (gx + gw) >= (ix2 - ix1):
+            if gx <= 1 or (gx + gw) >= (bw - 1):
                 continue
             if 2 <= gw <= max_g and 2 <= gh <= max_g and ga >= 6:
                 d_near = gy if direction > 0 else (halo_reach - (gy + gh))
@@ -1337,7 +1337,7 @@ def _extend_airbrush_oval_tail_cv2(
         strip_g = gray[new_y1 + sy_loc : new_y1 + ey_loc, rx1:rx2]
         halo_t = np.where(strip_g >= 165, np.uint8(255), np.uint8(0))
         halo_t = cv2.morphologyEx(halo_t, cv2.MORPH_CLOSE, _CV2_K7)
-        new_mask[sy_loc:ey_loc, :] = _fill_mask_holes_cv2(halo_t)
+        new_mask[sy_loc:ey_loc, :] = _close_rim_bays_cv2(_fill_mask_holes_cv2(halo_t), gentle=True)
     new_mask = cv2.morphologyEx(new_mask, cv2.MORPH_CLOSE, _CV2_K7)
     return rx1, new_y1, rx2, new_y2, new_mask
 
@@ -1698,12 +1698,28 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
             sub_h, sub_w = sub_g.shape[:2]
             non_chroma = _build_true_chroma_art_shield_cv2(sub_bgr, chroma_thresh=30, is_dark=False)
 
-            max_gly_dim = max(92, int(max(width, height) * 0.11)) if is_flash_open else max(44, int(max(width, height) * 0.045))
-            max_gly_area = max(3200, int(max_gly_dim * max_gly_dim * 0.55)) if is_flash_open else max(650, int(max_gly_dim * max_gly_dim * 0.35))
+            max_gly_dim = max(108, int(max(width, height) * 0.12)) if is_flash_open else max(44, int(max(width, height) * 0.045))
+            max_gly_area = max(4200, int(max_gly_dim * max_gly_dim * 0.55)) if is_flash_open else max(650, int(max_gly_dim * max_gly_dim * 0.35))
             dark_all = np.where((sub_g < 240) & (sub_ch < 35), np.uint8(255), np.uint8(0))
-            dn_cc, d_lbls, d_st, _ = cv2.connectedComponentsWithStats(dark_all, connectivity=8)
             glyph_only = np.zeros_like(dark_all)
             dark_art = np.zeros_like(dark_all)
+            if is_flash_open:
+                # v41: Detach thin 1-2px radial flash spokes via MORPH_OPEN(3x3) on < 145 before
+                # testing `touches_outer_rim` so thick shout kanji erase cleanly while spokes stay intact!
+                dark_thick = cv2.morphologyEx(np.where((sub_g < 145) & (sub_ch < 35), np.uint8(255), np.uint8(0)), cv2.MORPH_OPEN, _CV2_K3)
+                dn_t, d_lbl_t, d_st_t, _ = cv2.connectedComponentsWithStats(dark_thick, connectivity=8)
+                for dk in range(1, dn_t):
+                    dgx = int(d_st_t[dk, cv2.CC_STAT_LEFT])
+                    dgy = int(d_st_t[dk, cv2.CC_STAT_TOP])
+                    dgw = int(d_st_t[dk, cv2.CC_STAT_WIDTH])
+                    dgh = int(d_st_t[dk, cv2.CC_STAT_HEIGHT])
+                    dga = int(d_st_t[dk, cv2.CC_STAT_AREA])
+                    touches_t = (dgx <= 1 or dgy <= 1 or (dgx + dgw) >= (sub_w - 1) or (dgy + dgh) >= (sub_h - 1))
+                    if dgw > max_gly_dim or dgh > max_gly_dim or dga > max_gly_area or touches_t:
+                        dark_art[d_lbl_t == dk] = 255
+                    else:
+                        glyph_only[d_lbl_t == dk] = 255
+            dn_cc, d_lbls, d_st, _ = cv2.connectedComponentsWithStats(dark_all, connectivity=8)
             for dk in range(1, dn_cc):
                 dgx = int(d_st[dk, cv2.CC_STAT_LEFT])
                 dgy = int(d_st[dk, cv2.CC_STAT_TOP])
@@ -1719,15 +1735,22 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                     or dga > max_gly_area
                     or (is_flash_open and touches_outer_rim)
                 ):
-                    dark_art[d_lbls == dk] = 255
+                    if is_flash_open:
+                        dark_art[(d_lbls == dk) & (glyph_only == 0)] = 255
+                    else:
+                        dark_art[d_lbls == dk] = 255
                 else:
                     glyph_only[d_lbls == dk] = 255
 
             art_shield = np.where((non_chroma == 0) | (dark_art > 0), np.uint8(255), np.uint8(0))
             if np.any(art_shield):
-                art_shield = cv2.dilate(art_shield, _CV2_K5 if is_flash_open else _CV2_K7, iterations=1)
+                art_shield = cv2.dilate(art_shield, _CV2_K3 if is_flash_open else _CV2_K7, iterations=1)
             erase_u8 = cv2.dilate(glyph_only, _CV2_K5, iterations=1)
-            sub_bgr[(erase_u8 > 0) & (art_shield == 0)] = (255, 255, 255)
+            if is_flash_open:
+                core_gly_dil = cv2.dilate(glyph_only, _CV2_K3, iterations=1)
+                sub_bgr[(erase_u8 > 0) & ((art_shield == 0) | ((core_gly_dil > 0) & (non_chroma > 0)))] = (255, 255, 255)
+            else:
+                sub_bgr[(erase_u8 > 0) & (art_shield == 0)] = (255, 255, 255)
 
             # Trim text placement box away from intruding legs/ribbons/portrait frames (or flash spokes)
             art_in_box = art_shield[y1 - ey1 : y2 - ey1, x1 - ex1 : x2 - ex1]

@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.33"
+MANGA_TRANSLATOR_VERSION = "v17.34"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -694,12 +694,11 @@ def _dedupe_hallucinated_page_bubbles(
 
         if drop_idx:
             total_dropped += len(drop_idx)
-        # v17.33: Deterministic adjacent suffix-overlap trimmer (0 API cost):
-        # When a vision batch accidentally appends adjacent bubble B's Japanese text onto the end
-        # of bubble A (`src_A = X + src_B`, `src_B = src_B` on sequential bubbles), trim the
-        # duplicated `src_B` tail from `src_A` (and trim matching `tr_B` tail from `tr_A` when
-        # present, marking `_suffix_trimmed=True` so Stage 2 can also shorten paraphrased tails)
-        # BEFORE Stage 2 Polish so each bubble keeps strictly its own dialogue!
+        # v17.34: Guarded deterministic adjacent suffix/middle-overlap trimmer (0 API cost):
+        # 1) When bubble A ends with adjacent bubble B's entire text (`A = X + B`), trim `B` from `A`.
+        # 2) When bubble A ends with a >=7-char phrase that also appears inside the IMMEDIATELY NEXT
+        #    bubble B (which has its own distinct text, `len(nk_b) >= len(suf) + 2`), trim that
+        #    duplicated tail from `A` while never self-trimming exact duplicates or shorter substrings!
         def _norm_sfx_key(s_in: str) -> str:
             return re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—'\"「」『』()（）]+", "", s_in or "")
 
@@ -711,41 +710,58 @@ def _dedupe_hallucinated_page_bubbles(
             nk_a = _norm_sfx_key(src_a)
             if len(nk_a) < 9:
                 continue
+            matched_tail_len = 0
+            matched_b_obj = None
             for ii_b in range(max(0, ii_a - 3), min(len(kept_now), ii_a + 4)):
                 if ii_b == ii_a:
                     continue
                 b_b = kept_now[ii_b]
                 src_b = (b_b.get("source_text") or "").strip()
                 nk_b = _norm_sfx_key(src_b)
-                if len(nk_b) < 5 or len(nk_a) <= len(nk_b) + 3 or not nk_a.endswith(nk_b):
+                if len(nk_b) < 5 or nk_a == nk_b or (nk_a in nk_b):
                     continue
-                rem_chars = len(nk_b)
-                cut_pos = len(src_a)
-                for p_ch in range(len(src_a) - 1, -1, -1):
-                    if _norm_sfx_key(src_a[p_ch]):
-                        rem_chars -= 1
-                        if rem_chars == 0:
-                            cut_pos = p_ch
+                if len(nk_a) > len(nk_b) + 3 and nk_a.endswith(nk_b):
+                    matched_tail_len = len(nk_b)
+                    matched_b_obj = b_b
+                    break
+                if ii_b == (ii_a + 1) and len(nk_b) >= 10:
+                    max_suf_l = min(len(nk_a) - 3, len(nk_b) - 2)
+                    for suf_l in range(max_suf_l, 7, -1):
+                        cand_suf = nk_a[-suf_l:]
+                        if cand_suf in nk_b and len(re.findall(r"[\u4E00-\u9FFF\u30A0-\u30FF]", cand_suf)) >= 2:
+                            matched_tail_len = suf_l
+                            matched_b_obj = b_b
                             break
-                new_src_a = src_a[:cut_pos].rstrip(" \t\r\n、。・—―-「『\"'")
-                if len(_norm_sfx_key(new_src_a)) < 3:
-                    continue
-                b_a["source_text"] = new_src_a
-                b_a["_suffix_trimmed"] = True
-                tr_a = (b_a.get("translated_text") or "").strip()
-                tr_b = (b_b.get("translated_text") or "").strip()
-                if tr_a and tr_b and len(tr_b) >= 6 and len(tr_a) > len(tr_b) + 3:
-                    tr_b_core = tr_b.strip(" .!?~\"'()-")
-                    if tr_b_core and tr_a.rstrip(" .!?~\"'()-").endswith(tr_b_core):
-                        idx_cut = tr_a.rfind(tr_b_core)
-                        if idx_cut >= 3:
-                            new_tr_a = tr_a[:idx_cut].rstrip(" ,;:-—\"'")
-                            if len(new_tr_a) >= 2:
-                                b_a["translated_text"] = new_tr_a
-                                if b_a.get("_raw_translated_text"):
-                                    b_a["_raw_translated_text"] = new_tr_a
-                trimmed_suffix_cnt += 1
-                break
+                    if matched_tail_len:
+                        break
+            if not matched_tail_len or matched_b_obj is None:
+                continue
+            rem_chars = matched_tail_len
+            cut_pos = len(src_a)
+            for p_ch in range(len(src_a) - 1, -1, -1):
+                if _norm_sfx_key(src_a[p_ch]):
+                    rem_chars -= 1
+                    if rem_chars == 0:
+                        cut_pos = p_ch
+                        break
+            new_src_a = src_a[:cut_pos].rstrip(" \t\r\n、。・—―-「『\"'")
+            if len(_norm_sfx_key(new_src_a)) < 3:
+                continue
+            b_a["source_text"] = new_src_a
+            b_a["_suffix_trimmed"] = True
+            tr_a = (b_a.get("translated_text") or "").strip()
+            tr_b = (matched_b_obj.get("translated_text") or "").strip()
+            if tr_a and tr_b and len(tr_b) >= 6 and len(tr_a) > len(tr_b) + 3:
+                tr_b_core = tr_b.strip(" .!?~\"'()-")
+                if tr_b_core and tr_a.rstrip(" .!?~\"'()-").endswith(tr_b_core):
+                    idx_cut = tr_a.rfind(tr_b_core)
+                    if idx_cut >= 3:
+                        new_tr_a = tr_a[:idx_cut].rstrip(" ,;:-—\"'")
+                        if len(new_tr_a) >= 2:
+                            b_a["translated_text"] = new_tr_a
+                            if b_a.get("_raw_translated_text"):
+                                b_a["_raw_translated_text"] = new_tr_a
+            trimmed_suffix_cnt += 1
         if trimmed_suffix_cnt:
             api_log(f"MangaDedupe [req={req_id}] -> trimmed {trimmed_suffix_cnt} adjacent suffix-overlap duplicate(s)")
         bubbles = kept_now
@@ -857,11 +873,21 @@ async def _recover_omitted_pages_async(
             and float(c.get("rect_fill") or 0.0) >= 0.90
             and int(c["bubble_id"]) not in acc_bids
         ]
+        missing_dense_badges = [
+            int(c["bubble_id"])
+            for c in page_cv
+            if (not c.get("is_dark"))
+            and (not c.get("is_halo_whisper"))
+            and (not c.get("is_ui_banner"))
+            and (not c.get("is_pastel_label"))
+            and int(c.get("glyph_count") or 0) >= 12
+            and int(c["bubble_id"]) not in acc_bids
+        ]
         severe_drop = (len(page_cv) >= 2 and len(bubbles) < max(2, int(len(page_cv) * 0.55)))
         is_shifted, shift_missing = _detect_sequential_badge_shift(bubbles, page_cv, acc_bids)
-        if is_shifted or missing_rect_boxes or severe_drop:
+        if is_shifted or missing_rect_boxes or missing_dense_badges or severe_drop:
             missing_all = shift_missing or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
-            reason_tag = "sequential_shift" if is_shifted else ("missing_rect" if missing_rect_boxes else "severe_drop")
+            reason_tag = "sequential_shift" if is_shifted else ("missing_rect" if missing_rect_boxes else ("missing_dense_badge" if missing_dense_badges else "severe_drop"))
             partial_suspects.append((p_idx, missing_all, reason_tag))
 
     targets = zero_suspects + partial_suspects[:max_pages_to_recover]
@@ -1173,6 +1199,125 @@ def _extract_speaker_romaji_names(flat_bubbles: list[dict]) -> set[str]:
                 names.add(tok)
     return names
 
+
+
+_JP_KINSHIP_NON_NAME_KANJI = frozenset({
+    "義", "従", "父", "師", "実", "長", "次", "大", "小", "御",
+    "義理", "実の", "兄", "姉", "妹", "弟", "先", "後", "美", "女", "男", "お",
+})
+_JP_KINSHIP_NAME_RE = re.compile(
+    r"([\u4E00-\u9FFF]{1,4}|[\u30A1-\u30FA\u30FC]{2,8}|[\u3041-\u3096]{2,6})(?:\s*[（(]([\u3041-\u3096\u30A1-\u30FAー]{1,10})[）)])?(姉さん|姉ちゃん|姉|兄さん|兄ちゃん|兄)(?![妹弟])"
+)
+_JP_KINSHIP_FURI_AFTER_RE = re.compile(
+    r"([\u4E00-\u9FFF]{1,4})(姉さん|姉ちゃん|姉|兄さん|兄ちゃん|兄)(?![妹弟])\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,12})\s*[）)]"
+)
+_JP_KINSHIP_KANA_TAIL_RE = re.compile(
+    r"(?:ねえさん|ねぇさん|ねえちゃん|ねぇちゃん|にいさん|にぃさん|にいちゃん|にぃちゃん|ねえ|ねぇ|にい|にぃ)$"
+)
+_JP_FIRST_PERSON_POSS_RE = re.compile(r"(?:俺|私|僕|あたし|アタシ|わたし|おれ|ぼく|うち)の")
+_TH_PHI_STOPWORDS = (
+    "สาว", "ชาย", "น้อง", "ฉัน", "ชั้น", "เขย", "สะใภ้", "เลี้ยง", "เขา", "แก",
+)
+_TH_STANDALONE_PHI_RE = re.compile(r"(?<!รุ่น)(?<!ลูก)พี่\s*([\u0E00-\u0E5B]{2,18})")
+_THAI_VOWEL_LEN_CLASS_MAP = {
+    ch: f"[{''.join(grp)}]"
+    for grp in (
+        ("\u0E38", "\u0E39"),
+        ("\u0E34", "\u0E35"),
+        ("\u0E36", "\u0E37"),
+        ("\u0E30", "\u0E31", "\u0E32"),
+    )
+    for ch in grp
+}
+
+
+def _extract_thai_name_after_phi(tr_text: str, expected_kana: str = "") -> str:
+    """
+    Extracts a Thai character name following standalone `พี่` (never `รุ่นพี่`/`ลูกพี่`).
+    When `expected_kana` is supplied (furigana-confirmed kinship), validates strictly against
+    the kana's phonetic consonant skeletons (including geminate Thai spellings) so common nouns
+    (`พี่สาว`, `พี่เขย`, `พี่ฉันนี่`) are rejected while real names ending in `นี่` stay intact!
+    """
+    if not tr_text or "พี่" not in tr_text:
+        return ""
+    k_skels: set[str] = set()
+    if expected_kana:
+        base_skels = _kana_to_phon_skels(expected_kana)
+        k_skels |= base_skels
+        for bsk in base_skels:
+            if len(bsk) >= 2:
+                for gi in range(len(bsk)):
+                    k_skels.add(bsk[:gi] + bsk[gi] + bsk[gi:])
+    kana_ends_ne = bool(expected_kana and expected_kana.endswith(("ね", "ネ")))
+    for m in _TH_STANDALONE_PHI_RE.finditer(tr_text):
+        run = m.group(1)
+        if any(run.startswith(sw) for sw in _TH_PHI_STOPWORDS):
+            continue
+        if k_skels:
+            best = ""
+            r_len = len(run)
+            for end_i in range(2, min(r_len, 14) + 1):
+                if end_i < r_len and ("\u0E30" <= run[end_i] <= "\u0E3A" or "\u0E47" <= run[end_i] <= "\u0E4E"):
+                    continue
+                if run[end_i - 1] in _THAI_LEAD_VOWEL_SET:
+                    continue
+                if end_i < r_len and run[end_i] == "\u0E4C":
+                    continue
+                cand = run[:end_i]
+                if any(cand.startswith(sw) for sw in _TH_PHI_STOPWORDS):
+                    continue
+                if (not kana_ends_ne) and cand.endswith(("เน่", "เนะ")):
+                    continue
+                if _thai_span_to_phon_skel(cand) in k_skels and len(cand) > len(best):
+                    best = cand
+            if best:
+                return best
+        else:
+            cand = run
+            for _sfx in ("เน่", "เนะ"):
+                idx_s = cand.find(_sfx)
+                if idx_s >= 2:
+                    cand = cand[:idx_s]
+                    break
+            if 2 <= len(cand) <= 12 and not any(cand.startswith(sw) for sw in _TH_PHI_STOPWORDS) and THAI_CHAR_REGEX.search(cand):
+                return cand
+    return ""
+
+
+def _normalize_thai_kinship_phrase(
+    tr_text: str,
+    canon_th: str,
+    allow_pron_corrupt: bool = True,
+) -> str:
+    """
+    Exact vowel-length-variant Thai kinship normalizer for `<Name>姉` / `<Name>兄`:
+    - Builds a tight vowel-length regex from `canon_th` (zero cross-vowel collisions with other
+      characters, zero hardcoded Thai verb lists, never matches inside `รุ่นพี่`/`ลูกพี่`).
+    - Strips ONLY duplicated Japanese kinship suffixes `เน่`/`เนะ` (unless `canon_th` itself ends
+      in them), preserving Thai emphasis particles (`นี่`/`นี้`/`เนี่ย`) intact.
+    - Optionally repairs 1st-person pronoun drift (`พี่ฉันนี่` -> `พี่<canon_th>`) strictly when
+      `allow_pron_corrupt=True` (no 1st-person possessive in source) and not before `แหละ`/`เอง`.
+    """
+    if not tr_text or not canon_th or "พี่" not in tr_text or not THAI_CHAR_REGEX.search(canon_th):
+        return tr_text
+    var_pat = "".join(_THAI_VOWEL_LEN_CLASS_MAP.get(ch, re.escape(ch)) for ch in canon_th)
+    strip_dup_pat = "(?:เน่|เนะ)?" if not canon_th.endswith(("เน่", "เนะ")) else ""
+    pat_name = re.compile(
+        rf"(?<!รุ่น)(?<!ลูก)(พี่\s*)({var_pat})({strip_dup_pat})(?![\u0E30-\u0E3A\u0E47-\u0E4E])"
+    )
+    out = pat_name.sub(
+        lambda m: f"{(m.group(1) or 'พี่').strip()}{canon_th}",
+        tr_text,
+    )
+    if allow_pron_corrupt:
+        pat_pron = re.compile(
+            r"(?<!รุ่น)(?<!ลูก)(พี่\s*)(?:ฉัน|ชั้น)(?:เน่|เนะ|นี่)(?![\u0E30-\u0E3A\u0E47-\u0E4E]|แหละ|เอง)"
+        )
+        out = pat_pron.sub(
+            lambda m: f"{(m.group(1) or 'พี่').strip()}{canon_th}",
+            out,
+        )
+    return out
 
 def _extract_thai_name_before_honorific(tr_text: str, th_hon: str) -> str:
     """Extracts a clean Thai character name immediately preceding `th_hon`."""
@@ -1549,6 +1694,26 @@ def _extract_furigana_confirmed_names_for_thai(
             if th_nm:
                 confirmed[kanji_stem] = th_nm
                 kana_map[kanji_stem] = furi
+        for k_stem, k_furi, _k_sfx in _JP_KINSHIP_NAME_RE.findall(src_t):
+            if not k_furi or k_stem in _JP_GENERIC_HONORIFIC_STEMS or k_stem in _JP_NON_PERSON_STEMS or k_stem in _JP_KINSHIP_NON_NAME_KANJI:
+                continue
+            th_nm = _extract_thai_name_after_phi(tr_t, expected_kana=k_furi)
+            if th_nm:
+                confirmed[k_stem] = th_nm
+                kana_map[k_stem] = k_furi
+        for k_stem, _k_sfx, k_furi in _JP_KINSHIP_FURI_AFTER_RE.findall(src_t):
+            if k_stem in _JP_GENERIC_HONORIFIC_STEMS or k_stem in _JP_NON_PERSON_STEMS or k_stem in _JP_KINSHIP_NON_NAME_KANJI:
+                continue
+            m_ktail = _JP_KINSHIP_KANA_TAIL_RE.search(k_furi)
+            if not m_ktail:
+                continue
+            stem_kana = k_furi[: m_ktail.start()]
+            if len(stem_kana) < 2:
+                continue
+            th_nm = _extract_thai_name_after_phi(tr_t, expected_kana=stem_kana)
+            if th_nm:
+                confirmed[k_stem] = th_nm
+                kana_map[k_stem] = stem_kana
         for kanji_stem, furi, jp_hon in _JP_KANJI_SPACE_FURI_HON_RE.findall(src_t):
             if kanji_stem in _JP_GENERIC_HONORIFIC_STEMS or kanji_stem in _JP_NON_PERSON_STEMS:
                 continue
@@ -1829,6 +1994,20 @@ def _unify_thai_character_names_across_batch(
                         if len(fixed_samples) < 4:
                             fixed_samples.append(f"{th_found}{th_hon}->{canon_th}{th_hon}")
 
+        # 2a-kin. Normalize duplicated Thai kinship suffixes (`พี่<name>เน่`/`พี่<name>นี่`) & vowel drift
+        _allow_kin_pron = not bool(_JP_FIRST_PERSON_POSS_RE.search(src_t))
+        for jp_stem, _kf, _ks in _JP_KINSHIP_NAME_RE.findall(src_t):
+            if jp_stem in _JP_GENERIC_HONORIFIC_STEMS or jp_stem in _JP_NON_PERSON_STEMS or jp_stem in _JP_KINSHIP_NON_NAME_KANJI:
+                continue
+            canon_th = canonical_jp_to_th.get(jp_stem)
+            if not canon_th:
+                continue
+            upd_kin = _normalize_thai_kinship_phrase(new_tr, canon_th, allow_pron_corrupt=_allow_kin_pron)
+            if upd_kin != new_tr:
+                if len(fixed_samples) < 4:
+                    fixed_samples.append(f"kin:{jp_stem}->พี่{canon_th}")
+                new_tr = upd_kin
+
         # 2b. Fix bare Romaji character names (without honorific) when mapped and absent from `src_t`
         for rom_name, canon_th in romaji_to_th.items():
             if rom_name.lower() in src_t.lower():
@@ -1971,14 +2150,14 @@ async def _polish_single_chunk_gemma_async(
     if target_lang_name.lower() == "thai":
         lang_guidance = (
             "- แปลและเกลาทุกช่องให้เป็นภาษาไทยธรรมชาติ ลื่นไหล สะกดถูกต้อง 100% (ไม่มีคำสะกดผิด ไม่มีสระ/วรรณยุกต์สลับตำแหน่ง และห้ามตัดพยางค์สำคัญของคำไทยขาด)\n"
-            "- ยึดเสียงอ่านฟูริคานะของชื่อตัวละครจาก `draft` เป็นหลัก (`<คันจิ>(<ฟูริคานะ>)` -> `<ชื่อภาษาไทยตามเสียงฟูริคานะ>`) ห้ามแปลความหมายคันจิของชื่อตัวละครเป็นคำสามัญหรือคำภาษาอังกฤษเด็ดขาด\n"
+            "- ยึดเสียงอ่านฟูริคานะเฉพาะกับ **ชื่อตัวละคร/ชื่อเฉพาะ** เท่านั้น (`<ชื่อคันจิ>(<ฟูริคานะ>)` -> `<ชื่อภาษาไทยตามเสียงฟูริคานะ>`) ห้ามแปลความหมายคันจิของชื่อตัวละครเป็นคำสามัญ แต่สำหรับ **คำนามสามัญหรือคำศัพท์ทั่วไป** ที่มีฟูริคานะกำกับ ให้แปลความหมายเป็นภาษาไทยตามปกติ ห้ามทับศัพท์เสียงอ่านภาษาญี่ปุ่นเด็ดขาด\n"
             "- เฉพาะกรณีที่เสียงคานะใน `src` เป็นการพูดติดอ่าง 1-3 พยางค์แรกที่ตรงกับเสียงขึ้นต้น `(ฟูริคานะ)` ของชื่อตัวละครหรือโค้ดเนมที่มีอยู่จริงในรายชื่อตัวละครของตอนนี้เท่านั้น ให้แปลเป็นเสียงเรียกชื่อย่อของตัวละคร/โค้ดเนมนั้นตามบริบท (หากเสียงคานะใน `src` ไม่ตรงกับเสียงขึ้นต้นของชื่อใดในรายชื่อ ห้ามเปลี่ยนเสียงอุทาน/ตกใจนั้นเป็นชื่อตัวละครเด็ดขาด ให้แปลตามความหมายปกติ)\n"
             "- คำเรียกญาติ/พี่ภาษาญี่ปุ่น (`<ชื่อ>姉` / `<ชื่อ>兄`) ในภาษาไทยต้องวางคำว่า `พี่` ไว้หน้าชื่อเสมอ (`พี่<ชื่อ>` — ห้ามเขียน `<ชื่อ>พี่` และห้ามเขียนซ้ำซ้อนทั้ง `พี่` และ `เน่/เนะ/นี` ในคำเดียวกัน)\n"
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
             "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นแท้ (ทั้งคันจิ ฮิรางานะ และชื่อญี่ปุ่นที่เขียนด้วยคาตาคานะที่ไม่ใช่คำภาษาอังกฤษ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุเป็นภาษาอังกฤษ เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ` และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
-            "  2) สำหรับโค้ดเนม/ชื่อฮีโร่/ชื่อสาวน้อยเวทมนตร์/ชื่อตัวร้าย/ชื่อระบบ/ชื่อร่าง/ชื่ออาวุธ/ชื่อสกิลที่มาจากคำคาตาคานะภาษาอังกฤษแท้ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษที่ถูกต้องและสม่ำเสมอเหมือนกันทุกช่อง ทุกแบนเนอร์ และทุกหน้า (หาก `draft` ทับศัพท์คำคาตาคานะภาษาอังกฤษเหล่านี้เป็นไทยเพี้ยนๆ ให้แก้เป็นคำภาษาอังกฤษที่ถูกต้องได้ทันที!) แต่ห้ามถอดเสียงคำภาษาญี่ปุ่นแท้ คำประสมคันจิ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
+            "  2) สำหรับโค้ดเนม/ฉายา/ชื่อระบบ/ชื่อร่าง/ชื่ออาวุธ/ชื่อสกิลที่มาจากคำคาตาคานะภาษาอังกฤษแท้ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษที่ถูกต้องและสม่ำเสมอเหมือนกันทุกช่อง ทุกแบนเนอร์ และทุกหน้า (หาก `draft` ทับศัพท์คำคาตาคานะภาษาอังกฤษเหล่านี้เป็นไทยเพี้ยนๆ ให้แก้เป็นคำภาษาอังกฤษที่ถูกต้องได้ทันที!) แต่ห้ามถอดเสียงคำภาษาญี่ปุ่นแท้ คำประสมคันจิ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- รักษาความหมายของการกระทำทางกายภาพและน้ำเสียง/มาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ คงน้ำเสียงคำสั่ง/วิงวอน/ลุ้น (เช่น `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดทอนเป็นประโยคบอกเล่าธรรมดา และห้ามเติมคำเกินหรือหมายเหตุไวยากรณ์ต่อท้ายประโยคเด็ดขาด\n"
@@ -2005,7 +2184,7 @@ async def _polish_single_chunk_gemma_async(
         f"You are a careful Manga Copy-Editor ({target_lang_name}).\n"
         "Lightly proofread EVERY bubble `i` (`src` = Original comic OCR, `draft` = vision-grounded translation) and EVERY page `sum` in the JSON input, "
         f"preserving Stage 1's meaning, character names, surnames, and sentence completeness while fixing typos, grammar, or wrong gender particles into natural {target_lang_name}. "
-        "CRITICAL: NEVER delete a character/hero name from a sentence, NEVER replace a character's surname with their given name, NEVER cut a sentence short, and if `src` prints ruby furigana `<Kanji>(<furigana>)`, ALWAYS use that furigana reading!\n"
+        "CRITICAL: NEVER delete a character/hero name from a sentence, NEVER replace a character's surname with their given name, NEVER cut a sentence short, if `src` prints ruby furigana `<Kanji>(<furigana>)` on a PROPER NAME, use that furigana reading (NEVER transliterate common nouns with furigana!), and preserve Japanese past tense (`〜た`/`〜てしまった`/`〜じまった`) across page-turn continuations!\n"
         f"RULES:\n{lang_guidance}\n"
         "- Keep lines concise enough to fit cleanly inside manga speech bubbles and compact UI banners.\n"
         "- Return ONLY valid JSON with this exact compact flat-string schema (include EVERY bubble index `i` and page number `p` present in INPUT; values MUST be plain strings, NEVER nested objects):\n"
@@ -2277,6 +2456,8 @@ async def _polish_manga_translations_gemma_async(
     # chunks (even on different fallback models) keep every name in consistent Thai script!
     furi_override_notes: list[str] = []
     wrong_furi_guesses: list[str] = []
+    kata_advisory_pairs: list[str] = []
+    stammer_hint_notes: list[str] = []
     if target_lang_name.lower() == "thai":
         combined_pol_gloss = dict(external_glossary or {})
         pol_kana_map = dict(external_kana_readings or {})
@@ -2292,16 +2473,46 @@ async def _polish_manga_translations_gemma_async(
         for _ks, _fr, _wrong_th in _detect_furigana_contradictions_for_thai(flat_bubbles, combined_pol_gloss):
             furi_override_notes.append(f"{_ks}({_fr}): MUST transcribe strictly from {_fr}, NEVER {_wrong_th}")
             wrong_furi_guesses.append(_wrong_th)
+        kata_advisory_pairs: list[str] = []
         for jp_s, val_n in combined_pol_gloss.items():
             nk = jp_s.lower()
             if re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", val_n):
                 if nk not in seen_terms and len(term_pairs) < 14:
                     seen_terms.add(nk)
                     term_pairs.append(f"{jp_s}={val_n}")
+            elif _JP_KATA_PROPER_RE.fullmatch(jp_s):
+                # v17.34: Never force pure-Katakana Thai drafts into 'ALWAYS write in Thai script';
+                # keep advisory so Stage 2 converts English-origin Katakana codenames to clean English!
+                if nk not in seen_terms and len(kata_advisory_pairs) < 8:
+                    seen_terms.add(nk)
+                    kata_advisory_pairs.append(f"{jp_s} (draft={val_n})")
             elif nk not in seen_names and len(name_pairs) < 16:
                 seen_names.add(nk)
                 pair_s = f"{jp_s}({pol_kana_map[jp_s]})={val_n}" if jp_s in pol_kana_map else f"{jp_s}={val_n}"
                 name_pairs.append(pair_s)
+        # v17.34: Dynamic runtime kana-stammer matcher (0 hardcoded names/examples):
+        # When a bubble starts with a 2-3 hiragana stammer (`<kana>…`) that is a strict prefix of
+        # a confirmed character reading in `pol_kana_map`, emit a runtime-only continuity hint so
+        # Stage 2 resolves truncated name calls instead of falling back to literal dictionary words!
+        _stammer_pref_re = re.compile(r"^[—―\-…\.\s]*([\u3041-\u3096]{2,3})[…\.]+")
+        stammer_hint_notes: list[str] = []
+        seen_stammers: set[tuple[str, str]] = set()
+        for _b_st in flat_bubbles:
+            _m_st = _stammer_pref_re.match((_b_st.get("source_text") or "").strip())
+            if not _m_st:
+                continue
+            _pref = _m_st.group(1)
+            for _ks_st, _kr_st in pol_kana_map.items():
+                if (
+                    _ks_st in combined_pol_gloss
+                    and len(_kr_st) > len(_pref)
+                    and _kr_st.startswith(_pref)
+                    and (_pref, _ks_st) not in seen_stammers
+                ):
+                    seen_stammers.add((_pref, _ks_st))
+                    stammer_hint_notes.append(
+                        f"'{_pref}...' matches opening moras of {_ks_st}({_kr_st})={combined_pol_gloss[_ks_st]}"
+                    )
 
     extra_notes: list[str] = []
     if furi_override_notes:
@@ -2315,6 +2526,10 @@ async def _polish_manga_translations_gemma_async(
         extra_notes.append(name_note_prefix + ", ".join(name_pairs))
     if term_pairs:
         extra_notes.append("Consistent Katakana->English terms: " + ", ".join(term_pairs))
+    if kata_advisory_pairs:
+        extra_notes.append("Katakana codenames/names (render English-origin codenames/aliases/system terms in clean English; keep non-English names in consistent Thai): " + ", ".join(kata_advisory_pairs))
+    if stammer_hint_notes:
+        extra_notes.append("Truncated kana stammer match: " + "; ".join(stammer_hint_notes[:4]))
     overview_base = " | ".join(overview_lines)[:400]
     for _wg in wrong_furi_guesses:
         if _wg and _wg in overview_base:
@@ -2996,7 +3211,7 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
         "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
         "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-        "    * ENGLISH-ORIGIN KATAKANA CODENAMES, HERO/VILLAIN NAMES & TECHNICAL TERMS -> CLEAN ENGLISH: Whenever a Katakana word/phrase is an English-origin hero/magical-girl/villain codename, title, or system/form/weapon/skill term (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render it as its clean, accurate English word consistently across EVERY bubble, banner, and page — NEVER garble multi-word English Katakana codenames into awkward Thai approximations! For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English loanword, translate the Kanji part into Thai and keep ONLY that English loanword in English.\n"
+        "    * ENGLISH-ORIGIN KATAKANA CODENAMES, ALIASES & TECHNICAL TERMS -> CLEAN ENGLISH: Whenever a Katakana word/phrase is an English-origin codename, alias, title, or system/form/weapon/skill term (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render it as its clean, accurate English word consistently across EVERY bubble, banner, and page — NEVER garble multi-word English Katakana codenames into awkward Thai approximations! For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English loanword, translate the Kanji part into Thai and keep ONLY that English loanword in English.\n"
         "    * NATIVE JAPANESE / NON-ENGLISH CHARACTER & PET NAMES IN KATAKANA -> CONSISTENT THAI: If a Katakana name is a native Japanese or non-English personal/pet name (NOT an English word), render it in CONSISTENT Thai phonetic spelling across EVERY bubble and page — NEVER romanize native Japanese names/words into Romaji inside Thai and NEVER turn a character's name into an unrelated common noun!\n"
         "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
         "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` for detail zooms OR dialogue reacting to a visible physical pose/action (e.g. `Detail: chest/bust close-up`, `Friend (male, watching character bend down)`) so downstream proofreading preserves the exact visual meaning and grammatical mood!\n"
@@ -3294,7 +3509,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER invent, guess, or borrow a character name from unrelated series or prompt examples! Only use a proper character name if it is explicitly written on the page (e.g. a nameplate/introduction box or spoken dialogue) or provided in Series / Post Context; otherwise label the speaker by visual role + gender (e.g. `Girl (female)`, `Boy (male)`, `Villain (male)`, `Talking Pig (male)`). Also note that a standalone nameplate box (e.g. a small vertical box next to a character showing their name + furigana) introduces THAT character — translate the nameplate as its own entry rather than attributing another character's speech bubble to it!
   - For generic/unnamed roles (e.g. Clerk, Store Owner, Student, Guard, Customer), ALWAYS tag their visually observed gender in `speaker_or_note` — e.g. `Clerk (female)`, `Store Owner (male)`, `Student (female)` — so downstream text proofreading NEVER flips their gender particle!
   - Spoken exclamations, mumbles, and whispers (`まずっ`, `くっ`, `あっ`, `ハァ…`, `ありゃ`) are DIALOGUE — attribute them to the speaking character (NEVER label spoken words as `SFX`).
-  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. When translating to Thai, ALWAYS write native Japanese character names (Kanji, Hiragana, and non-English Katakana) in Thai phonetic script inside `translated_text` (NEVER write native Japanese names in Romaji inside Thai dialogue, even if `speaker_or_note` uses Romaji!; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ), while English-origin Katakana hero/villain codenames & system terms stay in clean English; place Thai kinship prefixes BEFORE the name (`<Name>姉`/`<Name>兄` -> `พี่<Name>`, NEVER `<Name>พี่` and NEVER duplicating both `พี่` and `เน่/เนะ`).
+  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. When translating to Thai, ALWAYS write native Japanese character names (Kanji, Hiragana, and non-English Katakana) in Thai phonetic script inside `translated_text` (NEVER write native Japanese names in Romaji inside Thai dialogue, even if `speaker_or_note` uses Romaji!; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ), while English-origin Katakana codenames and aliases & system terms stay in clean English; place Thai kinship prefixes BEFORE the name (`<Name>姉`/`<Name>兄` -> `พี่<Name>`, NEVER `<Name>พี่`, NEVER duplicating both `พี่` and `เน่/เนะ`, and NEVER fusing `姉`/`兄` into `speaker_or_note` as part of the name!); preserve Japanese past tense (`〜た`/`〜てしまった`/`〜じまった`) strictly across page-turn flashback continuations.
   - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female clerks, subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
   - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
@@ -3680,7 +3895,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
-  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics (when translating to Thai, ALWAYS write native Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji even if `speaker_or_note` uses Romaji, while keeping English-origin Katakana hero/villain codenames in clean English; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
+  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics (when translating to Thai, ALWAYS write native Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji even if `speaker_or_note` uses Romaji, while keeping English-origin Katakana codenames and aliases in clean English; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{
