@@ -1847,7 +1847,7 @@ async def evaluate_camera_once_async(
         return {"cam": cam, "status": "backoff", "should_alert": False}
 
     try:
-        jpeg_bytes, snap_meta = await fetch_camera_snapshot_async(cid, high_quality=True)
+        jpeg_bytes, snap_meta = await fetch_camera_snapshot_async(cid, high_quality=True, quiet_api_log=(not force_vision))
         _camera_consec_errors[cid] = 0
         _daily_stats["snapshots_ok"] += 1
     except Exception as e:

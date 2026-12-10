@@ -365,6 +365,7 @@ voice_scribe_sessions: dict[int, dict] = {}
 DEBUG_DEFAULT_TTL_MINUTES = 60
 DEBUG_VALID_LEVELS = ("summary", "verbose")
 DEBUG_VALID_FILTERS = ("all", "web", "ocr", "route", "llm", "ui", "manga", "protect")
+DEBUG_CONCRETE_FILTERS = tuple(c for c in DEBUG_VALID_FILTERS if c != "all")
 DEBUG_MAX_TRACES_PER_CHANNEL = 5
 DEBUG_MAX_EVENTS_PER_TRACE = 96
 
@@ -378,6 +379,8 @@ _debug_runtime_cfg: dict = {
     "enabled": False,
     "level": "summary",
     "filter": "all",
+    "filter_include": None,   # None = all categories; otherwise set[str] of included categories
+    "filter_exclude": set(),  # set[str] of excluded concrete categories
     "expires_at": 0.0,  # 0.0 = no auto-off timer when enabled
     "enabled_at": 0.0,
 }
@@ -430,14 +433,101 @@ def _refresh_debug_expiry() -> None:
             api_log("DebugMode -> auto-disabled (TTL expired)")
 
 
+def _parse_debug_filter_spec(
+    raw_spec: str,
+    current_include: set[str] | None = None,
+    current_exclude: set[str] | None = None,
+) -> tuple[set[str] | None, set[str], str]:
+    """Parses single, multi-category, exclusion (`all -protect`, `-protect`), or incremental (`+ocr`, `-ui`) debug filter expressions."""
+    raw_tokens = [t.strip().lower() for t in re.split(r"[\s,]+", str(raw_spec or "").strip()) if t.strip()]
+    if not raw_tokens:
+        raise ValueError("invalid_filter:empty")
+    parsed: list[tuple[str, str]] = []
+    for tok in raw_tokens:
+        if tok[0] == "+":
+            op, name = "+", tok[1:].strip()
+        elif tok[0] in ("-", "!", "~"):
+            op, name = "-", tok[1:].strip()
+        else:
+            op, name = "", tok
+        if name not in DEBUG_VALID_FILTERS or (op == "-" and name == "all"):
+            raise ValueError(f"invalid_filter:{tok}")
+        parsed.append((op, name))
+
+    has_plain = any(op == "" for op, _ in parsed)
+    has_plus_all = any(op == "+" and nm == "all" for op, nm in parsed)
+    if has_plain or has_plus_all:
+        inc: set[str] | None = None if any(nm == "all" for _, nm in parsed) else set()
+        exc: set[str] = set()
+        for op, nm in parsed:
+            if nm == "all":
+                inc = None
+                exc.clear()
+            elif op == "-":
+                if inc is None:
+                    exc.add(nm)
+                else:
+                    inc.discard(nm)
+            else:
+                if inc is None:
+                    exc.discard(nm)
+                else:
+                    inc.add(nm)
+    else:
+        inc = None if current_include is None else set(current_include)
+        exc = set(current_exclude or ())
+        if inc is not None and all(op == "-" for op, _ in parsed) and all(nm not in inc for _, nm in parsed):
+            inc = None
+            exc = {nm for _, nm in parsed}
+        else:
+            for op, nm in parsed:
+                if op == "+":
+                    if inc is None:
+                        exc.discard(nm)
+                    else:
+                        inc.add(nm)
+                else:
+                    if inc is None:
+                        exc.add(nm)
+                    else:
+                        inc.discard(nm)
+                        if not inc:
+                            inc = None
+                            exc = {nm}
+
+    if inc is not None:
+        inc -= exc
+        if not inc:
+            raise ValueError("invalid_filter:empty")
+        if inc == set(DEBUG_CONCRETE_FILTERS):
+            inc = None
+            exc = set()
+        else:
+            exc = set()
+    elif len(exc) >= len(DEBUG_CONCRETE_FILTERS):
+        raise ValueError("invalid_filter:empty")
+
+    if inc is None and not exc:
+        disp = "all"
+    elif inc is None:
+        disp = "all," + ",".join(f"-{c}" for c in sorted(exc))
+    else:
+        disp = ",".join(sorted(inc))
+    return inc, exc, disp
+
+
 def is_debug_enabled(category: str = "all") -> bool:
     _refresh_debug_expiry()
     if not _debug_runtime_cfg["enabled"]:
         return False
-    flt = _debug_runtime_cfg.get("filter", "all")
-    if flt == "all" or category in ("all", "turn"):
+    cat = str(category or "").strip().lower()
+    if cat in ("all", "turn"):
         return True
-    return str(category or "").strip().lower() == flt
+    inc = _debug_runtime_cfg.get("filter_include")
+    exc = _debug_runtime_cfg.get("filter_exclude") or set()
+    if inc is None:
+        return cat not in exc
+    return (cat in inc) and (cat not in exc)
 
 
 def is_debug_verbose(category: str = "all") -> bool:
@@ -468,10 +558,14 @@ def set_debug_mode(
             raise ValueError(f"invalid_level:{level}")
         _debug_runtime_cfg["level"] = lv
     if cat_filter is not None:
-        cf = str(cat_filter).strip().lower()
-        if cf not in DEBUG_VALID_FILTERS:
-            raise ValueError(f"invalid_filter:{cat_filter}")
-        _debug_runtime_cfg["filter"] = cf
+        inc, exc, disp = _parse_debug_filter_spec(
+            cat_filter,
+            current_include=_debug_runtime_cfg.get("filter_include"),
+            current_exclude=_debug_runtime_cfg.get("filter_exclude"),
+        )
+        _debug_runtime_cfg["filter_include"] = inc
+        _debug_runtime_cfg["filter_exclude"] = exc
+        _debug_runtime_cfg["filter"] = disp
     if enabled is not None:
         _debug_runtime_cfg["enabled"] = bool(enabled)
         if enabled:
@@ -598,7 +692,7 @@ _DEBUG_HELP_TEXT = (
     "- `!debug [นาที]` หรือ `!debug on [นาที]` — เปิดแบบระบุเวลาปิดอัตโนมัติ (`0` = เปิดค้างจนกว่าจะปิดเอง)\n"
     "- `!debug off` — ปิด Live logs ทันที\n"
     "- `!debug level <summary|verbose>` — ปรับความละเอียด (`summary` ~260 ตัวอักษร / `verbose` ~3000 ตัวอักษร + detail เต็ม)\n"
-    "- `!debug filter <all|web|ocr|route|llm|ui|manga|protect>` — กรองดูเฉพาะหมวดที่สนใจ\n"
+    "- `!debug filter <หมวด... | all -หมวด | +หมวด | -หมวด>` — กรองหลายหมวดหรือยกเว้นได้ เช่น `!debug filter all -protect`, `!debug filter ocr manga llm`\n"
     "- `!debug status` — ดูสถานะปัจจุบัน\n"
     "- `!debug last [summary|full|1-5]` — ดู trace ย้อนหลังของรอบล่าสุดในห้องนี้ (ยึดตาม level ปัจจุบัน และบันทึกย้อนหลัง 5 รอบเสมอ)"
 )
@@ -679,13 +773,13 @@ def handle_debug_command_args(raw_args: str, channel_id: int | None) -> tuple[st
     if cmd in ("filter", "flt", "cat"):
         if not rest:
             return (
-                f"ระบุตัวกรองที่ต้องการด้วยนะคะ (`{'|'.join(DEBUG_VALID_FILTERS)}` — ตอนนี้คือ `{st_before['filter']}`)"
+                f"ระบุตัวกรองที่ต้องการด้วยนะคะ (`{'|'.join(DEBUG_VALID_FILTERS)}` เช่น `all -protect`, `ocr manga llm`, `+web`, `-ui` — ตอนนี้คือ `{st_before['filter']}`)"
             ), None, ""
         try:
-            st = set_debug_mode(cat_filter=rest[0])
+            st = set_debug_mode(cat_filter=" ".join(rest))
             return f"ตั้งตัวกรอง Debug เป็น `{st['filter']}` เรียบร้อยแล้วค่ะ", None, ""
         except ValueError:
-            return f"ตัวกรองรองรับเฉพาะ: `{'`, `'.join(DEBUG_VALID_FILTERS)}` ค่ะ", None, ""
+            return f"ตัวกรองรองรับเฉพาะ: `{'`, `'.join(DEBUG_VALID_FILTERS)}` (ระบุหลายหมวดหรือใส่ `-หมวด` เพื่อยกเว้นได้ เช่น `!debug filter all -protect`) ค่ะ", None, ""
 
     if cmd in ("last", "trace", "tail"):
         verbose_flag = (st_before["level"] == "verbose")

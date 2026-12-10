@@ -309,5 +309,30 @@ class UniFiProtectPhase1Tests(unittest.TestCase):
         self.assertNotIn("\n", clean)
 
 
+    def test_quiet_api_log_suppresses_background_snapshot_api_spam_while_keeping_debug_event(self):
+        sample_jpg = _make_sample_jpeg(gradient=True)
+
+        async def _fake_req(method, rel_path, **kwargs):
+            return 200, {"content-type": "image/jpeg"}, sample_jpg
+
+        api_lines = []
+        dbg_calls = []
+        with (
+            patch.object(up, "_protect_request_async", side_effect=_fake_req),
+            patch.object(up, "api_log", side_effect=lambda msg: api_lines.append(msg)),
+            patch.object(up, "debug_log", side_effect=lambda *a, **kw: dbg_calls.append((a, kw))),
+        ):
+            # Quiet background poll: NO `[API]` spam, but `debug_log("protect", "Snapshot", ...)` still emits
+            asyncio.run(up.fetch_camera_snapshot_async("cam-quiet-01", high_quality=False, quiet_api_log=True))
+            self.assertEqual(api_lines, [])
+            self.assertEqual(len(dbg_calls), 1)
+            self.assertEqual(dbg_calls[0][0][:2], ("protect", "Snapshot"))
+
+            # Normal manual call (`quiet_api_log=False`): `[API]` log still prints as usual
+            asyncio.run(up.fetch_camera_snapshot_async("cam-quiet-01", high_quality=False))
+            self.assertEqual(len(api_lines), 1)
+            self.assertIn("UniFi Protect Snapshot", api_lines[0])
+
+
 if __name__ == "__main__":
     unittest.main()

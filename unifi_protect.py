@@ -462,6 +462,7 @@ async def fetch_camera_snapshot_async(
     *,
     high_quality: bool = True,
     timeout_sec: float = 20.0,
+    quiet_api_log: bool = False,
 ) -> tuple[bytes, dict]:
     """
     Fetches a transient JPEG snapshot from `GET /v1/cameras/{id}/snapshot`.
@@ -516,10 +517,11 @@ async def fetch_camera_snapshot_async(
                 meta["elapsed_ms"] = elapsed_ms
                 meta["content_type"] = hdrs.get("content-type", "image/jpeg")
                 _camera_snapshot_params_cache[cid] = dict(params) if params else None
-                api_log(
-                    f"UniFi Protect Snapshot (cam={cid[-6:]}) -> 200 OK "
-                    f"({meta['width']}x{meta['height']}, {meta['size_kb']} KB, mode={mode_lbl}, {elapsed_ms}ms)"
-                )
+                if not quiet_api_log:
+                    api_log(
+                        f"UniFi Protect Snapshot (cam={cid[-6:]}) -> 200 OK "
+                        f"({meta['width']}x{meta['height']}, {meta['size_kb']} KB, mode={mode_lbl}, {elapsed_ms}ms)"
+                    )
                 debug_log(
                     "protect",
                     "Snapshot",

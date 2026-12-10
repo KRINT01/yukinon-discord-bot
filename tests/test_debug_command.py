@@ -167,5 +167,67 @@ class DebugCommandAndTraceTests(unittest.TestCase):
         self.assertIn("Step44", trace_txt)
 
 
+    def test_multifilter_exclusions_and_incremental_updates(self):
+        config.handle_debug_command_args("on 15", channel_id=606)
+
+        # 1) Multi-include (space-separated and comma-separated)
+        rep_multi, _, _ = config.handle_debug_command_args("filter ocr manga llm", channel_id=606)
+        self.assertIn("llm,manga,ocr", rep_multi)
+        self.assertEqual(config.get_debug_status(606)["filter"], "llm,manga,ocr")
+        self.assertTrue(config.is_debug_enabled("ocr"))
+        self.assertTrue(config.is_debug_enabled("manga"))
+        self.assertTrue(config.is_debug_enabled("llm"))
+        self.assertFalse(config.is_debug_enabled("protect"))
+        self.assertFalse(config.is_debug_enabled("web"))
+
+        # Incremental +add and -remove on multi-include
+        config.handle_debug_command_args("filter +web", channel_id=606)
+        self.assertEqual(config.get_debug_status(606)["filter"], "llm,manga,ocr,web")
+        config.handle_debug_command_args("filter -llm", channel_id=606)
+        self.assertEqual(config.get_debug_status(606)["filter"], "manga,ocr,web")
+        self.assertFalse(config.is_debug_enabled("llm"))
+
+        # 2) Exclude from all (`all -protect` and bare `-protect`)
+        config.handle_debug_command_args("filter all -protect", channel_id=606)
+        self.assertEqual(config.get_debug_status(606)["filter"], "all,-protect")
+        self.assertFalse(config.is_debug_enabled("protect"))
+        self.assertTrue(config.is_debug_enabled("manga"))
+        self.assertTrue(config.is_debug_enabled("ocr"))
+        self.assertTrue(config.is_debug_enabled("turn"))
+
+        # Chain another exclusion (`-ui`) and then re-enable (`+protect`)
+        config.handle_debug_command_args("filter -ui", channel_id=606)
+        self.assertEqual(config.get_debug_status(606)["filter"], "all,-protect,-ui")
+        self.assertFalse(config.is_debug_enabled("ui"))
+        self.assertFalse(config.is_debug_enabled("protect"))
+
+        config.handle_debug_command_args("filter +protect", channel_id=606)
+        self.assertEqual(config.get_debug_status(606)["filter"], "all,-ui")
+        self.assertTrue(config.is_debug_enabled("protect"))
+        self.assertFalse(config.is_debug_enabled("ui"))
+
+        # Bare `-protect` from a single-category filter (`manga`) switches cleanly to `all,-protect`
+        config.handle_debug_command_args("filter manga", channel_id=606)
+        config.handle_debug_command_args("filter -protect", channel_id=606)
+        self.assertEqual(config.get_debug_status(606)["filter"], "all,-protect")
+
+        # Live stderr output respects `all,-protect`
+        buf = io.StringIO()
+        with patch.object(config.sys, "stderr", buf):
+            config.begin_turn_trace(606, "test all minus protect", kind="chat")
+            config.debug_log("protect", "Snapshot", "cam=00046c")
+            config.debug_log("ocr", "MultiImageOCR", "pages=12")
+            config.debug_log("manga", "Stage2Polish", "updated=10/10")
+        out = buf.getvalue()
+        self.assertNotIn("[protect] Snapshot", out)
+        self.assertIn("[ocr] MultiImageOCR", out)
+        self.assertIn("[manga] Stage2Polish", out)
+
+        # Invalid filter tokens (`-all` or unknown category) are rejected cleanly without mutating state
+        rep_bad, _, _ = config.handle_debug_command_args("filter -all", channel_id=606)
+        self.assertIn("ตัวกรองรองรับ", rep_bad)
+        self.assertEqual(config.get_debug_status(606)["filter"], "all,-protect")
+
+
 if __name__ == "__main__":
     unittest.main()
