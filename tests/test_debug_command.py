@@ -130,5 +130,42 @@ class DebugCommandAndTraceTests(unittest.TestCase):
         self.assertNotIn("label=alpha", t2)
 
 
+    def test_verbose_expands_detail_and_preview_and_debug_last_inherits_level(self):
+        config.handle_debug_command_args("on 15", channel_id=505)
+        config.handle_debug_command_args("level verbose", channel_id=505)
+        self.assertTrue(config.is_debug_verbose("manga"))
+        self.assertFalse(config.has_active_turn_trace())
+
+        long_detail = "d=" + ("x" * 650)
+        long_preview = "p=" + ("คำแปลตัวอย่าง " * 140)
+        buf = io.StringIO()
+        with patch.object(config.sys, "stderr", buf):
+            config.begin_turn_trace(505, "manga button test", kind="manga")
+            self.assertTrue(config.has_active_turn_trace())
+            config.debug_log("manga", "Stage2Polish", long_detail, preview=long_preview)
+
+        out = buf.getvalue()
+        # Verbose keeps >320 chars of detail and >1100 chars of preview without cutting off at summary caps
+        self.assertIn("x" * 600, out)
+        self.assertIn("คำแปลตัวอย่าง " * 100, out)
+
+        # `!debug last` inherits active `level == "verbose"` automatically (and attaches .txt when >1850 chars)
+        rep_auto, att_auto, _ = config.handle_debug_command_args("last", channel_id=505)
+        combined_auto = rep_auto + (att_auto or "")
+        self.assertIn("x" * 600, combined_auto)
+        self.assertIn("คำแปลตัวอย่าง " * 100, combined_auto)
+
+        # `!debug last summary` explicitly overrides back to concise summary mode
+        rep_sum, att_sum, _ = config.handle_debug_command_args("last summary", channel_id=505)
+        self.assertIsNone(att_sum)
+        self.assertNotIn("x" * 600, rep_sum)
+
+        # Ring buffer holds >32 events per trace (up to 96) for multi-chapter manga runs
+        for i in range(45):
+            config.debug_log("manga", f"Step{i}", f"idx={i}")
+        _, trace_txt = config.format_channel_trace(505, verbose=True)
+        self.assertIn("Step44", trace_txt)
+
+
 if __name__ == "__main__":
     unittest.main()

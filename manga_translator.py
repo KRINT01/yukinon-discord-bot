@@ -26,6 +26,9 @@ from config import (
     clean_url,
     api_log,
     debug_log,
+    begin_turn_trace,
+    has_active_turn_trace,
+    is_debug_verbose,
     get_http_session,
     get_cached_channel_attachments,
     load_temp_image_cache,
@@ -945,7 +948,17 @@ async def _recover_omitted_pages_async(
                     f"MangaPageRecover [req={req_id}] -> Page {p_idx + 1} RECOVERED "
                     f"({len(old_bubbles)} -> {len(new_bubbles)} bubbles)"
                 )
+                debug_log(
+                    "manga",
+                    "PageRecovery",
+                    f"req={req_id} page={p_idx + 1}/{num_pages} file={fname} reason={reason_tag} status=accepted old={len(old_bubbles)} new={len(new_bubbles)} omitted={missing_ids}",
+                )
             else:
+                debug_log(
+                    "manga",
+                    "PageRecovery",
+                    f"req={req_id} page={p_idx + 1}/{num_pages} file={fname} reason={reason_tag} status=kept_old old={len(old_bubbles)} new={len(new_bubbles)} omitted={missing_ids}",
+                )
                 _release_cv_page_masks(new_cv)
         except Exception as e:
             api_log(f"MangaPageRecover [req={req_id}] Page {p_idx + 1} note ({type(e).__name__})")
@@ -2684,6 +2697,13 @@ async def _polish_manga_translations_gemma_async(
     else:
         story_overview = overview_base
 
+    if extra_notes:
+        debug_log(
+            "manga",
+            "Stage2Context",
+            f"req={req_id} names={len(name_pairs)} terms={len(term_pairs)} furi_overrides={len(furi_override_notes)} stammers={len(stammer_hint_notes)}",
+            preview=" | ".join(extra_notes),
+        )
     api_log(
         f"MangaPolish [req={req_id}] START -> polishing {len(flat_bubbles)} bubble(s) "
         f"across {num_pages} page(s) in {total_chunks} parallel chunk(s) via AI Studio Gemma 4 ({target_lang_name})"
@@ -2735,6 +2755,10 @@ async def _polish_manga_translations_gemma_async(
     updated_bubbles = 0
     still_broken: list[dict] = []
     polish_changed_diffs: list[str] = []
+    total_changed_bubbles = 0
+    _verbose_manga_dbg = is_debug_verbose("manga")
+    _max_polish_diffs = 20 if _verbose_manga_dbg else 5
+    _max_polish_snip = 120 if _verbose_manga_dbg else 48
 
     _TH_FEMALE_PARTICLE_RE = re.compile(r'(?:ค่ะ|นะคะ|นะค่ะ|คะ(?=[\s!?.~"\x27]|$))')
     _TH_MALE_PARTICLE_RE = re.compile(r"(?:นะครับ|ครับ|คร้าบ)")
@@ -2762,8 +2786,12 @@ async def _polish_manga_translations_gemma_async(
                 if is_explicit_female or (draft_was_female and not is_explicit_male):
                     polished_txt = polished_txt.replace("นะครับ", "นะคะ").replace("คร้าบ", "ค่า").replace("ครับ", "ค่ะ")
             _draft_cmp = _sanitize_text_for_manga_font(draft_vis)
-            if polished_txt != _draft_cmp and len(polish_changed_diffs) < 5:
-                polish_changed_diffs.append(f"#{g_idx + 1}: '{_draft_cmp[:36]}' -> '{polished_txt[:36]}'")
+            if polished_txt != _draft_cmp:
+                total_changed_bubbles += 1
+                if len(polish_changed_diffs) < _max_polish_diffs:
+                    _d_s = (_draft_cmp[:_max_polish_snip] + "...") if len(_draft_cmp) > _max_polish_snip else _draft_cmp
+                    _p_s = (polished_txt[:_max_polish_snip] + "...") if len(polished_txt) > _max_polish_snip else polished_txt
+                    polish_changed_diffs.append(f"#{g_idx + 1}: '{_d_s}' -> '{_p_s}'")
             b["translated_text"] = polished_txt
             updated_bubbles += 1
         else:
@@ -2844,7 +2872,7 @@ async def _polish_manga_translations_gemma_async(
     else:
         api_log(f"MangaPolish [req={req_id}] SKIPPED -> kept Stage 1 drafts ({len(flat_bubbles)} bubbles)")
 
-    debug_log("manga", "Stage2Polish", f"req={req_id} model={'+'.join(used_models) or 'none'} updated={updated_bubbles}/{len(flat_bubbles)} changed_shown={len(polish_changed_diffs)}", preview=" | ".join(polish_changed_diffs))
+    debug_log("manga", "Stage2Polish", f"req={req_id} model={'+'.join(used_models) or 'none'} updated={updated_bubbles}/{len(flat_bubbles)} changed={total_changed_bubbles} shown={len(polish_changed_diffs)}", preview=" | ".join(polish_changed_diffs))
     return polished_batch
 
 
@@ -4339,6 +4367,9 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
     msg = ctx_or_message.message if hasattr(ctx_or_message, "message") else ctx_or_message
     channel = ctx_or_message.channel
+    if not has_active_turn_trace():
+        _trace_hint = (user_prompt or getattr(msg, "content", "") or "manga_translate").strip()
+        begin_turn_trace(getattr(channel, "id", None), _trace_hint[:240], kind="manga")
     ref_msg = await resolve_referenced_message(msg) if getattr(msg, "reference", None) else None
 
     job_dir = ""

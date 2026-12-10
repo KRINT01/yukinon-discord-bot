@@ -366,7 +366,7 @@ DEBUG_DEFAULT_TTL_MINUTES = 60
 DEBUG_VALID_LEVELS = ("summary", "verbose")
 DEBUG_VALID_FILTERS = ("all", "web", "ocr", "route", "llm", "ui", "manga", "protect")
 DEBUG_MAX_TRACES_PER_CHANNEL = 5
-DEBUG_MAX_EVENTS_PER_TRACE = 32
+DEBUG_MAX_EVENTS_PER_TRACE = 96
 
 _DEBUG_TRACE_CTX: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
     "yukinon_debug_trace", default=None
@@ -438,6 +438,16 @@ def is_debug_enabled(category: str = "all") -> bool:
     if flt == "all" or category in ("all", "turn"):
         return True
     return str(category or "").strip().lower() == flt
+
+
+def is_debug_verbose(category: str = "all") -> bool:
+    """Returns True when live debug is active for `category` AND level is set to `verbose`."""
+    return is_debug_enabled(category) and (_debug_runtime_cfg.get("level") == "verbose")
+
+
+def has_active_turn_trace() -> bool:
+    """Returns True when the current async task already has an active turn trace context."""
+    return _DEBUG_TRACE_CTX.get() is not None
 
 
 def set_debug_mode(
@@ -527,8 +537,9 @@ def debug_log(category: str, event: str, detail: str = "", *, preview: str = "")
 
     ts_str = datetime.now(ZoneInfo("Asia/Bangkok")).strftime("%H:%M:%S")
     clean_detail = _compact_debug_preview(detail, 320) if detail else ""
+    detail_verbose = _compact_debug_preview(detail, 900) if detail else ""
     prev_summary = _compact_debug_preview(preview, 260) if preview else ""
-    prev_verbose = _compact_debug_preview(preview, 1100) if preview else ""
+    prev_verbose = _compact_debug_preview(preview, 3000) if preview else ""
 
     if trace is not None and len(trace["events"]) < DEBUG_MAX_EVENTS_PER_TRACE:
         trace["events"].append({
@@ -536,6 +547,7 @@ def debug_log(category: str, event: str, detail: str = "", *, preview: str = "")
             "cat": cat,
             "event": str(event),
             "detail": clean_detail,
+            "detail_verbose": detail_verbose,
             "preview_summary": prev_summary,
             "preview_verbose": prev_verbose,
         })
@@ -543,8 +555,9 @@ def debug_log(category: str, event: str, detail: str = "", *, preview: str = "")
     if live_on:
         tid = trace["id"] if trace else "no-turn"
         is_verbose = (_debug_runtime_cfg.get("level") == "verbose")
+        det_out = detail_verbose if is_verbose else clean_detail
         prev_out = prev_verbose if is_verbose else prev_summary
-        parts = [p for p in (clean_detail, f"preview='{prev_out}'" if prev_out else "") if p]
+        parts = [p for p in (det_out, f"preview='{prev_out}'" if prev_out else "") if p]
         body = " | ".join(parts)
         sys.stderr.write(f"[{ts_str}] [DBG][{tid}] [{cat}] {event}" + (f" -> {body}\n" if body else "\n"))
         sys.stderr.flush()
@@ -569,8 +582,9 @@ def format_channel_trace(
         "",
     ]
     for ev in rec.get("events") or ():
+        det = (ev.get("detail_verbose") or ev.get("detail")) if verbose else ev.get("detail")
         prev = ev.get("preview_verbose") if verbose else ev.get("preview_summary")
-        parts = [p for p in (ev.get("detail"), f"preview='{prev}'" if prev else "") if p]
+        parts = [p for p in (det, f"preview='{prev}'" if prev else "") if p]
         suffix = f" -> {' | '.join(parts)}" if parts else ""
         lines.append(f"[{ev['ts']}] [{ev['cat']}] {ev['event']}{suffix}")
     if not rec.get("events"):
@@ -583,10 +597,10 @@ _DEBUG_HELP_TEXT = (
     "- `!debug` — สลับเปิด/ปิด Live `[DBG]` logs บน Render (เปิดค่าเริ่มต้นปิดอัตโนมัติใน 60 นาที)\n"
     "- `!debug [นาที]` หรือ `!debug on [นาที]` — เปิดแบบระบุเวลาปิดอัตโนมัติ (`0` = เปิดค้างจนกว่าจะปิดเอง)\n"
     "- `!debug off` — ปิด Live logs ทันที\n"
-    "- `!debug level <summary|verbose>` — ปรับความละเอียดของ preview (`summary` ~260 ตัวอักษร / `verbose` ~1100 ตัวอักษร)\n"
+    "- `!debug level <summary|verbose>` — ปรับความละเอียด (`summary` ~260 ตัวอักษร / `verbose` ~3000 ตัวอักษร + detail เต็ม)\n"
     "- `!debug filter <all|web|ocr|route|llm|ui|manga|protect>` — กรองดูเฉพาะหมวดที่สนใจ\n"
     "- `!debug status` — ดูสถานะปัจจุบัน\n"
-    "- `!debug last [full|1-5]` — ดู trace ย้อนหลังของรอบล่าสุดในห้องนี้ (บันทึกย้อนหลัง 5 รอบเสมอแม้ปิด Live log)"
+    "- `!debug last [summary|full|1-5]` — ดู trace ย้อนหลังของรอบล่าสุดในห้องนี้ (ยึดตาม level ปัจจุบัน และบันทึกย้อนหลัง 5 รอบเสมอ)"
 )
 
 
@@ -674,12 +688,14 @@ def handle_debug_command_args(raw_args: str, channel_id: int | None) -> tuple[st
             return f"ตัวกรองรองรับเฉพาะ: `{'`, `'.join(DEBUG_VALID_FILTERS)}` ค่ะ", None, ""
 
     if cmd in ("last", "trace", "tail"):
-        verbose_flag = False
+        verbose_flag = (st_before["level"] == "verbose")
         idx = 1
         for tok in rest:
             tl = tok.lower()
             if tl in ("full", "verbose", "v"):
                 verbose_flag = True
+            elif tl in ("summary", "sum", "short", "brief"):
+                verbose_flag = False
             elif tl.isdigit():
                 idx = max(1, min(DEBUG_MAX_TRACES_PER_CHANNEL, int(tl)))
         tid, text_out = format_channel_trace(channel_id, index_from_last=idx, verbose=verbose_flag)
