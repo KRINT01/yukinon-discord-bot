@@ -844,6 +844,123 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertTrue(is_sh2)
 
 
+    def test_v17_37_gibberish_loop_stammer_enforce_kinship_ha_guard_name_drop_and_recovery(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 37))
+
+        # 1) `_is_valid_target_script` rejects English coordinate/gibberish repetition loop even when prefixed by Thai (`หา!! Line 880 to 920...`)
+        self.assertFalse(
+            mt._is_valid_target_script(
+                "หา!! Line 880 to 920 bottom frame corner left side speech slice sound character vocal noise",
+                "なっ",
+                "Thai",
+            )
+        )
+        # Valid Thai + short grounded English codename still passes!
+        self.assertTrue(
+            mt._is_valid_target_script(
+                "แล้ว Pure Silver ล่ะ?",
+                "ピュアシルバーは?",
+                "Thai",
+            )
+        )
+
+        # 2) Clean glossary boundaries: no verb bleed (`วาตานาเบะพัง`) and no leading hiragana clause (`せせせ静`, `いいんだ純`)
+        self.assertEqual(
+            mt._extract_thai_name_after_khun("เรื่องสัตว์อสูรเมื่อคืนน่ะ บ้านของคุณวาตานาเบะพังไปครึ่งหลังแน่ะ~"),
+            "วาตานาเบะ",
+        )
+        g_clean = mt._build_dialogue_name_glossary_for_thai(
+            [
+                {"source_text": "せせせ静くん！ 払った方がいいですよ？", "translated_text": "เซย์คุง! จ่ายเถอะนะ"},
+                {"source_text": "いいんだ純君 ご苦労だった", "translated_text": "ไม่เป็นไรหรอก จุนคุง"},
+            ]
+        )
+        self.assertEqual(g_clean.get("静"), "เซย์")
+        self.assertEqual(g_clean.get("純"), "จุน")
+        self.assertNotIn("せせせ静", g_clean)
+        self.assertNotIn("いいんだ純", g_clean)
+
+        # 3) Stage 2 guards: block `ちゃん -> พี่` hallucination, block surname deletion (`อาไค`),
+        #    enforce female `ฮะ -> นะ`, and enforce confirmed kana stammer (`ここ… -> โคโค...`) even if Stage 2 leaves `ที่นี่`!
+        self.assertTrue(
+            mt._stage2_hallucinated_kinship_or_dropped_name(
+                "魂(こころ)ちゃん ダメ…！",
+                "โคโคโระจัง อย่าฮะ...!",
+                "พี่โคโคโระ อย่าฮะ...!",
+                "Thai",
+                known_thai_names={"โคโคโระ"},
+            )
+        )
+        self.assertTrue(
+            mt._stage2_hallucinated_kinship_or_dropped_name(
+                "なんだよ ちび赤井！",
+                "ว่าไงนะ เจ้าเด็กเตี้ยอาไค!",
+                "ว่าไงนะ ไอ้เด็กเตี้ย!",
+                "Thai",
+                known_thai_names={"อาไค", "โคโคโระ"},
+            )
+        )
+        # Deterministic stammer enforcement fixes `ที่นี่... เอ๊ะ...??` -> `โคโค... เอ๊ะ...??`
+        self.assertEqual(
+            mt._enforce_confirmed_kana_stammer_thai(
+                "ここ…え…??",
+                "ที่นี่... เอ๊ะ...??",
+                {"ここ": "โคโค"},
+            ),
+            "โคโค... เอ๊ะ...??",
+        )
+        # Severe Stage 1 clause truncation (`?` dropped from long JP question) is flagged!
+        self.assertTrue(
+            mt._is_stage1_severely_truncated_draft(
+                "—よう静… 昨日言った“金”は持って来たか？",
+                "-ว่าไง เซย์...",
+                "Thai",
+            )
+        )
+        self.assertFalse(
+            mt._is_stage1_severely_truncated_draft(
+                "—よう静… 昨日言った“金”は持って来たか？",
+                "-ว่าไงเซย์... เงินที่บอกเมื่อวานเอามาหรือเปล่า?",
+                "Thai",
+            )
+        )
+
+        # 4) Strip raw X `Caption:` lines from `series_context_hint` so weak fallbacks (Nemotron) cannot copy captions into speech bubbles
+        cleaned_meta = mt._strip_raw_social_captions_from_hint(
+            "Platform: X (Twitter)\nAuthor / Artist: 林哲也 (@tetuya_hayashi)\nCaption: メス堕ちしたら男にゃ戻れなくなるTS魔法少女の話(1/11)\nAuthor Profile Tag: テスト"
+        )
+        self.assertIn("Author / Artist:", cleaned_meta)
+        self.assertNotIn("メス堕ちしたら", cleaned_meta)
+        self.assertNotIn("Caption:", cleaned_meta)
+
+        # 5) `_recover_omitted_pages_async` accepts `missing_dense_badge` recovery on EQUAL count (`7 -> 7`)
+        #    when `new_bubbles` actually covers the omitted dense badge ID!
+        async def _fake_rec_eq(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [{"bubble_id": i, "translated_text": f"ok{i}"} for i in (1, 2, 3, 4, 5, 6, 9)],
+                "sum",
+                [{"bubble_id": i} for i in range(1, 10)],
+            )
+
+        pages_2 = [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p2.bin", "p2.jpg")]
+        res_2 = [
+            ([{"bubble_id": 1, "translated_text": "ok"}], "s1"),
+            ([{"bubble_id": i, "translated_text": f"old{i}"} for i in range(1, 8)], "s2"),
+        ]
+        cv_2 = [
+            [{"bubble_id": 1, "glyph_count": 8}],
+            [{"bubble_id": i, "glyph_count": (18 if i == 9 else 10)} for i in range(1, 10)],
+        ]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_eq):
+            out_r, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    pages_2, res_2, cv_2, "Thai", req_id="req-v37-eq", accounted_bids_per_page=[{1}, {1, 2, 3, 4, 5, 6, 7}]
+                )
+            )
+        self.assertIn(9, {b["bubble_id"] for b in out_r[1][0]})
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

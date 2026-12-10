@@ -648,5 +648,33 @@ class MangaCvV43SkullGuardAirbrushTailAndMidgray1280Tests(unittest.TestCase):
         self.assertLess(int(tech_bgr[55, 70].mean()), 35)
 
 
+class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v44_pass_a5_merges_adjacent_white_interior_starburst_columns_without_crossing_panel_border(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 44)
+
+        # Two tall bold-text columns inside ONE open white starburst (32px gap, pure white between them)
+        # MUST merge into 1 Pass A5 bubble, while a third column across a solid black vertical panel border MUST stay separate!
+        img = np.full((720, 560, 3), 255, dtype=np.uint8)
+        # Column A (x=140..172) & Column B (x=198..230): pure white 26px gap between them -> MERGE
+        for gy in range(140, 420, 42):
+            cv2.rectangle(img, (142, gy), (168, gy + 26), (12, 12, 12), 5)
+            cv2.rectangle(img, (200, gy), (226, gy + 26), (12, 12, 12), 5)
+        # Solid black vertical panel border at x=260
+        cv2.rectangle(img, (258, 40), (266, 680), (8, 8, 8), -1)
+        # Column C (x=290..322) across the panel border -> MUST NOT merge with A+B
+        for gy in range(140, 420, 42):
+            cv2.rectangle(img, (292, gy), (318, gy + 26), (12, 12, 12), 5)
+
+        _, raw_sb = cv2.imencode(".png", img)
+        _, found = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_sb.tobytes(), vision_max_dim=720)
+        self.assertEqual(len(found), 2)
+        # One box spans x=140..230 (norm ~250..420), the other spans x=290..322 (norm ~510..580)
+        xs = sorted((d["bbox_norm"][1], d["bbox_norm"][3]) for d in found)
+        self.assertLess(xs[0][0], 265)
+        self.assertGreater(xs[0][1], 395)
+        self.assertGreater(xs[1][0], 490)
+
+
 if __name__ == "__main__":
     unittest.main()

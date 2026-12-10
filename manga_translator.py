@@ -55,7 +55,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.36"
+MANGA_TRANSLATOR_VERSION = "v17.37"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -510,6 +510,14 @@ def _is_valid_target_script(tr_text: str, src_text: str, target_lang_name: str) 
             )
             if not (is_katakana_dominant and re.search(r"[A-Za-z]", cleaned)):
                 return False
+        # v17.37: Reject leaked English coordinate/debug repetition loops inside Thai bubbles (e.g. Page 6 `#7`)!
+        _src_low_v = (src_text or "").lower()
+        _ungrounded_en = [
+            w for w in re.findall(r"[A-Za-z]{3,}", cleaned)
+            if w.lower() not in _src_low_v and w.lower() not in _COMMON_SAFE_THAI_LOAN_ABBREVS
+        ]
+        if len(_ungrounded_en) >= 6 or (len((src_text or "").strip()) <= 10 and len(_ungrounded_en) >= 4):
+            return False
     elif target_lang_name.lower() == "english":
         if _SOURCE_EAST_ASIAN_REGEX.search(raw_tr):
             return False
@@ -937,7 +945,13 @@ async def _recover_omitted_pages_async(
                 series_context_hint=series_context_hint,
                 req_id=f"{req_id}-p{p_idx + 1}",
             )
-            if len(new_bubbles) > len(old_bubbles) or (reason_tag == "sequential_shift" and len(new_bubbles) >= len(old_bubbles)):
+            _new_bids_rec = {int(b["bubble_id"]) for b in new_bubbles if b.get("bubble_id") is not None}
+            _covers_omitted = bool(missing_ids) and any(int(mid) in _new_bids_rec for mid in missing_ids)
+            if (
+                len(new_bubbles) > len(old_bubbles)
+                or (reason_tag == "sequential_shift" and len(new_bubbles) >= len(old_bubbles))
+                or (reason_tag in ("missing_dense_badge", "missing_rect") and len(new_bubbles) >= len(old_bubbles) and _covers_omitted)
+            ):
                 _release_cv_page_masks(cv_bubbles_per_page[p_idx])
                 cv_bubbles_per_page[p_idx] = new_cv
                 batch_results[p_idx] = (new_bubbles, new_summary or old_summary)
@@ -1363,7 +1377,7 @@ _TH_KHUN_NON_NAME_PREFIXES = (
     "พี่", "น้อง", "เจ้า", "พระ", "หลวง", "สม", "ค่า", "ภาพ", "สมบัติ", "ธรรม",
 )
 _TH_KHUN_NAME_RE = re.compile(
-    r"(?:^|[\s\x22\x27(\[…,\.\!?\~\-]|ที่|กับ|ของ|ให้|และ|หรือ|ว่า|หา|เจอ|เรียก|บอก)คุณ\s*([\u0E00-\u0E5B]{2,12}?)(?=[\s\x22\x27)\]…,\.\!?\~\-]|ก็|ถึง|ไม่|จะ|ไป|มา|เป็น|คือ|อยู่|เนี่ย|นะ|ล่ะ|แล้ว|และ|กับ|ของ|คน|ใน|สุด|เก่ง|สวย|ดี|คะ|ค่ะ|ครับ|$)"
+    r"(?:^|[\s\x22\x27(\[…,\.\!?\~\-]|ที่|กับ|ของ|ให้|และ|หรือ|ว่า|หา|เจอ|เรียก|บอก)คุณ\s*([\u0E00-\u0E5B]{2,12}?)(?=[\s\x22\x27)\]…,\.\!?\~\-]|ก็|ถึง|ไม่|จะ|ไป|มา|เป็น|คือ|อยู่|เนี่ย|นะ|ล่ะ|แล้ว|และ|กับ|ของ|คน|ใน|สุด|เก่ง|สวย|ดี|คะ|ค่ะ|ครับ|พัง|หาย|แตก|ตก|ตาย|พ่าย|แพ้|เจ็บ|ป่วย|โดน|ถูก|บอก|พูด|ถาม|ดู|มอง|วิ่ง|เดิน|นั่ง|ยืน|นอน|เปิด|ปิด|ออก|เข้า|กลับ|$)"
 )
 
 
@@ -1432,6 +1446,9 @@ def _build_dialogue_name_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str
         if not src_t or not tr_t:
             continue
         for jp_stem, jp_hon in _JP_HONORIFIC_NAME_RE.findall(src_t):
+            _m_hk = re.match(r"^[\u3041-\u3096]+([\u4E00-\u9FFF]{1,4})$", jp_stem)
+            if _m_hk:
+                jp_stem = _m_hk.group(1)
             if jp_stem in _JP_GENERIC_HONORIFIC_STEMS:
                 continue
             th_hon = hon_dict.get(jp_hon, "")
@@ -2375,6 +2392,86 @@ _SAFE_THAI_POST_ELLIPSIS_PARTICLES = frozenset({
 })
 
 
+_TH_LITERAL_KOKO_START_RE = re.compile(r"^([\s\-—―]*)(?:ที่นี่|ตรงนี้)(?=[…\.\s!?]|$)")
+
+
+def _stage2_hallucinated_kinship_or_dropped_name(
+    src_txt: str,
+    draft_txt: str,
+    polished_txt: str,
+    target_lang_name: str,
+    known_thai_names: set[str] | None = None,
+) -> bool:
+    """Blocks Stage 2 from flipping `ちゃん` into `พี่<Name>` or deleting a character name/surname present in `draft`."""
+    if target_lang_name.lower() != "thai" or not draft_txt or not polished_txt:
+        return False
+    s_src = (src_txt or "").strip()
+    d_clean = _sanitize_text_for_manga_font(draft_txt)
+    p_clean = polished_txt.strip()
+    # 1) Block `ちゃん` -> `พี่` hallucination when source has NO kinship kanji (`姉`/`兄`)
+    if "ちゃん" in s_src and ("姉" not in s_src) and ("兄" not in s_src):
+        if "จัง" in d_clean and "จัง" not in p_clean and "พี่" in p_clean and "พี่" not in d_clean:
+            return True
+    # 2) Block dropping a known Thai name/surname already present in `draft`
+    if known_thai_names:
+        for _kn in known_thai_names:
+            if len(_kn) >= 3 and _kn in d_clean and _kn not in p_clean:
+                return True
+    # 3) Block dropping a trailing Thai surname/name from a short exclamation when `src` ends with 2+ Kanji (`ちび赤井！`)
+    if re.search(r"[\u4E00-\u9FFF]{2,4}[！!？?…\.]*$", s_src):
+        if len(d_clean) >= 12 and len(p_clean) <= len(d_clean) - 4:
+            _d_words = re.findall(r"[\u0E00-\u0E5B]{3,}", d_clean)
+            _p_words = set(re.findall(r"[\u0E00-\u0E5B]{3,}", p_clean))
+            if _d_words and _d_words[-1] not in _p_words and not any(_d_words[-1] in pw for pw in _p_words):
+                return True
+    return False
+
+
+def _enforce_confirmed_kana_stammer_thai(
+    src_txt: str,
+    polished_txt: str,
+    stammer_enforce_map: dict[str, str] | None,
+) -> str:
+    """Deterministically enforces confirmed kana-name stammers (e.g. `ここ…` -> `โคโค...`) if Stage 2 fell back to a literal demonstrative."""
+    if not src_txt or not polished_txt or not stammer_enforce_map:
+        return polished_txt
+    m_st = re.match(r"^[—―\-…\.\s]*([\u3041-\u3096]{2,3})[…\.]+", src_txt.strip())
+    if not m_st:
+        return polished_txt
+    pref = m_st.group(1)
+    th_pref = stammer_enforce_map.get(pref)
+    if not th_pref or th_pref in polished_txt:
+        return polished_txt
+    if pref == "ここ" and _TH_LITERAL_KOKO_START_RE.match(polished_txt):
+        return _TH_LITERAL_KOKO_START_RE.sub(rf"\g<1>{th_pref}", polished_txt, count=1)
+    return polished_txt
+
+
+def _is_stage1_severely_truncated_draft(src_txt: str, tr_txt: str, target_lang_name: str) -> bool:
+    """Detects when Stage 1 dropped the main clause of a substantial Japanese question (e.g. Page 11 `#1`)."""
+    if not src_txt or not tr_txt:
+        return False
+    s = src_txt.strip()
+    t = tr_txt.strip()
+    jp_chars = len(re.findall(r"[\u3041-\u3096\u30A1-\u30FA\u4E00-\u9FFF]", s))
+    if jp_chars >= 14 and s.endswith(("？", "?")) and ("?" not in t) and ("？" not in t) and len(t) <= max(16, int(jp_chars * 0.95)):
+        return True
+    return False
+
+
+def _strip_raw_social_captions_from_hint(meta_text: str) -> str:
+    """Strips raw X/social thread `Caption:` lines from `series_context_hint` so weak fallbacks never copy captions into speech bubbles."""
+    if not meta_text:
+        return ""
+    kept = []
+    for ln in meta_text.splitlines():
+        ls = ln.strip()
+        if ls.startswith(("Caption:", "Post Caption / Title Text:", "[Part ", "Notice:", "Total Collected Images", "Platform:")):
+            continue
+        kept.append(ln)
+    return "\n".join(kept).strip()
+
+
 def _stage2_corrupted_or_truncated_draft(draft_txt: str, polished_txt: str, target_lang_name: str) -> bool:
     """Blocks Stage 2 from deleting names/clauses (<55% length collapse) or leaving dangling mid-word fragments."""
     if not draft_txt or not polished_txt:
@@ -2608,6 +2705,7 @@ async def _polish_manga_translations_gemma_async(
     wrong_furi_guesses: list[str] = []
     kata_advisory_pairs: list[str] = []
     stammer_hint_notes: list[str] = []
+    stammer_enforce_map: dict[str, str] = {}
     if target_lang_name.lower() == "thai":
         combined_pol_gloss = dict(external_glossary or {})
         pol_kana_map = dict(external_kana_readings or {})
@@ -2646,6 +2744,7 @@ async def _polish_manga_translations_gemma_async(
         # Stage 2 resolves truncated name calls instead of falling back to literal dictionary words!
         _stammer_pref_re = re.compile(r"^[—―\-…\.\s]*([\u3041-\u3096]{2,3})[…\.]+")
         stammer_hint_notes: list[str] = []
+        stammer_enforce_map: dict[str, str] = {}
         seen_stammers: set[tuple[str, str]] = set()
         for _b_st in flat_bubbles:
             _m_st = _stammer_pref_re.match((_b_st.get("source_text") or "").strip())
@@ -2663,6 +2762,7 @@ async def _polish_manga_translations_gemma_async(
                     _th_full_st = combined_pol_gloss[_ks_st]
                     _th_pref_st = _thai_stammer_prefix_for_kana(_th_full_st, _kr_st, _pref)
                     if _th_pref_st:
+                        stammer_enforce_map.setdefault(_pref, _th_pref_st)
                         stammer_hint_notes.append(
                             f"'{_pref}...' is a stammer of {_ks_st}({_kr_st})={_th_full_st} -> render '{_pref}...' as '{_th_pref_st}...' (keep ALL syllables, do NOT cut short!)"
                         )
@@ -2761,7 +2861,8 @@ async def _polish_manga_translations_gemma_async(
     _max_polish_snip = 120 if _verbose_manga_dbg else 48
 
     _TH_FEMALE_PARTICLE_RE = re.compile(r'(?:ค่ะ|นะคะ|นะค่ะ|คะ(?=[\s!?.~"\x27]|$))')
-    _TH_MALE_PARTICLE_RE = re.compile(r"(?:นะครับ|ครับ|คร้าบ)")
+    _TH_MALE_PARTICLE_RE = re.compile(r'(?:นะครับ|ครับ|คร้าบ|นะฮะ|ฮะ(?=[\s!?.~"\x27…\-]|$))')
+    _known_th_names = {v for v in (combined_pol_gloss.values() if target_lang_name.lower() == "thai" else ()) if v and THAI_CHAR_REGEX.search(v)}
 
     for g_idx, b in enumerate(flat_bubbles):
         src_txt = b.get("source_text") or ""
@@ -2774,17 +2875,19 @@ async def _polish_manga_translations_gemma_async(
             if (
                 _stage2_introduced_unexpected_latin(src_txt, draft_vis, polished_txt, target_lang_name)
                 or ((not b.get("_suffix_trimmed")) and _stage2_corrupted_or_truncated_draft(draft_vis, polished_txt, target_lang_name))
+                or _stage2_hallucinated_kinship_or_dropped_name(src_txt, draft_vis, polished_txt, target_lang_name, known_thai_names=_known_th_names)
             ):
                 polished_txt = _sanitize_text_for_manga_font(draft_vis)
-            # v17.18: Deterministic Thai gender-particle guardrail!
-            # Prevents text-only Stage 2 proofreader from flipping a visually female speaker's
-            # ending (`ค่ะ`/`คะ`/`นะคะ`) into male `ครับ` (e.g. Page 6 `#3 Clerk: คะ... ค่ะ -> คะ... ครับ`)!
+            if target_lang_name.lower() == "thai" and stammer_enforce_map:
+                polished_txt = _enforce_confirmed_kana_stammer_thai(src_txt, polished_txt, stammer_enforce_map)
+            # v17.18 / v17.37: Deterministic Thai gender-particle guardrail (includes `ฮะ`/`นะฮะ`)!
             if target_lang_name.lower() == "thai" and _TH_MALE_PARTICLE_RE.search(polished_txt):
                 is_explicit_male = any(tok in spk_l for tok in ("(male)", "ชาย", "master", "owner", "father", "dad", "brother", "boy", "man", "uncle", "sensei"))
                 is_explicit_female = any(tok in spk_l for tok in ("(female)", "หญิง", "girl", "woman", "sister", "mother", "mom", "maid"))
                 draft_was_female = bool(_TH_FEMALE_PARTICLE_RE.search(draft_vis)) and not bool(_TH_MALE_PARTICLE_RE.search(draft_vis))
                 if is_explicit_female or (draft_was_female and not is_explicit_male):
-                    polished_txt = polished_txt.replace("นะครับ", "นะคะ").replace("คร้าบ", "ค่า").replace("ครับ", "ค่ะ")
+                    polished_txt = polished_txt.replace("นะครับ", "นะคะ").replace("นะฮะ", "นะคะ").replace("คร้าบ", "ค่า").replace("ครับ", "ค่ะ")
+                    polished_txt = re.sub(r'ฮะ(?=[\s!?.~"\x27…\-]|$)', 'นะ', polished_txt)
             _draft_cmp = _sanitize_text_for_manga_font(draft_vis)
             if polished_txt != _draft_cmp:
                 total_changed_bubbles += 1
@@ -2800,7 +2903,11 @@ async def _polish_manga_translations_gemma_async(
         b.pop("_raw_translated_text", None)
         b.pop("_suffix_trimmed", None)
 
-        if not _is_valid_target_script(b.get("translated_text") or "", src_txt, target_lang_name):
+        _cur_tr_v = b.get("translated_text") or ""
+        if (
+            (not _is_valid_target_script(_cur_tr_v, src_txt, target_lang_name))
+            or _is_stage1_severely_truncated_draft(src_txt, _cur_tr_v, target_lang_name)
+        ):
             still_broken.append(b)
 
     # Emergency per-bubble Google NMT rescue ONLY if a bubble still failed basic script validation
@@ -4262,6 +4369,21 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                 bubbles, summary = _parse_manga_bubbles_json(
                     or_content, target_lang_name=target_lang_name
                 )
+                if bubbles and cv_bubbles:
+                    # v17.37: Dedupe & cap Nemotron fallback strictly to valid CV badges when CV detected bubbles
+                    _or_seen_src: set[str] = set()
+                    _or_clean: list[dict] = []
+                    for _ob in bubbles:
+                        _ob_bid = _ob.get("bubble_id")
+                        if _ob_bid is None or int(_ob_bid) not in valid_cv_ids:
+                            continue
+                        _ob_sk = re.sub(r"[\s…\.!！?？—―\-]+", "", (_ob.get("source_text") or "").strip())
+                        if len(_ob_sk) >= 4 and _ob_sk in _or_seen_src:
+                            continue
+                        if _ob_sk:
+                            _or_seen_src.add(_ob_sk)
+                        _or_clean.append(_ob)
+                    bubbles = _or_clean
                 if bubbles and _consider_candidate("Tier 3.5 OpenRouter Nemotron", bubbles, summary):
                     return bubbles, summary, cv_bubbles
         except Exception as e:
@@ -4468,7 +4590,9 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
         context_hints = []
         if embed_meta_sections:
-            context_hints.append("\n".join(embed_meta_sections)[:800])
+            _clean_meta_h = _strip_raw_social_captions_from_hint("\n".join(embed_meta_sections))
+            if _clean_meta_h:
+                context_hints.append(_clean_meta_h[:600])
         if cached_hit and channel and getattr(channel, "id", None):
             cached_ocr = get_cached_channel_attachments(channel.id, ttl_sec=1800, max_total_chars=5000)
             # On social-embed manga threads with Japanese dialogue, skip low-res pre-OCR name guesses so

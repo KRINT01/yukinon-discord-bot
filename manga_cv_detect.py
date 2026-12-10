@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v43"
+MANGA_CV_RENDER_VERSION = "v44"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1265,6 +1265,54 @@ def _detect_uncovered_flash_and_open_text_cv2(
             "is_outlined_text": True,
             "is_flash_or_open_text": True,
         })
+
+    # v44: Merge horizontally adjacent Pass A5 starburst columns sharing pure-white interior
+    # (no black panel border between them; prevents split columns like Page 22 leaving half un-erased!)
+    if len(found) >= 2:
+        max_hgap = max(28, int(round(vw * 0.045)))
+        changed = True
+        while changed and len(found) >= 2:
+            changed = False
+            found.sort(key=lambda d: (d["bbox_norm"][1], d["bbox_norm"][0]))
+            for i_f in range(len(found)):
+                for j_f in range(i_f + 1, len(found)):
+                    b1, b2 = found[i_f]["bbox_norm"], found[j_f]["bbox_norm"]
+                    ay1, ax1, ay2, ax2 = int(b1[0] * vh / 1000), int(b1[1] * vw / 1000), int(b1[2] * vh / 1000), int(b1[3] * vw / 1000)
+                    by1, bx1, by2, bx2 = int(b2[0] * vh / 1000), int(b2[1] * vw / 1000), int(b2[2] * vh / 1000), int(b2[3] * vw / 1000)
+                    ov_y = min(ay2, by2) - max(ay1, by1)
+                    min_h_pair = max(1, min(ay2 - ay1, by2 - by1))
+                    if ov_y < int(min_h_pair * 0.45):
+                        continue
+                    h_gap = bx1 - ax2 if bx1 >= ax2 else (ax1 - bx2 if ax1 >= bx2 else 0)
+                    if h_gap > max_hgap:
+                        continue
+                    nx1, ny1, nx2, ny2 = min(ax1, bx1), min(ay1, by1), max(ax2, bx2), max(ay2, by2)
+                    if ((nx2 - nx1) * (ny2 - ny1)) > int(vw * vh * 0.22):
+                        continue
+                    gy_lo, gy_hi = max(ay1, by1), min(ay2, by2)
+                    gx_lo, gx_hi = min(ax2, bx2), max(ax1, bx1)
+                    if gx_hi > gx_lo and gy_hi > gy_lo:
+                        if np.any(p_borders[gy_lo:gy_hi, gx_lo:gx_hi] > 0) or np.any(cov_vis[gy_lo:gy_hi, gx_lo:gx_hi] > 0):
+                            continue
+                        gap_g = vis_gray[gy_lo:gy_hi, gx_lo:gx_hi]
+                        gap_c = vis_chroma[gy_lo:gy_hi, gx_lo:gx_hi]
+                        if (float(np.count_nonzero((gap_g >= 220) & (gap_c <= 26))) / float(max(1, gap_g.size))) < 0.75:
+                            continue
+                    mw_m = max(8, min(96, (nx2 - nx1) // 2))
+                    mh_m = max(8, min(96, (ny2 - ny1) // 2))
+                    found[i_f]["bbox_norm"] = [
+                        int(round((ny1 / float(vh)) * 1000.0)),
+                        int(round((nx1 / float(vw)) * 1000.0)),
+                        int(round((ny2 / float(vh)) * 1000.0)),
+                        int(round((nx2 / float(vw)) * 1000.0)),
+                    ]
+                    found[i_f]["mask_np"] = np.full((mh_m, mw_m), 255, dtype=np.uint8)
+                    found[i_f]["glyph_count"] = int(found[i_f]["glyph_count"]) + int(found[j_f]["glyph_count"])
+                    found.pop(j_f)
+                    changed = True
+                    break
+                if changed:
+                    break
 
     return found
 
