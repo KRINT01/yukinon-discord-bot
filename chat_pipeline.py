@@ -1036,11 +1036,12 @@ async def query_ai_chat(
                         or is_document_table_ctx
                         or is_artifact_recheck
                         or (is_japanese_or_social_media and len(user_content) > 18000)
+                        or (is_japanese_or_social_media and "--- Batch 1/" in user_content)
                         or (complexity_score is not None and complexity_score >= 1.95 and complexity_conf >= 0.60)
                     )
                 )
                 if use_38_path_b:
-                    b_preferred_models = [GEMINI_CODE_FLASH_MODEL, GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL]
+                    b_preferred_models = [m for m in (GEMINI_CODE_FLASH_MODEL, GEMINI_PREVIEW_MODEL, GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL) if m]
                 elif is_japanese_or_social_media and not is_voice_mode:
                     b_preferred_models = [GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL, GEMINI_PREVIEW_MODEL]
                 else:

@@ -2299,6 +2299,7 @@ async def _extract_multi_images_single_vision_batch(
             f"You are analyzing a sequential multi-image post/comic (Pages {page_offset + 1} to {page_offset + len(encoded_images)}" + (f" of {total_all_pages}" if total_all_pages > len(encoded_images) else "") + ") for Yukino Yukinoshita.\n"
             + (f"Post Metadata / Caption Context:\n{post_meta_hint[:1400]}\n\n" if post_meta_hint else "")
             + "Examine ALL pages together in sequence so you maintain strict character & franchise consistency across every page:\n"
+            "(Keep the exact English headers `1. [Series / Franchise & Character Identification]` and `2. [Page-by-Page Story]` verbatim so multi-batch continuity works reliably.)\n"
             "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
             " - Verify concrete visual traits (hair/eye color, signature hair accessories/ornaments, outfits, presence or absence of floating halos) "
             "and cross-check with the post caption/tags before naming ANY franchise or character.\n"
@@ -2308,7 +2309,7 @@ async def _extract_multi_images_single_vision_batch(
             " - If the franchise or character names are not 100% certain from the visuals or caption, write 'Unknown / Unconfirmed Series' "
             "and describe the characters strictly by appearance rather than guessing.\n"
             " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script from metadata (NEVER translate or transliterate artist/author names into Thai).\n"
-            " - [Canonical Character Names & Terms]: Use `Japanese / Romaji / accurate Japanese-phonetic Thai` form ONLY for proper character names and unique in-world proper nouns/titles (NEVER output phonetic reading glosses for ordinary common nouns like monster, magic, or magical girl — translate common nouns directly into natural language!). Whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS transcribe `<Kanji>(<furigana>)` and follow that exact printed furigana reading (NEVER guess a conflicting reading or translate a Kanji name literally; if a character is called by both surname and given name across pages, explicitly link both as ONE person so they are never split into two characters!). For English-origin Katakana hero/villain codenames, titles, and system/skill terms, ALWAYS write them cleanly in English (NEVER garbled Thai approximations!). (Thai phonetic rule for native Japanese names: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว; つ [tsu] as สึ/ซึ; keep Japanese diphthongs `-ai/-ei/-ou` smooth.)\n"
+            " - [Canonical Character Names & Terms]: Use `<Kanji>(<furigana>) / <Romaji> / <Accurate Phonetic Thai>` (all three forms!) ONLY for proper character names and unique in-world Japanese proper nouns/titles when Japanese names appear (for non-Japanese/English comics or artwork, keep names verbatim in their original script without inventing Japanese/Romaji glosses; NEVER output phonetic reading glosses for ordinary common nouns like monster, magic, or magical girl — translate common nouns directly into natural language!). Whenever small ruby furigana `<Kanji>(<furigana>)` is printed beside/above a character name, ALWAYS transcribe `<Kanji>(<furigana>)` and follow that exact printed furigana reading (NEVER guess a conflicting reading or translate a Kanji name literally; if a character is called by both surname and given name across pages, explicitly link both as ONE person so they are never split into two characters!). For English-origin Katakana hero/villain codenames, titles, and system/skill terms, ALWAYS write them cleanly in English (NEVER garbled Thai approximations!). (Thai phonetic rule for native Japanese names: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว; つ [tsu] as สึ/ซึ; keep Japanese diphthongs `-ai/-ei/-ou` smooth.)\n"
             "2. [Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX (Right-to-Left, Top-to-Bottom)]:\n"
             " - For each page (Page 1, Page 2, ...), state the exact panel count and summarize only what is literally drawn inside the frame "
             "(note if a face/head is cropped out; on outfit-swap or role-reversal scenes, explicitly bind each character by hair/face & Left/Right position to whose outfit they are currently wearing and cross-check possessives against the dialogue), "
@@ -2490,16 +2491,41 @@ async def _extract_multi_images_single_vision_batch(
         encoded_images.clear()
 
 
+_OCR_ROSTER_GENERIC_KANA_SKIP = frozenset({"まもの", "まりょく", "まほう", "まほうしょうじょ", "マモノ", "マリョク"})
+_OCR_ROSTER_FURI_PAIR_RE = re.compile(
+    r"(?:[\u4E00-\u9FFF]{1,4}|[A-Za-z]{2,18})\s*(?:[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,12})\s*[）)]|[-–—:]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,12}))"
+)
+_OCR_ROSTER_SECTION_PATTERNS = (
+    re.compile(r"((?:#{1,4}\s*)?(?:\*\*)?1\.\s*\[(?:Series\s*/\s*Franchise|Subject\s*/\s*Franchise|การระบุชื่อซีรีส์|Character)[^\]]*\](?:\*\*)?[\s\S]{0,1000}?)(?=\n---+[ \t]*\n|\n(?:#{1,4}\s*)?(?:\*\*)?2\.\s|\n===|\Z)", re.IGNORECASE),
+    re.compile(r"((?:#{1,4}\s*)(?:Series\s*/\s*Franchise|Subject\s*/\s*Franchise|การระบุชื่อซีรีส์|Character\s+Identification)[^\n]*[\s\S]{0,1000}?)(?=\n---+[ \t]*\n|\n(?:#{1,4}\s*)(?:2\.|Page-by-Page|Angle-by-Angle|รายละเอียดเนื้อเรื่อง)|\n===|\Z)", re.IGNORECASE),
+)
+
+
 def _extract_ocr_carryover_roster(ocr_block: str) -> str:
-    """Extracts Series/Franchise & Canonical Character Names from Batch 1 OCR for Batch 2+ continuity."""
+    """Extracts Section 1 Series/Subject & Canonical Character Roster across English/Thai/Markdown OCR formats."""
     if not ocr_block:
         return ""
-    m_id = re.search(
-        r"(1\.\s*\[(?:Series\s*/\s*Franchise|Subject\s*/\s*Franchise)[^\]]*\][\s\S]{0,700}?)(?=\n2\.\s*\[|\n===|\Z)",
-        ocr_block,
-        re.IGNORECASE,
-    )
-    return m_id.group(1).strip()[:700] if m_id else ""
+    for pat in _OCR_ROSTER_SECTION_PATTERNS:
+        m_id = pat.search(ocr_block)
+        if m_id:
+            cand = m_id.group(1).strip()
+            if len(cand) >= 20:
+                return cand[:1000]
+    return ""
+
+
+def _score_ocr_carryover_roster(roster_text: str, batch_idx: int) -> tuple[int, int, int]:
+    """Scores extracted multi-batch rosters by (confirmed_furigana_pairs, confirmed_series, batch_idx)."""
+    if not roster_text:
+        return (0, 0, 0)
+    seen_kana: set[str] = set()
+    for m in _OCR_ROSTER_FURI_PAIR_RE.finditer(roster_text):
+        kana = (m.group(1) or m.group(2) or "").strip()
+        if kana and kana not in _OCR_ROSTER_GENERIC_KANA_SKIP:
+            seen_kana.add(kana)
+    low = roster_text.lower()
+    confirmed_series = 0 if ("unknown / unconfirmed series" in low or "unknown series" in low) else 1
+    return (len(seen_kana), confirmed_series, int(batch_idx))
 
 
 async def extract_multi_images_batch_ocr(
@@ -2536,9 +2562,17 @@ async def extract_multi_images_batch_ocr(
     first_triage_line = ""
     page_offset = 0
     for b_idx, chunk in enumerate(chunks, 1):
+        cur_triage_type = str((shared_triage or {}).get("image_type") or "").strip().lower()
+        is_tech_doc_triage = cur_triage_type in ("code_or_error", "document_table")
+        is_product_triage = (cur_triage_type == "real_world_product")
         chunk_meta = post_meta_hint
-        if carryover_roster:
-            chunk_meta = f"{post_meta_hint}\n\n[Previous Batch Character Roster (keep names 100% consistent)]:\n{carryover_roster}".strip()
+        if carryover_roster and not is_tech_doc_triage:
+            _prev_hdr = (
+                "[Previous Batch Subject / Product Identification (keep details consistent)]:"
+                if is_product_triage
+                else "[Previous Batch Character Roster (keep names 100% consistent)]:"
+            )
+            chunk_meta = f"{post_meta_hint}\n\n{_prev_hdr}\n{carryover_roster}".strip()
         c_out, c_triage = await _extract_multi_images_single_vision_batch(
             chunk,
             post_meta_hint=chunk_meta,
@@ -2549,13 +2583,20 @@ async def extract_multi_images_batch_ocr(
         )
         if shared_triage is None and isinstance(c_triage, dict) and c_triage.get("image_type"):
             shared_triage = c_triage
+        cur_triage_type = str((shared_triage or {}).get("image_type") or "").strip().lower()
+        is_tech_doc_triage = cur_triage_type in ("code_or_error", "document_table")
         if c_out:
             if not first_triage_line:
                 tm = re.search(r"\[ImageTriage:[^\]]+\]", c_out)
                 if tm:
                     first_triage_line = tm.group(0)
-            if not carryover_roster:
-                carryover_roster = _extract_ocr_carryover_roster(c_out)
+            if not is_tech_doc_triage:
+                cand_carry = _extract_ocr_carryover_roster(c_out)
+                if cand_carry and (
+                    (not carryover_roster)
+                    or _score_ocr_carryover_roster(cand_carry, b_idx) > _score_ocr_carryover_roster(carryover_roster, 0)
+                ):
+                    carryover_roster = cand_carry
             body_clean = re.sub(r"^=== Unified Multi-Image Visual & OCR Analysis[^\n]*===\n?", "", c_out).strip()
             body_clean = re.sub(r"^\[ImageTriage:[^\]]+\]\n?", "", body_clean).strip()
             p_start = page_offset + 1
@@ -2567,18 +2608,29 @@ async def extract_multi_images_batch_ocr(
 
     if not batch_outputs:
         return ""
+    final_triage_type = str((shared_triage or {}).get("image_type") or "").strip().lower()
+    final_has_jp = bool((shared_triage or {}).get("has_japanese_dialogue"))
     latest_roster = ""
-    for b_blk in reversed(batch_outputs):
-        cand_r = _extract_ocr_carryover_roster(b_blk)
-        if cand_r:
-            latest_roster = cand_r
-            break
+    best_roster_score = (-1, -1, -1)
+    if final_triage_type not in ("code_or_error", "document_table"):
+        for b_num, b_blk in enumerate(batch_outputs, 1):
+            cand_r = _extract_ocr_carryover_roster(b_blk)
+            if cand_r:
+                sc = _score_ocr_carryover_roster(cand_r, b_num)
+                if sc > best_roster_score:
+                    best_roster_score = sc
+                    latest_roster = cand_r
     triage_prefix = f"{first_triage_line}\n" if first_triage_line else ""
-    roster_prefix = (
-        f"[Verified Full-Thread Character Roster (use these exact Thai spellings throughout summary)]:\n{latest_roster}\n\n"
-        if latest_roster and len(batch_outputs) > 1
-        else ""
-    )
+    if latest_roster and len(batch_outputs) > 1:
+        if final_triage_type == "real_world_product":
+            _final_roster_hdr = "[Verified Full-Thread Subject / Product Identification]:"
+        elif final_triage_type == "manga_comic" or final_has_jp:
+            _final_roster_hdr = "[Verified Full-Thread Character Roster (use these exact Thai spellings throughout summary)]:"
+        else:
+            _final_roster_hdr = "[Verified Full-Thread Character / Subject Roster (keep names consistent throughout summary)]:"
+        roster_prefix = f"{_final_roster_hdr}\n{latest_roster}\n\n"
+    else:
+        roster_prefix = ""
     return f"=== Unified Multi-Image Visual & OCR Analysis ({total_imgs} Images, {len(chunks)} Batches) ===\n{triage_prefix}{roster_prefix}" + "\n\n".join(batch_outputs)
 
 

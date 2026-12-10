@@ -443,5 +443,141 @@ class EmbedSummaryAnchorAndAuthorCleanTests(unittest.TestCase):
         self.assertIsNone(seen_pref[1][1])
 
 
+class MultiBatchRosterCarryoverAndNonMangaSafetyTests(unittest.TestCase):
+    def test_extract_roster_handles_thai_markdown_and_unnumbered_headings(self):
+        b1_thai = (
+            "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+            "[ImageTriage: type=manga_comic | conf=0.99 | has_japanese_dialogue=True]\n"
+            "### 1. [การระบุชื่อซีรีส์และตัวละคร]\n"
+            "* **ชื่อซีรีส์:** テスト漫画 (Test Manga)\n"
+            "* **ตัวละครหลัก:**\n"
+            "* **Aoi (蒼 - あおい) / อาโออิ:** ตัวเอก\n"
+            "* **Ren (蓮 - れん) / เร็น:** เพื่อนสนิท\n"
+            "---\n"
+            "### 2. [รายละเอียดเนื้อเรื่องและบทสนทนาหน้าต่อหน้า]\n"
+            "**หน้า 1** (4 ช่อง)"
+        )
+        extracted_b1 = mc._extract_ocr_carryover_roster(b1_thai)
+        self.assertIn("蒼 - あおい", extracted_b1)
+        self.assertIn("蓮 - れん", extracted_b1)
+        self.assertNotIn("หน้า 1", extracted_b1)
+
+        b2_unnum = (
+            "### Series / Franchise & Character Identification\n"
+            "- **Series / Franchise**: Unknown / Unconfirmed Series\n"
+            "- **Characters Appearing**:\n"
+            "- **蒼** (`Sou`) — wrong onyomi guess\n"
+            "---\n"
+            "### Page-by-Page Story, Framing & Panel-by-Panel Dialogue/SFX\n"
+            "#### Page 13"
+        )
+        extracted_b2 = mc._extract_ocr_carryover_roster(b2_unnum)
+        self.assertIn("Unknown / Unconfirmed Series", extracted_b2)
+        self.assertNotIn("Page 13", extracted_b2)
+
+        # Furigana-confirmed Batch 1 roster MUST outscore un-furigana'd Unknown-Series Batch 2!
+        s1 = mc._score_ocr_carryover_roster(extracted_b1, batch_idx=1)
+        s2 = mc._score_ocr_carryover_roster(extracted_b2, batch_idx=2)
+        self.assertGreater(s1, s2)
+
+    def test_batch1_thai_furigana_roster_carries_to_batch2_and_wins_over_unknown_batch2(self):
+        seen_meta = []
+
+        async def _fake_batch(target_list, post_meta_hint="", pre_triage=None, preencoded_first=None, page_offset=0, total_all_pages=0):
+            seen_meta.append(post_meta_hint)
+            if page_offset == 0:
+                out = (
+                    "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+                    "[ImageTriage: type=manga_comic | conf=0.99 | has_japanese_dialogue=True]\n"
+                    "### 1. [การระบุชื่อซีรีส์และตัวละคร]\n"
+                    "* **ชื่อซีรีส์:** テスト作品\n"
+                    "* **Aoi (蒼 - あおい) / อาโออิ:** ตัวเอก\n"
+                    "* **Ren (蓮 - れん) / เร็น:** เพื่อนสนิท\n"
+                    "---\n"
+                    "### 2. [รายละเอียดเนื้อเรื่อง]\n"
+                    "หน้า 1..12"
+                )
+            else:
+                out = (
+                    "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+                    "[ImageTriage: type=manga_comic | conf=0.99 | has_japanese_dialogue=True]\n"
+                    "### Series / Franchise & Character Identification\n"
+                    "- **Series / Franchise**: Unknown / Unconfirmed Series\n"
+                    "- **蒼** (`Sou`) — unconfirmed guess\n"
+                    "---\n"
+                    "### Page-by-Page Story\n"
+                    "Page 13..24"
+                )
+            return out, {"image_type": "manga_comic", "image_type_confidence": 0.99, "has_japanese_dialogue": True}
+
+        imgs_24 = [(b"img", f"p{i:02d}.jpg", f"https://x.com/i/{i}") for i in range(1, 25)]
+        with (
+            patch.object(mc, "_extract_multi_images_single_vision_batch", side_effect=_fake_batch),
+            patch.object(mc, "release_unused_memory", return_value=(120.0, 118.0)),
+        ):
+            merged = asyncio.run(mc.extract_multi_images_batch_ocr(imgs_24, post_meta_hint="Author / Artist: Test (@t)"))
+
+        # Batch 2 MUST receive Batch 1's extracted Thai-headed roster!
+        self.assertIn("Previous Batch Character Roster", seen_meta[1])
+        self.assertIn("蒼 - あおい", seen_meta[1])
+        # Final prepended Verified Full-Thread Character Roster MUST keep Batch 1's confirmed furigana roster!
+        self.assertIn("Verified Full-Thread Character Roster", merged.splitlines()[2])
+        roster_hdr_block = merged.split("--- Batch 1/")[0]
+        self.assertIn("蒼 - あおい", roster_hdr_block)
+        self.assertNotIn("Sou", roster_hdr_block)
+
+    def test_non_manga_technical_and_product_batches_have_no_manga_roster_hallucination(self):
+        # 1) Technical code/document batches must NEVER inject a Character Roster header!
+        async def _fake_doc_batch(target_list, post_meta_hint="", pre_triage=None, preencoded_first=None, page_offset=0, total_all_pages=0):
+            self.assertNotIn("Character Roster", post_meta_hint)
+            return (
+                "=== Unified Multi-Image Visual & OCR Analysis (8 Images) ===\n"
+                "[ImageTriage: type=document_table | conf=0.94 | has_japanese_dialogue=False]\n"
+                "1. [Financial Summary Table]: Q1 Revenue = $120,000\n"
+                "2. [Details]: Row 1..10",
+                {"image_type": "document_table", "image_type_confidence": 0.94, "has_japanese_dialogue": False},
+            )
+
+        imgs_16 = [(b"doc", f"d{i:02d}.png", f"https://example.com/{i}") for i in range(1, 17)]
+        with (
+            patch.object(mc, "_extract_multi_images_single_vision_batch", side_effect=_fake_doc_batch),
+            patch.object(mc, "release_unused_memory", return_value=(100.0, 99.0)),
+        ):
+            merged_doc = asyncio.run(mc.extract_multi_images_batch_ocr(imgs_16))
+        self.assertNotIn("Character Roster", merged_doc)
+        self.assertNotIn("Thai spellings", merged_doc)
+
+        # 2) Real-world product multi-batch uses neutral Product Identification carryover (no Thai-spelling lock!)
+        seen_prod_meta = []
+
+        async def _fake_prod_batch(target_list, post_meta_hint="", pre_triage=None, preencoded_first=None, page_offset=0, total_all_pages=0):
+            seen_prod_meta.append(post_meta_hint)
+            return (
+                "=== Unified Multi-Image Visual & OCR Analysis (8 Images) ===\n"
+                "[ImageTriage: type=real_world_product | conf=0.96 | has_japanese_dialogue=False]\n"
+                "1. [Subject / Franchise / Product Identification]: Bandai 1/500 Scale Model Kit\n"
+                "2. [Angle-by-Angle Details & Visible Text]: Box art and runner sprues",
+                {"image_type": "real_world_product", "image_type_confidence": 0.96, "has_japanese_dialogue": False},
+            )
+
+        with (
+            patch.object(mc, "_extract_multi_images_single_vision_batch", side_effect=_fake_prod_batch),
+            patch.object(mc, "release_unused_memory", return_value=(100.0, 99.0)),
+        ):
+            merged_prod = asyncio.run(mc.extract_multi_images_batch_ocr(imgs_16))
+        self.assertIn("Previous Batch Subject / Product Identification", seen_prod_meta[1])
+        self.assertIn("Verified Full-Thread Subject / Product Identification", merged_prod)
+        self.assertNotIn("Thai spellings", merged_prod)
+
+    def test_chat_pipeline_path_b_keeps_preview_flash_before_flash_lite(self):
+        from pathlib import Path
+        cp_src = (Path(__file__).resolve().parent.parent / "chat_pipeline.py").read_text(encoding="utf-8")
+        self.assertIn(
+            "(GEMINI_CODE_FLASH_MODEL, GEMINI_PREVIEW_MODEL, GEMINI_SEARCH_MODEL, GEMINI_FALLBACK_MODEL)",
+            cp_src,
+        )
+        self.assertIn('or (is_japanese_or_social_media and "--- Batch 1/" in user_content)', cp_src)
+
+
 if __name__ == "__main__":
     unittest.main()
