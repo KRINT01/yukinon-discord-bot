@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.35"
+MANGA_TRANSLATOR_VERSION = "v17.36"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -809,13 +809,35 @@ def _detect_sequential_badge_shift(
         for c in page_cv
         if int(c["bubble_id"]) > m
         and int(c["bubble_id"]) not in acc
-        and int(c.get("glyph_count") or 0) >= 6
+        and int(c.get("glyph_count") or 0) >= (3 if c.get("is_dark") else 6)
         and not c.get("is_ui_banner")
         and not c.get("is_pastel_label")
     ]
     if unaccounted_trailing:
         all_missing = [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc]
         return True, all_missing
+    # v17.36: Also detect internal sequential shift even when trailing badges were dumped into
+    # `empty_badge_ids`: a trailing real/dark badge (>m) went untranslated while a tiny low-glyph
+    # badge (<=4 glyphs) inside 1..m received a long multi-word dialogue line!
+    trailing_real = [
+        int(c["bubble_id"])
+        for c in page_cv
+        if int(c["bubble_id"]) > m
+        and ((c.get("is_dark") and int(c.get("glyph_count") or 0) >= 4) or int(c.get("glyph_count") or 0) >= 12)
+        and not c.get("is_ui_banner")
+        and not c.get("is_pastel_label")
+    ]
+    if trailing_real:
+        cv_by_id = {int(c["bubble_id"]): c for c in page_cv}
+        for _b_s in raw_bubbles_or_cleaned:
+            if not isinstance(_b_s, dict) or _b_s.get("bubble_id") is None:
+                continue
+            _c_s = cv_by_id.get(int(_b_s["bubble_id"]))
+            if _c_s and (not _c_s.get("is_dark")) and int(_c_s.get("glyph_count") or 0) <= 4:
+                _src_l = len((_b_s.get("source_text") or "").strip())
+                _tr_l = len((_b_s.get("translated_text") or "").strip())
+                if _src_l >= 12 or _tr_l >= 28:
+                    return True, trailing_real
     return False, []
 
 
@@ -826,7 +848,7 @@ async def _recover_omitted_pages_async(
     target_lang_name: str,
     series_context_hint: str = "",
     req_id: str = "",
-    max_pages_to_recover: int = 4,
+    max_pages_to_recover: int = 8,
     accounted_bids_per_page: list[set[int]] | None = None,
 ) -> tuple[list[tuple[list[dict], str]], list[list[dict]]]:
     """
@@ -889,6 +911,8 @@ async def _recover_omitted_pages_async(
             reason_tag = "sequential_shift" if is_shifted else ("missing_rect" if missing_rect_boxes else ("missing_dense_badge" if missing_dense_badges else "severe_drop"))
             partial_suspects.append((p_idx, missing_all, reason_tag))
 
+    _prio = {"sequential_shift": 0, "severe_drop": 1, "missing_rect": 2, "missing_dense_badge": 3}
+    partial_suspects.sort(key=lambda t: (_prio.get(t[2], 9), t[0]))
     targets = zero_suspects + partial_suspects[:max_pages_to_recover]
     if not targets:
         return batch_results, cv_bubbles_per_page
@@ -1435,7 +1459,7 @@ _JP_FURI_BEFORE_KANJI_HON_RE = re.compile(
     r"(?:^|[\s『「“\"])([\u3041-\u3096]{2,8})\s+([\u4E00-\u9FFF]{1,4})\s*(ちゃん|くん|君|さん|様|さま|先輩|せんぱい)"
 )
 _JP_BRACKET_KANJI_FURI_RE = re.compile(
-    r'[『「“"]([\u4E00-\u9FFF]{1,4})\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,10})\s*[）)][』」”"]'
+    r'『([\u4E00-\u9FFF]{1,4})\s*[（(]\s*([\u3041-\u3096\u30A1-\u30FAー]{2,10})\s*[）)]』'
 )
 _THAI_QUOTED_NAME_RE = re.compile(r'["\']([\u0E00-\u0E5B][\u0E00-\u0E5B\s]{2,24}[\u0E00-\u0E5B])["\']')
 _ENG_QUOTED_NAME_RE = re.compile(r'["\']([A-Za-z][A-Za-z0-9\s\-\']{2,24}[A-Za-z0-9])["\']')
@@ -1521,6 +1545,10 @@ def _kana_to_phon_skels(kana: str) -> set[str]:
         trimmed = "".join(m for _, m in raw_seq[:-1])
         if trimmed:
             variants.add(trimmed)
+    if len(raw_seq) >= 3:
+        no_diph = "".join(m for idx_k, (ch_k, m) in enumerate(raw_seq) if idx_k == 0 or ch_k not in ("い", "う", "イ", "ウ"))
+        if no_diph:
+            variants.add(no_diph)
     return {v for v in variants if v}
 
 
@@ -1767,7 +1795,11 @@ def _extract_furigana_confirmed_names_for_thai(
         ]
         if len(bk_furi) == 1 and len(tq_list) == 1:
             k_stem, furi = bk_furi[0]
-            if k_stem not in _JP_GENERIC_HONORIFIC_STEMS and k_stem not in _JP_NON_PERSON_STEMS:
+            if (
+                k_stem not in _JP_GENERIC_HONORIFIC_STEMS
+                and k_stem not in _JP_NON_PERSON_STEMS
+                and _match_thai_name_for_kana_reading(tq_list[0].replace(" ", ""), furi, allow_short=True)
+            ):
                 confirmed[k_stem] = tq_list[0]
                 kana_map[k_stem] = furi
         for kanji_stem, furi, tail_ch in _JP_KANJI_INLINE_FURI_RE.findall(src_t):
@@ -2196,8 +2228,8 @@ async def _polish_single_chunk_gemma_async(
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- รักษาความหมายของการกระทำทางกายภาพและน้ำเสียง/มาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ คงน้ำเสียงคำสั่ง/วิงวอน/ลุ้น (เช่น `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดทอนเป็นประโยคบอกเล่าธรรมดา และห้ามเติมคำเกินหรือหมายเหตุไวยากรณ์ต่อท้ายประโยคเด็ดขาด\n"
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
-            "- ใช้คำลงท้ายให้ตรงเพศและบุคลิกของตัวละครอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม` เด็ดขาด; `Store Owner (male)` ใช้ `ครับ`/กันเอง) และห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ที่มีอยู่ใน `draft` ให้กลายเป็นเพศชาย (`ครับ`/`ผม`) เพราะต้นฉบับ `draft` เห็นเพศตัวละครจากภาพโดยตรง\n"
-            "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อตัวละครภาษาญี่ปุ่นทุกคนให้เขียนเป็นอักษรไทยตามเสียงอ่านคานะที่ถูกต้องให้สม่ำเสมอทุกหน้า (ห้ามสลับไปใช้ Romaji/อังกฤษในบางหน้าและภาษาไทยในบางหน้า และห้ามแต่งชื่อตัวละครที่ไม่ได้อยู่ในหน้าเรื่องขึ้นมาเอง)\n"
+            "- ใช้คำลงท้ายและสรรพนามให้ตรงเพศ บุคลิก และอารมณ์ฉากอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม`; `Store Owner (male)` ใช้ `ครับ`/กันเอง) ห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ใน `draft` เป็นเพศชาย และสำหรับสรรพนาม `お前`/`てめぇ`/`アンタ` ในฉากตกใจ ทะเลาะ หรือต่อสู้ ให้ใช้ `แก` หรือ `นาย` ตามความห้วน/สนิท ห้ามอ่อนลงเป็น `เธอ` เด็ดขาด! นอกจากนี้ คำเปรียบเปรยอย่าง `メス` ที่ใช้กับคนให้แปลเป็นภาษาไทยธรรมชาติ (`ความเป็นหญิง`/`ผู้หญิง`/`เพศหญิง`) ห้ามแปลตรงตัวว่า `ตัวเมีย`/`เพศเมีย`\n"
+            "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อและนามสกุลตัวละครภาษาญี่ปุ่นทุกคนต้องสะกดด้วยพยัญชนะไทยชุดเดียวกันทุกหน้า (ห้ามสลับพยัญชนะไปมา เช่น ค/ก ระหว่างหน้า ห้ามสลับไปใช้ Romaji/อังกฤษ และห้ามตัดหางเสียงติดปากของตัวละคร/มาสคอตให้สั้นลง เช่น คำลงท้าย 2 พยางค์ต้องคงครบทั้ง 2 พยางค์ทุกช่อง)\n"
             "- หากต้นฉบับ `src` มีอักษรญี่ปุ่น OCR เพี้ยนเล็กน้อย หรือ `draft` ขาดหายกลางประโยค ให้ดูบริบทช่องก่อนหน้าแล้วแปลให้ครบสมบูรณ์\n"
             "- เกลา `sum` (บริบทของฉาก) ของแต่ละหน้าในชุดนี้ให้สั้น กระชับ เป็นภาษาไทยสะอาดตาด้วย"
         )
@@ -2401,6 +2433,53 @@ def _strip_stray_post_ellipsis_artifact(src_txt: str, draft_txt: str, polished_t
     return polished_txt
 
 
+_TH_STAMMER_CONS = frozenset("กขฃคฅฆงจฉชซฌญฎฏฐฑฒณดตถทธนบปผฝพฟภมยรลวศษสหฬอฮ")
+_TH_STAMMER_LEAD = frozenset("เแโใไ")
+_TH_STAMMER_FOLLOW = frozenset("\u0e30\u0e31\u0e32\u0e33\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d")
+_JP_STAMMER_NON_SYL = frozenset("ゃゅょぁぃぅぇぉんャュョァィゥェォンー")
+
+
+def _thai_stammer_prefix_for_kana(th_name: str, full_kana: str, prefix_kana: str) -> str:
+    """Dynamically extracts the exact Thai syllable prefix matching a Japanese kana stammer (0 hardcoded names)."""
+    s = (th_name or "").strip()
+    if not s or not full_kana or not prefix_kana:
+        return ""
+    full_m = sum(1 for ch in full_kana if ch not in _JP_STAMMER_NON_SYL and ("\u3041" <= ch <= "\u3096" or "\u30A1" <= ch <= "\u30FA"))
+    pref_m = sum(1 for ch in prefix_kana if ch not in _JP_STAMMER_NON_SYL and ("\u3041" <= ch <= "\u3096" or "\u30A1" <= ch <= "\u30FA"))
+    if full_m < 2 or pref_m < 1 or pref_m >= full_m:
+        return ""
+    syls: list[str] = []
+    i, n = 0, len(s)
+    while i < n:
+        start = i
+        if s[i] in _TH_STAMMER_LEAD:
+            i += 1
+            if i < n and s[i] in _TH_STAMMER_CONS:
+                i += 1
+        elif s[i] in _TH_STAMMER_CONS:
+            i += 1
+        else:
+            i += 1
+            syls.append(s[start:i])
+            continue
+        while i < n and s[i] in _TH_STAMMER_FOLLOW:
+            i += 1
+        if i < n and s[i] in _TH_STAMMER_CONS:
+            nxt = s[i + 1] if (i + 1) < n else ""
+            if nxt == "" and any(c in "\u0e31\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e47\u0e32" or c in _TH_STAMMER_LEAD for c in s[start:i]) and s[start] not in ("ไ", "ใ") and s[i - 1] != "\u0e30":
+                i += 1
+            elif nxt in _TH_STAMMER_LEAD or (nxt in _TH_STAMMER_CONS and (i + 2) < n and s[i + 2] in _TH_STAMMER_FOLLOW):
+                if s[i - 1] != "\u0e30" and s[start] not in ("ไ", "ใ"):
+                    i += 1
+        syls.append(s[start:i])
+    if len(syls) >= full_m:
+        return "".join(syls[:pref_m])
+    if len(syls) >= 2:
+        take = max(1, min(len(syls) - 1, int(round(len(syls) * (pref_m / float(full_m))))))
+        return "".join(syls[:take])
+    return ""
+
+
 def _rescue_stuttered_katakana_codename(
     src_text: str,
     glossary: dict[str, str] | None,
@@ -2568,9 +2647,16 @@ async def _polish_manga_translations_gemma_async(
                     and (_pref, _ks_st) not in seen_stammers
                 ):
                     seen_stammers.add((_pref, _ks_st))
-                    stammer_hint_notes.append(
-                        f"'{_pref}...' matches opening moras of {_ks_st}({_kr_st})={combined_pol_gloss[_ks_st]}"
-                    )
+                    _th_full_st = combined_pol_gloss[_ks_st]
+                    _th_pref_st = _thai_stammer_prefix_for_kana(_th_full_st, _kr_st, _pref)
+                    if _th_pref_st:
+                        stammer_hint_notes.append(
+                            f"'{_pref}...' is a stammer of {_ks_st}({_kr_st})={_th_full_st} -> render '{_pref}...' as '{_th_pref_st}...' (keep ALL syllables, do NOT cut short!)"
+                        )
+                    else:
+                        stammer_hint_notes.append(
+                            f"'{_pref}...' matches opening moras of {_ks_st}({_kr_st})={_th_full_st}"
+                        )
 
     extra_notes: list[str] = []
     if furi_override_notes:

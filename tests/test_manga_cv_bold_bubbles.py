@@ -596,5 +596,57 @@ class MangaCvV42HybridPassA5DarkGuardAndMidgrayHaloTests(unittest.TestCase):
         self.assertEqual(len(det_fc), 0)
 
 
+class MangaCvV43SkullGuardAirbrushTailAndMidgray1280Tests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v43_version_pass_a1_skull_solid_blob_guard_and_pixel_border_no_white_bar(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 43)
+
+        # 1) Pass A1 solid-blob skull guard: white oval containing giant solid black eye/mouth blobs
+        #    (>=28x28, fill >=0.60, >=65% of total ink) + only a few tiny specks MUST be rejected!
+        skull_bgr = np.full((640, 440, 3), 24, dtype=np.uint8)
+        cv2.ellipse(skull_bgr, (220, 300), (105, 115), 0, 0, 360, (252, 252, 252), -1)
+        cv2.ellipse(skull_bgr, (180, 270), (24, 34), 0, 0, 360, (10, 10, 10), -1)
+        cv2.ellipse(skull_bgr, (260, 270), (24, 34), 0, 0, 360, (10, 10, 10), -1)
+        cv2.ellipse(skull_bgr, (220, 355), (20, 36), 0, 0, 360, (10, 10, 10), -1)
+        # 4 tiny edge specks (would previously pass `glyph_count >= 3`)
+        for sx in (150, 165, 275, 290):
+            cv2.rectangle(skull_bgr, (sx, 330), (sx + 5, 338), (15, 15, 15), -1)
+        _, raw_sk = cv2.imencode(".png", skull_bgr)
+        _, det_sk = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_sk.tobytes(), vision_max_dim=640)
+        self.assertEqual(len(det_sk), 0)
+
+        # 2) Pixelated geometric border box (like Page 28 tech frame) must NOT trigger `is_airbrush_oval`
+        #    or stamp a white bar across dark SFX strokes above the bubble!
+        tech_bgr = np.full((600, 420, 3), 252, dtype=np.uint8)
+        # Bold black SFX right above the tech box (y=35..80)
+        cv2.rectangle(tech_bgr, (55, 35), (85, 78), (10, 10, 10), -1)
+        cv2.rectangle(tech_bgr, (105, 35), (145, 78), (10, 10, 10), -1)
+        # Pixelated dashed tech border box at y=95..295, x=45..175
+        for bx in range(45, 175, 14):
+            cv2.rectangle(tech_bgr, (bx, 95), (bx + 9, 102), (18, 18, 18), 2)
+            cv2.rectangle(tech_bgr, (bx, 288), (bx + 9, 295), (18, 18, 18), 2)
+        for by in range(95, 295, 14):
+            cv2.rectangle(tech_bgr, (45, by), (52, by + 9), (18, 18, 18), 2)
+            cv2.rectangle(tech_bgr, (168, by), (175, by + 9), (18, 18, 18), 2)
+        # Interior text glyphs
+        for gy in range(125, 260, 24):
+            cv2.rectangle(tech_bgr, (95, gy), (125, gy + 12), (15, 15, 15), -1)
+        cv_obj = {
+            "bbox_norm": [int(95 * 1000 / 600), int(45 * 1000 / 420), int(295 * 1000 / 600), int(175 * 1000 / 420)],
+            "mask_np": np.full((64, 42), 255, dtype=np.uint8),
+            "rect_fill": 0.90,
+            "solidity": 0.96,
+            "is_dark": False,
+            "is_pastel": False,
+        }
+        meta_tech = {}
+        mcr._refine_cv_bubble_mask_locally_cv2(tech_bgr, cv_obj, 45, 95, 175, 295, meta_out=meta_tech)
+        self.assertFalse(meta_tech.get("is_airbrush_oval"))
+        base_g = cv2.cvtColor(tech_bgr, cv2.COLOR_BGR2GRAY)
+        mcr._clean_exact_cv_bubble_and_build_render_slots_cv2(tech_bgr, base_g, cv_obj, "ทดสอบกรอบ")
+        # Top SFX at (70, 55) MUST remain untouched pitch-black!
+        self.assertLess(int(tech_bgr[55, 70].mean()), 35)
+
+
 if __name__ == "__main__":
     unittest.main()

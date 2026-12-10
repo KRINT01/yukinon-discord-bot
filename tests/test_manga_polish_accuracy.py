@@ -794,6 +794,56 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(len(out_res[1][0]), 4)
 
 
+    def test_v17_36_no_common_noun_furi_hijack_exact_stammer_prefix_and_shift_recovery(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 36))
+
+        # 1) Quoted common noun with furigana (`“金(かね)”` -> `"เงิน"`, `『悪魔具(アクマグ)』` -> `"อุปกรณ์ปีศาจ"`)
+        #    MUST NOT be added to `confirmed` / `kana_map` or hijacked into `"คะเนะ"` by furigana override!
+        p11_bubs = [
+            {"speaker_or_note": "Delinquent (male)", "source_text": '――よう静(せい)… 昨日言った“金(かね)”は持ってきたか？', "translated_text": '...ว่าไงเซย์... "เงิน" ที่บอกเมื่อวาน เอามาหรือเปล่า?'},
+            {"speaker_or_note": "Enemy (female)", "source_text": '『悪魔具(アクマグ)』！', "translated_text": '"อุปกรณ์ปีศาจ"!'},
+            {"speaker_or_note": "Narration", "source_text": '『順一(じゅんいち)』兄は', "translated_text": '"จุนอิจิ" พี่ชาย'},
+        ]
+        conf, kmap = mt._extract_furigana_confirmed_names_for_thai(p11_bubs, return_kana_readings=True)
+        self.assertNotIn("金", conf)
+        self.assertNotIn("金", kmap)
+        self.assertNotIn("悪魔具", conf)
+        self.assertNotIn("悪魔具", kmap)
+        self.assertEqual(conf.get("順一"), "จุนอิจิ")
+        pol_gloss = dict(conf)
+        self.assertEqual(mt._detect_furigana_contradictions_for_thai(p11_bubs, pol_gloss), [])
+
+        # 2) Dynamic Thai syllable stammer prefix computes exact 2-syllable prefix (`ここ` -> `โคโค`, `さゆ` -> `ซายู`)
+        self.assertEqual(mt._thai_stammer_prefix_for_kana("โคโคโระ", "こころ", "ここ"), "โคโค")
+        self.assertEqual(mt._thai_stammer_prefix_for_kana("ซายูริ", "さゆり", "さゆ"), "ซายู")
+        self.assertEqual(mt._thai_stammer_prefix_for_kana("จุนอิจิ", "じゅんいち", "じゅん"), "จุน")
+
+        # 3) `_detect_sequential_badge_shift` catches trailing `is_dark` badge with `glyph_count >= 3`
+        #    AND catches internal shift where `empty_badge_ids` hid a trailing real dark badge while a tiny badge got a long line!
+        page_cv_dk = [
+            {"bubble_id": 1, "glyph_count": 10},
+            {"bubble_id": 2, "glyph_count": 10},
+            {"bubble_id": 3, "glyph_count": 4},
+            {"bubble_id": 4, "glyph_count": 12, "is_dark": True},
+            {"bubble_id": 5, "glyph_count": 4},
+            {"bubble_id": 6, "glyph_count": 4, "is_dark": True},
+        ]
+        shifted_bubs = [
+            {"bubble_id": 1, "source_text": "aaa", "translated_text": "aaa"},
+            {"bubble_id": 2, "source_text": "bbb", "translated_text": "bbb"},
+            {"bubble_id": 3, "source_text": "ccc", "translated_text": "ccc"},
+            {"bubble_id": 4, "source_text": "ddd", "translated_text": "ddd"},
+            {"bubble_id": 5, "source_text": "あの人間を魔物に変容しなさいっ!!!", "translated_text": "จงเปลี่ยนมนุษย์ผู้นั้นให้กลายเป็นอสูรซะ!!!"},
+        ]
+        is_sh, miss_ids = mt._detect_sequential_badge_shift(shifted_bubs, page_cv_dk, {1, 2, 3, 4, 5})
+        self.assertTrue(is_sh)
+        self.assertIn(6, miss_ids)
+        # Even if model put #6 in empty_badge_ids, long dialogue on tiny #5 while trailing #6 is_dark flags shift!
+        is_sh2, _ = mt._detect_sequential_badge_shift(shifted_bubs, page_cv_dk, {1, 2, 3, 4, 5, 6})
+        self.assertTrue(is_sh2)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

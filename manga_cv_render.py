@@ -1025,7 +1025,7 @@ def _inpaint_pastel_bubble_region_cv2(
     )
 
     ink_halo = _fast_dilate_mask_cv2(dark_ink, kernel_half=5)
-    extra_iters = 2 if max(bw, bh) >= 260 else 1
+    extra_iters = 2 if (max(bw, bh) >= 260 or (bg_lum >= 225 and bg_chroma < 10)) else 1
     ink_halo = cv2.dilate(ink_halo, _CV2_K5, iterations=extra_iters)
     if bg_lum < 242 or bg_chroma >= 10:
         near_ink = cv2.dilate(ink_halo, _CV2_K5, iterations=extra_iters + 1)
@@ -1257,10 +1257,10 @@ def _extend_airbrush_oval_tail_cv2(
     if (ix2 - ix1) < 12:
         return rx1, ry1, rx2, ry2, mask_full
 
-    def _scan_dir(direction: int) -> int:
+    def _scan_dir(direction: int) -> tuple[int, np.ndarray | None]:
         step_lim = min(max_ext, (h - ry2) if direction > 0 else ry1)
         if step_lim < 10:
-            return 0
+            return 0, None
         if other_cv_boxes:
             for ox1, oy1, ox2, oy2 in other_cv_boxes:
                 if min(rx2, ox2) - max(rx1, ox1) <= 0:
@@ -1270,7 +1270,7 @@ def _extend_airbrush_oval_tail_cv2(
                 elif direction < 0 and oy2 <= ry1:
                     step_lim = min(step_lim, max(0, ry1 - oy2 - 2))
         if step_lim < 10:
-            return 0
+            return 0, None
         halo_reach = 0
         for dy in range(1, step_lim + 1):
             yy = (ry2 + dy - 1) if direction > 0 else (ry1 - dy)
@@ -1281,49 +1281,67 @@ def _extend_airbrush_oval_tail_cv2(
                 break
             halo_reach = dy
         if halo_reach < 8:
-            return 0
+            return 0, None
         sy1, sy2 = (ry2, ry2 + halo_reach) if direction > 0 else (ry1 - halo_reach, ry1)
         outer_l = gray[sy1:sy2, max(0, rx1 - 6) : ix1]
         outer_r = gray[sy1:sy2, ix2 : min(w, rx2 + 6)]
         if outer_l.size or outer_r.size:
             outer_vals = np.concatenate([outer_l.ravel(), outer_r.ravel()])
             if float(np.percentile(outer_vals, 25)) >= 225.0:
-                return 0
+                return 0, None
         full_strip = gray[sy1:sy2, rx1:rx2]
         dk_ink = np.where(full_strip < 135, np.uint8(255), np.uint8(0))
-        ncc, _, st, _ = cv2.connectedComponentsWithStats(dk_ink, connectivity=8)
+        light_halo_s = full_strip >= 165
+        ncc, lbls_s, st, _ = cv2.connectedComponentsWithStats(dk_ink, connectivity=8)
         max_g = max(48, int(max(w, h) * 0.052))
-        gly_ranges: list[tuple[int, int]] = []
+        gly_items: list[tuple[int, int, int]] = []
         for k in range(1, ncc):
             gx = int(st[k, cv2.CC_STAT_LEFT])
             gy = int(st[k, cv2.CC_STAT_TOP])
             gw = int(st[k, cv2.CC_STAT_WIDTH])
             gh = int(st[k, cv2.CC_STAT_HEIGHT])
             ga = int(st[k, cv2.CC_STAT_AREA])
-            if gx <= 1 or (gx + gw) >= (bw - 1):
+            if gx <= 2 or (gx + gw) >= (bw - 2):
                 continue
-            if 2 <= gw <= max_g and 2 <= gh <= max_g and ga >= 6:
-                d_near = gy if direction > 0 else (halo_reach - (gy + gh))
-                d_far = (gy + gh) if direction > 0 else (halo_reach - gy)
-                gly_ranges.append((d_near, d_far))
-        if len(gly_ranges) < 2:
-            return 0
-        gly_ranges.sort()
-        if gly_ranges[0][0] > max_gap_start:
-            return 0
-        cur_far = gly_ranges[0][1]
-        kept = 1
-        for d_n, d_f in gly_ranges[1:]:
+            if not (3 <= gw <= max_g and 3 <= gh <= max_g and ga >= 8):
+                continue
+            if (max(gw, gh) / float(max(1, min(gw, gh)))) > 3.6 and min(gw, gh) <= 3:
+                continue
+            # v43: Every tail glyph MUST be surrounded by >=55% light halo pixels in its 7x7 ring
+            # (blocks dark hair strands & thick SFX bars while keeping 100% of soft-oval tail kanji!)
+            px1_s, py1_s = max(0, gx - 4), max(0, gy - 4)
+            px2_s, py2_s = min(bw, gx + gw + 4), min(halo_reach, gy + gh + 4)
+            sc_s = (lbls_s[py1_s:py2_s, px1_s:px2_s] == k).astype(np.uint8)
+            ring_s = cv2.dilate(sc_s, _CV2_K7, iterations=1) - sc_s
+            rc_s = float(max(1, int(np.count_nonzero(ring_s))))
+            if (int(np.count_nonzero((ring_s > 0) & light_halo_s[py1_s:py2_s, px1_s:px2_s])) / rc_s) < 0.55:
+                continue
+            d_near = gy if direction > 0 else (halo_reach - (gy + gh))
+            d_far = (gy + gh) if direction > 0 else (halo_reach - gy)
+            gly_items.append((d_near, d_far, k))
+        if len(gly_items) < 2:
+            return 0, None
+        gly_items.sort()
+        if gly_items[0][0] > max_gap_start:
+            return 0, None
+        cur_far = gly_items[0][1]
+        kept_ks = [gly_items[0][2]]
+        for d_n, d_f, k_id in gly_items[1:]:
             if d_n > cur_far + max_gap_start:
                 break
             cur_far = max(cur_far, d_f)
-            kept += 1
-        if kept < 2:
-            return 0
-        return min(halo_reach, cur_far + 6)
+            kept_ks.append(k_id)
+        if len(kept_ks) < 2:
+            return 0, None
+        ext_px = min(halo_reach, cur_far + 6)
+        g_mask_full = np.isin(lbls_s, kept_ks).astype(np.uint8) * 255
+        g_crop = g_mask_full[:ext_px, :] if direction > 0 else g_mask_full[halo_reach - ext_px :, :]
+        # v43: Glyph-targeted mask ONLY (never full-width white bars over hair/body/SFX!)
+        g_dil = cv2.dilate(g_crop, _CV2_K9, iterations=1)
+        return ext_px, g_dil
 
-    ext_dn = _scan_dir(+1)
-    ext_up = _scan_dir(-1)
+    ext_dn, mask_dn = _scan_dir(+1)
+    ext_up, mask_up = _scan_dir(-1)
     if ext_dn == 0 and ext_up == 0:
         return rx1, ry1, rx2, ry2, mask_full
 
@@ -1332,13 +1350,10 @@ def _extend_airbrush_oval_tail_cv2(
     new_h = new_y2 - new_y1
     new_mask = np.zeros((new_h, bw), dtype=np.uint8)
     new_mask[ext_up : ext_up + bh, :] = mask_full
-    tail_spans = ([(ext_up + bh, new_h)] if ext_dn else []) + ([(0, ext_up)] if ext_up else [])
-    for sy_loc, ey_loc in tail_spans:
-        strip_g = gray[new_y1 + sy_loc : new_y1 + ey_loc, rx1:rx2]
-        halo_t = np.where(strip_g >= 165, np.uint8(255), np.uint8(0))
-        halo_t = cv2.morphologyEx(halo_t, cv2.MORPH_CLOSE, _CV2_K7)
-        new_mask[sy_loc:ey_loc, :] = _close_rim_bays_cv2(_fill_mask_holes_cv2(halo_t), gentle=True)
-    new_mask = cv2.morphologyEx(new_mask, cv2.MORPH_CLOSE, _CV2_K7)
+    if ext_dn and mask_dn is not None:
+        new_mask[ext_up + bh : new_h, :] = mask_dn
+    if ext_up and mask_up is not None:
+        new_mask[0:ext_up, :] = mask_up
     return rx1, new_y1, rx2, new_y2, new_mask
 
 def _refine_cv_bubble_mask_locally_cv2(
@@ -1377,6 +1392,7 @@ def _refine_cv_bubble_mask_locally_cv2(
             ex1, ey1, ex2, ey2, ex_m = _extend_airbrush_oval_tail_cv2(img_bgr, x1, y1, x2, y2, m_full, other_cv_boxes=other_cv_boxes)
             if isinstance(meta_out, dict):
                 meta_out["is_airbrush_oval"] = True
+                meta_out["core_y_slice"] = (y1 - ey1, y2 - ey1)
             return ex1, ey1, ex2, ey2, ex_m, orig_fill
         return x1, y1, x2, y2, m_full, orig_fill
 
@@ -1428,7 +1444,7 @@ def _refine_cv_bubble_mask_locally_cv2(
             bdr_m[:, :3] = True
             bdr_m[:, -3:] = True
             win_bdr_p15 = float(np.percentile(win_gray[bdr_m], 15))
-            is_airbrush_oval = (hard_bdr_r <= 0.22 and soft_halo_r >= 0.08 and win_bdr_p15 < 170.0)
+            is_airbrush_oval = (hard_bdr_r <= 0.14 and soft_halo_r >= 0.20 and win_bdr_p15 < 170.0)
     dark_floor = 155 if is_airbrush_oval else 185
     gray_floor = 205 if is_airbrush_oval else 220
     win_dark_full = np.where(win_full_gray < dark_floor, np.uint8(255), np.uint8(0))
@@ -1527,10 +1543,13 @@ def _refine_cv_bubble_mask_locally_cv2(
         np.uint8(255),
         np.uint8(0),
     )
+    _core_ry1, _core_ry2 = ry1, ry2
     if is_airbrush_oval:
         rx1, ry1, rx2, ry2, m_full = _extend_airbrush_oval_tail_cv2(img_bgr, rx1, ry1, rx2, ry2, m_full, other_cv_boxes=other_cv_boxes)
     if isinstance(meta_out, dict):
         meta_out["is_airbrush_oval"] = bool(is_airbrush_oval)
+        if is_airbrush_oval and (ry1 < _core_ry1 or ry2 > _core_ry2):
+            meta_out["core_y_slice"] = (_core_ry1 - ry1, _core_ry2 - ry1)
     return rx1, ry1, rx2, ry2, m_full, new_rect_fill
 
 
@@ -1954,6 +1973,14 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
         fg_rgb = (15, 15, 15)
         stroke_rgb = (bg_bgr[2], bg_bgr[1], bg_bgr[0])
         place_mask = safe_core
+        _cs = _ref_meta.get("core_y_slice")
+        if _cs is not None:
+            _cy1, _cy2 = max(0, int(_cs[0])), min(bh, int(_cs[1]))
+            if (_cy2 - _cy1) >= 24:
+                _core_pm = np.zeros_like(safe_core)
+                _core_pm[_cy1:_cy2, :] = safe_core[_cy1:_cy2, :]
+                if np.any(_core_pm):
+                    place_mask = _core_pm
     else:
         non_chroma = _build_true_chroma_art_shield_cv2(sub_bgr, chroma_thresh=34, is_dark=is_dark)
         rim_art_shield = None

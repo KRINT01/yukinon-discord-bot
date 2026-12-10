@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v42"
+MANGA_CV_RENDER_VERSION = "v43"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -408,8 +408,8 @@ def _extract_and_filter_white_components_cv2(
         is_thought_cloud_cand = (
             (not is_pastel_pass)
             and (vis_gray is not None and vis_chroma is not None)
-            and (0.66 <= solidity < 0.79)
-            and rect_fill >= 0.52
+            and (0.70 <= solidity < 0.79)
+            and rect_fill >= 0.58
             and filled_area <= int(sw * sh * 0.04)
         )
         if solidity < 0.79 and not is_thought_cloud_cand:
@@ -510,6 +510,7 @@ def _extract_and_filter_white_components_cv2(
                 bold_glyphs = 0
                 max_ink_span_v = 0
                 large_art_px = 0
+                solid_blob_px = 0
                 total_ink_v = 0
                 max_bold_dim_v = max(68, int(max(vw_v, vh_v) * 0.075))
                 max_art_span_v = max(85, int(max(vw_v, vh_v) * 0.095))
@@ -522,6 +523,8 @@ def _extract_and_filter_white_components_cv2(
                         total_ink_v += ga_v
                         if gw_v > max_art_span_v or gh_v > max_art_span_v:
                             large_art_px += ga_v
+                        if gw_v >= 28 and gh_v >= 28 and ga_v >= 900 and (ga_v / float(max(1, gw_v * gh_v))) >= 0.60:
+                            solid_blob_px += ga_v
                     if 3 <= gw_v <= 40 and 3 <= gh_v <= 42 and ga_v >= 8:
                         reg_glyphs += 1
                     elif 2 <= gw_v <= 5 and 2 <= gh_v <= 5 and 4 <= ga_v <= 16:
@@ -604,6 +607,11 @@ def _extract_and_filter_white_components_cv2(
                         and max_ink_span_v > max(120, int(max(vw_v, vh_v) * 0.14))
                         and large_art_ratio >= 0.45
                     ):
+                        continue
+                    # v43 Anti-Skull / Solid-Art-Blob Guard & Low-Solidity Collar Guard:
+                    if (not is_bold_display_oval) and (solid_blob_px / float(max(1, total_ink_v))) >= 0.65 and reg_glyphs < 8:
+                        continue
+                    if (not is_thought_cloud_cand) and rect_fill < 0.60 and solidity < 0.74:
                         continue
 
         # Seal concave rim-kanji bays ONLY AFTER passing all validation guards (keeps Page 3 調子乗/思 inside mask!)
@@ -1106,8 +1114,9 @@ def _detect_uncovered_flash_and_open_text_cv2(
     max_bgw = int(round(88 * g_scale))
     max_bgh = int(round(92 * g_scale))
     max_bga = int(round(3600 * g_scale * g_scale))
-    min_giant_dim = int(round(28 * g_scale))
-    min_giant_area = int(round(420 * g_scale * g_scale))
+    min_giant_dim = int(round(22 * g_scale))
+    min_giant_area = int(round(180 * g_scale * g_scale))
+    hi_giant_area = int(round(420 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
     n_cc, lbls, st, _ = cv2.connectedComponentsWithStats(cand_norm, connectivity=8)
@@ -1164,7 +1173,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
         rcnt = float(max(1, int(np.count_nonzero(ring))))
         wr = int(np.count_nonzero((ring > 0) & white_px[py1:py2, px1:px2])) / rcnt
         cr = int(np.count_nonzero((ring > 0) & col_art_px[py1:py2, px1:px2])) / rcnt
-        if wr >= 0.64 and cr <= 0.10:
+        req_wr_s = 0.64 if ga >= hi_giant_area else 0.72
+        if wr >= req_wr_s and cr <= 0.10:
             glyph_mask[py1:py2, px1:px2][sc > 0] = 255
 
     if not np.any(glyph_mask):
@@ -1428,20 +1438,20 @@ def _detect_uncovered_white_halo_whispers_cv2(
         if cl_pts:
             avg_w = sum(g[2] for g in cl_pts) / float(len(cl_pts))
             avg_c = sum(g[3] for g in cl_pts) / float(len(cl_pts))
-            if avg_w < (0.50 if is_color else 0.56) or avg_c > 0.28:
+            if avg_w < (0.50 if is_color else 0.52) or avg_c > 0.28:
                 continue
         if not is_color:
             p25_g = float(np.percentile(vis_gray[ty1:ty2, tx1:tx2], 25))
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
-            is_solid_cloud = (p25_g <= 35.0 and mean_loc_bg <= 112.0) or (p25_g <= 25.0 and mean_loc_bg <= 132.0 and avg_w >= 0.62)
+            is_solid_cloud = avg_w >= 0.56 and ((p25_g <= 35.0 and mean_loc_bg <= 112.0) or (p25_g <= 25.0 and mean_loc_bg <= 132.0 and avg_w >= 0.62))
             is_half_cloud_caption = (avg_w >= 0.62 and ng >= 16 and p25_g <= 65.0 and mean_loc_bg <= 125.0)
             is_midgray_halo_col = (
                 th >= int(tw * 1.90)
                 and tw <= int(vw * 0.075)
                 and ng >= 4
                 and big_g >= 2
-                and avg_w >= 0.60
-                and gfill >= 0.062
+                and avg_w >= 0.52
+                and gfill >= 0.052
                 and p25_g <= 150.0
                 and mean_loc_bg <= 195.0
             )
