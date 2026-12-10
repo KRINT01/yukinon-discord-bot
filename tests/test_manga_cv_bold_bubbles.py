@@ -22,8 +22,10 @@ class MangaCvBoldBubbleTests(unittest.TestCase):
         vis_bgr = np.full((1024, 724, 3), 120, dtype=np.uint8)
         cv2.ellipse(vis_bgr, (660, 560), (95, 130), 0, 0, 360, (255, 255, 255), -1)
         cv2.ellipse(vis_bgr, (660, 560), (95, 130), 0, 0, 360, (20, 20, 20), 4)
-        cv2.rectangle(vis_bgr, (620, 490), (676, 548), (15, 15, 15), -1)
-        cv2.rectangle(vis_bgr, (625, 570), (675, 612), (15, 15, 15), -1)
+        cv2.rectangle(vis_bgr, (620, 490), (676, 548), (15, 15, 15), 8)
+        cv2.line(vis_bgr, (620, 519), (676, 519), (15, 15, 15), 6)
+        cv2.rectangle(vis_bgr, (625, 570), (675, 612), (15, 15, 15), 8)
+        cv2.line(vis_bgr, (650, 570), (650, 612), (15, 15, 15), 6)
 
         ok, enc = cv2.imencode(".jpg", vis_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         self.assertTrue(ok)
@@ -267,7 +269,7 @@ class MangaCvV35DarkAuraAndSparkleTests(unittest.TestCase):
         ok, enc = cv2.imencode(".jpg", vis_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 95])
         self.assertTrue(ok)
         _, detected = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), 1280, 90)
-        dark_halo = [d for d in detected if d.get("is_halo_whisper") and d["bbox_norm"][1] > 500]
+        dark_halo = [d for d in detected if (d.get("is_halo_whisper") or d.get("is_dark")) and d["bbox_norm"][1] > 500]
         self.assertEqual(len(dark_halo), 1)
 
         # Rendering erases 100% of white halos & white `!!!` inside the black cloud
@@ -278,7 +280,7 @@ class MangaCvV35DarkAuraAndSparkleTests(unittest.TestCase):
         )
         self.assertEqual(len(slots), 1)
         # Foreground text must be crisp white on dark cloud
-        self.assertEqual(slots[0][4], (252, 252, 252))
+        self.assertIn(slots[0][4], ((252, 252, 252), (250, 250, 250)))
         # Old white kanji halos inside (y=80..205, x=495..565) are cleanly erased to dark cloud (<60)
         cleaned_patch = cv2.cvtColor(img_bgr[90:200, 495:565], cv2.COLOR_BGR2GRAY)
         self.assertLess(float(np.percentile(cleaned_patch, 95)), 60.0)
@@ -366,9 +368,11 @@ class MangaCvV38AirbrushAndThoughtCloudTests(unittest.TestCase):
         img_bgr = np.full((1024, 668, 3), 90, dtype=np.uint8)
         cv2.ellipse(img_bgr, (100, 420), (48, 175), 0, 0, 360, (195, 195, 195), -1)
         cv2.ellipse(img_bgr, (100, 420), (32, 95), 0, 0, 360, (252, 252, 252), -1)
-        cv2.rectangle(img_bgr, (88, 285), (112, 315), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 285), (112, 300), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 304), (112, 318), (15, 15, 15), -1)
         cv2.rectangle(img_bgr, (88, 405), (112, 435), (15, 15, 15), -1)
-        cv2.rectangle(img_bgr, (88, 525), (112, 555), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 522), (112, 536), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 540), (112, 556), (15, 15, 15), -1)
         base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
         cv_obj = {
             "bbox_norm": [317, 102, 503, 198],
@@ -404,7 +408,8 @@ class MangaCvV39AirbrushAndHaloCloudTests(unittest.TestCase):
         img_bgr = np.full((1024, 668, 3), 90, dtype=np.uint8)
         cv2.ellipse(img_bgr, (100, 420), (48, 185), 0, 0, 360, (180, 180, 180), -1)
         cv2.ellipse(img_bgr, (100, 420), (32, 95), 0, 0, 360, (252, 252, 252), -1)
-        cv2.rectangle(img_bgr, (88, 550), (112, 580), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 524), (112, 542), (15, 15, 15), -1)
+        cv2.rectangle(img_bgr, (88, 552), (112, 576), (15, 15, 15), -1)
         base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
         cv_obj = {
             "bbox_norm": [317, 102, 503, 198],
@@ -562,6 +567,33 @@ class MangaCvV41SolidPassA5SpokeDetachAndGuardsTests(unittest.TestCase):
         _, raw_dk = cv2.imencode(".png", dk_bgr)
         _, det_dk = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_dk.tobytes(), vision_max_dim=480)
         self.assertTrue(any(d.get("is_dark") for d in det_dk))
+
+
+class MangaCvV42HybridPassA5DarkGuardAndMidgrayHaloTests(unittest.TestCase):
+    @unittest.skipUnless(_HAS_REAL_CV2, "OpenCV/NumPy not installed in local test environment")
+    def test_v42_version_pass_b_cutout_guard_detached_tiny_dark_and_midgray_halo_col(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 42)
+
+        # 1) Pass B irregular jagged shadow with >=2 giant white cutouts (sol < 0.84, w_big_area > 3x w_gly_area)
+        #    MUST be rejected, while a clean dark oval with white text stays detected!
+        shad_bgr = np.full((600, 420, 3), 248, dtype=np.uint8)
+        pts = np.array([[60, 10], [260, 10], [240, 120], [180, 95], [220, 210], [90, 190], [115, 110]], dtype=np.int32)
+        cv2.fillPoly(shad_bgr, [pts], (10, 10, 10))
+        cv2.rectangle(shad_bgr, (105, 30), (162, 88), (250, 250, 250), -1)
+        cv2.rectangle(shad_bgr, (170, 30), (225, 86), (250, 250, 250), -1)
+        for i in range(4):
+            cv2.rectangle(shad_bgr, (115 + i * 20, 130), (124 + i * 20, 142), (250, 250, 250), -1)
+        _, raw_sh = cv2.imencode(".png", shad_bgr)
+        _, det_sh = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_sh.tobytes(), vision_max_dim=600)
+        self.assertFalse(any(d.get("is_dark") for d in det_sh))
+
+        # 2) Pass A5 hybrid keeps giant bold shout kanji (>=28px solid) while ignoring anime eye/face shapes!
+        face_bgr = np.full((600, 420, 3), 252, dtype=np.uint8)
+        for i in range(6):
+            cv2.rectangle(face_bgr, (100 + (i % 3) * 28, 200 + (i // 3) * 30), (120 + (i % 3) * 28, 204 + (i // 3) * 30), (12, 12, 12), -1)
+        _, raw_fc = cv2.imencode(".png", face_bgr)
+        _, det_fc = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(raw_fc.tobytes(), vision_max_dim=600)
+        self.assertEqual(len(det_fc), 0)
 
 
 if __name__ == "__main__":

@@ -52,7 +52,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.34"
+MANGA_TRANSLATOR_VERSION = "v17.35"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -876,11 +876,10 @@ async def _recover_omitted_pages_async(
         missing_dense_badges = [
             int(c["bubble_id"])
             for c in page_cv
-            if (not c.get("is_dark"))
-            and (not c.get("is_halo_whisper"))
+            if (not c.get("is_halo_whisper"))
             and (not c.get("is_ui_banner"))
             and (not c.get("is_pastel_label"))
-            and int(c.get("glyph_count") or 0) >= 12
+            and int(c.get("glyph_count") or 0) >= (6 if c.get("is_dark") else 12)
             and int(c["bubble_id"]) not in acc_bids
         ]
         severe_drop = (len(page_cv) >= 2 and len(bubbles) < max(2, int(len(page_cv) * 0.55)))
@@ -1319,6 +1318,32 @@ def _normalize_thai_kinship_phrase(
         )
     return out
 
+_TH_KHUN_NON_NAME_PREFIXES = (
+    "ครู", "แม่", "พ่อ", "ป้า", "ลุง", "ตา", "ยาย", "ปู่", "ย่า", "น้า", "อา",
+    "หมอ", "หนู", "ชาย", "หญิง", "นาย", "เธอ", "เอง", "ก็", "จะ", "ไม่", "ที่",
+    "มา", "ไป", "ทำ", "พูด", "ช่วย", "ว่า", "รู้", "เห็น", "ได้", "ต้อง", "เป็น",
+    "อยู่", "มี", "คะ", "ค่ะ", "ครับ", "นะ", "นี่", "นั้น", "โน้น", "ผู้", "ท่าน",
+    "พี่", "น้อง", "เจ้า", "พระ", "หลวง", "สม", "ค่า", "ภาพ", "สมบัติ", "ธรรม",
+)
+_TH_KHUN_NAME_RE = re.compile(
+    r"(?:^|[\s\x22\x27(\[…,\.\!?\~\-]|ที่|กับ|ของ|ให้|และ|หรือ|ว่า|หา|เจอ|เรียก|บอก)คุณ\s*([\u0E00-\u0E5B]{2,12}?)(?=[\s\x22\x27)\]…,\.\!?\~\-]|ก็|ถึง|ไม่|จะ|ไป|มา|เป็น|คือ|อยู่|เนี่ย|นะ|ล่ะ|แล้ว|และ|กับ|ของ|คน|ใน|สุด|เก่ง|สวย|ดี|คะ|ค่ะ|ครับ|$)"
+)
+
+
+def _extract_thai_name_after_khun(tr_text: str) -> str:
+    """Extracts a Thai character name following `คุณ` (when JP `さん` is localized as `คุณ<Name>`)."""
+    if not tr_text or "คุณ" not in tr_text:
+        return ""
+    for m in _TH_KHUN_NAME_RE.finditer(tr_text):
+        cand = (m.group(1) or "").strip()
+        if not (2 <= len(cand) <= 12) or not THAI_CHAR_REGEX.search(cand):
+            continue
+        if any(cand.startswith(p) for p in _TH_KHUN_NON_NAME_PREFIXES):
+            continue
+        return cand
+    return ""
+
+
 def _extract_thai_name_before_honorific(tr_text: str, th_hon: str) -> str:
     """Extracts a clean Thai character name immediately preceding `th_hon`."""
     if not tr_text or th_hon not in tr_text:
@@ -1376,6 +1401,8 @@ def _build_dialogue_name_glossary_for_thai(flat_bubbles: list[dict]) -> dict[str
             if not th_hon:
                 continue
             th_name = _extract_thai_name_before_honorific(tr_t, th_hon)
+            if not th_name and jp_hon == "さん":
+                th_name = _extract_thai_name_after_khun(tr_t)
             if not th_name:
                 continue
             stem_map = counts.setdefault(jp_stem, {})
@@ -1754,6 +1781,8 @@ def _extract_furigana_confirmed_names_for_thai(
             if th_matched:
                 confirmed[kanji_stem] = th_matched
                 kana_map[kanji_stem] = furi
+            elif matches_speaker and len(furi) >= 2 and kanji_stem not in kana_map:
+                kana_map[kanji_stem] = furi
     if return_kana_readings:
         return confirmed, kana_map
     return confirmed
@@ -1838,11 +1867,16 @@ def _build_combined_thai_glossary(
     if not flat_b:
         return {}
     merged: dict[str, str] = _extract_furigana_confirmed_names_for_thai(flat_b)
+    single_kanji_hon_counts: dict[str, int] = {}
+    for _b_sk in flat_b:
+        for _sk_stem, _ in _JP_HONORIFIC_NAME_RE.findall((_b_sk.get("source_text") or "").strip()):
+            if len(_sk_stem) == 1 and "\u4E00" <= _sk_stem <= "\u9FFF":
+                single_kanji_hon_counts[_sk_stem] = single_kanji_hon_counts.get(_sk_stem, 0) + 1
     for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_b).items():
         if jp_s in _JP_NON_PERSON_STEMS or th_n in ("สัตว์ประหลาด", "มนุษย์", "สาวน้อยเวทมนตร์"):
             continue
         is_single_kanji = (len(jp_s) == 1 and "\u4E00" <= jp_s <= "\u9FFF")
-        if not is_single_kanji:
+        if (not is_single_kanji) or single_kanji_hon_counts.get(jp_s, 0) >= 2:
             merged.setdefault(jp_s, th_n)
     for k, v in _build_katakana_proper_noun_glossary_for_thai(flat_b).items():
         merged.setdefault(k, v)
@@ -2367,6 +2401,30 @@ def _strip_stray_post_ellipsis_artifact(src_txt: str, draft_txt: str, polished_t
     return polished_txt
 
 
+def _rescue_stuttered_katakana_codename(
+    src_text: str,
+    glossary: dict[str, str] | None,
+    target_lang_name: str,
+) -> str:
+    """Rescues broken stuttered Katakana codename bubbles (e.g. `――ピュア… シルバー…が`) using known English codenames before Google NMT."""
+    if not src_text or not glossary:
+        return ""
+    src_kata = "".join(_KATAKANA_REGEX.findall(src_text))
+    if len(src_kata) < 4:
+        return ""
+    for jp_k, en_v in glossary.items():
+        if not en_v or not re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", en_v):
+            continue
+        k_norm = "".join(_KATAKANA_REGEX.findall(jp_k))
+        if len(k_norm) >= 4 and (k_norm == src_kata or k_norm in src_kata):
+            non_kata = re.sub(r"[\u30A0-\u30FF\s\u3000…\.!！?？—―–\-ー]+", "", src_text)
+            if len(non_kata) <= 2:
+                lead = "--" if re.match(r"^[—―–\-]+", src_text.strip()) else ""
+                trail = "..." if re.search(r"[…\.がはをのも]$", src_text.strip()) else ""
+                return f"{lead}{en_v}{trail}"
+    return ""
+
+
 async def _polish_manga_translations_gemma_async(
     batch_results: list[tuple[list[dict], str]],
     target_lang_name: str,
@@ -2636,9 +2694,18 @@ async def _polish_manga_translations_gemma_async(
         tl_code = "th" if target_lang_name.lower() == "thai" else "en"
         session = get_http_session()
         rescued = 0
+        _rescue_gloss = dict(external_glossary or {})
+        if target_lang_name.lower() == "thai":
+            for _rk, _rv in _build_katakana_proper_noun_glossary_for_thai(flat_bubbles).items():
+                _rescue_gloss.setdefault(_rk, _rv)
         for b in still_broken:
             src_q = (b.get("source_text") or "").strip()
             if not src_q:
+                continue
+            _kata_codename_fix = _rescue_stuttered_katakana_codename(src_q, _rescue_gloss, target_lang_name)
+            if _kata_codename_fix:
+                b["translated_text"] = _kata_codename_fix
+                rescued += 1
                 continue
             try:
                 gtrans_host = "translate." + "googleapis.com"
@@ -3557,12 +3624,16 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
         active_chain = [m for m in full_chain if not _is_gemini_model_on_cooldown(m[0])]
         if not active_chain and full_chain:
             active_chain = full_chain
-        # Anchor Batch (Chapter 1, Pages 1-5): prefer stronger GEMINI_PREVIEW_MODEL for sharp ruby furigana
-        # on character introductions while keeping fast flash-lite as immediate parallel hedge & Batch 2+ default!
-        if prefer_anchor_model and GEMINI_PREVIEW_MODEL and not _is_gemini_model_on_cooldown(GEMINI_PREVIEW_MODEL):
-            preview_entries = [m for m in active_chain if m[0] == GEMINI_PREVIEW_MODEL]
-            if preview_entries:
-                active_chain = preview_entries + [m for m in active_chain if m[0] != GEMINI_PREVIEW_MODEL]
+        # Anchor Batch (Chapter 1, Pages 1-5): promote ALL healthy full-tier Flash models (3-flash-preview,
+        # 3.8-flash, 3.6-flash) ahead of flash-lite so a 503 on preview still reads sharp ruby furigana!
+        if prefer_anchor_model:
+            _anchor_order = [m for m in (GEMINI_PREVIEW_MODEL, GEMINI_CODE_FLASH_MODEL, "gemini-3.6-flash") if m and not _is_gemini_model_on_cooldown(m)]
+            if _anchor_order:
+                _anchor_set = set(_anchor_order)
+                _by_name = {m[0]: m for m in active_chain}
+                _promoted = [_by_name[m] for m in _anchor_order if m in _by_name]
+                if _promoted:
+                    active_chain = _promoted + [m for m in active_chain if m[0] not in _anchor_set]
 
         per_call_timeout = min(85.0, 40.0 + (4.5 * num_pages))
         max_wall_budget = 180.0

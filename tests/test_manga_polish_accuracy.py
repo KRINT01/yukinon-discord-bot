@@ -709,6 +709,91 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertFalse(kept_h[0][0][0].get("_suffix_trimmed", False))
 
 
+    def test_v17_35_anchor_flash_promotion_nmt_codename_guard_furi_kana_and_dark_recovery(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 35))
+
+        # 1) `_extract_furigana_confirmed_names_for_thai` records `kana_map["魂"] = "こころ"` even when
+        #    Stage 1 dropped a syllable (`โคโระ`), enabling BOTH furigana contradiction override AND Page 41 `ここ…` stammer!
+        p17_bubs = [
+            {"speaker_or_note": "Kokoro (male)", "source_text": "魂(こころ)後(うし)ろっ!!!!", "translated_text": "โคโระ ข้างหลัง!!!!"},
+            {"speaker_or_note": "Friend (female)", "source_text": "魂ちゃんおはよう", "translated_text": "โคโระจัง อรุณสวัสดิ์"},
+        ]
+        conf, kmap = mt._extract_furigana_confirmed_names_for_thai(p17_bubs, return_kana_readings=True)
+        self.assertEqual(kmap.get("魂"), "こころ")
+        pol_gloss = {"魂": "โคโระ"}
+        overrides = mt._detect_furigana_contradictions_for_thai(p17_bubs, pol_gloss)
+        self.assertEqual(overrides, [("魂", "こころ", "โคโระ")])
+        self.assertNotIn("魂", pol_gloss)
+
+        # 2) Multi-occurrence single-Kanji honorific names (`>= 2` times, including `さん -> คุณ<Name>`)
+        #    carry forward across chapters while 1-off un-furigana'd guesses & common `คุณ...` nouns do NOT lock!
+        ch1_repeat = [
+            (
+                [
+                    {"speaker_or_note": "Friend (female)", "source_text": "純さんこの時間に登校は珍しいね", "translated_text": "แปลกจังนะคะที่คุณจุนมาโรงเรียนเวลานี้เนี่ย"},
+                    {"speaker_or_note": "Boy (male)", "source_text": "純さんすごい", "translated_text": "คุณจุนสุดยอด"},
+                    {"speaker_or_note": "Girl (female)", "source_text": "謎くん", "translated_text": "นาโซะคุง"},
+                ],
+                "s",
+            )
+        ]
+        g_rep = mt._build_combined_thai_glossary(ch1_repeat)
+        self.assertEqual(g_rep.get("純"), "จุน")
+        self.assertNotIn("謎", g_rep)
+        self.assertEqual(mt._extract_thai_name_after_khun("คุณครูมาแล้ว"), "")
+        self.assertEqual(mt._extract_thai_name_after_khun("คุณภาพดีมาก"), "")
+
+        # 3) Katakana-English codename rescue prevents NMT from translating `――ピュア… シルバー…が` into `--เพียว... เงิน...`!
+        rescued_en = mt._rescue_stuttered_katakana_codename(
+            "――ピュア… シルバー…が",
+            {"ピュアシルバー": "Pure Silver"},
+            "Thai",
+        )
+        self.assertIn("Pure Silver", rescued_en)
+        self.assertNotIn("เงิน", rescued_en)
+
+        # 4) `_recover_omitted_pages_async` recovers pages that omitted a real `is_dark` bubble (glyph_count >= 6)!
+        rec_calls = []
+
+        async def _fake_single(src, fn, lang, series_context_hint="", req_id=""):
+            rec_calls.append(fn)
+            return [
+                {"bubble_id": 1, "translated_text": "a"},
+                {"bubble_id": 2, "translated_text": "b"},
+                {"bubble_id": 3, "translated_text": "c"},
+                {"bubble_id": 4, "translated_text": "Pure Silver"},
+            ], "s", [{"bubble_id": i} for i in range(1, 5)]
+
+        pages_2 = [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p2.bin", "p2.jpg")]
+        res_2 = [
+            ([{"bubble_id": 1, "translated_text": "ok"}], "s1"),
+            (
+                [
+                    {"bubble_id": 1, "translated_text": "a"},
+                    {"bubble_id": 2, "translated_text": "b"},
+                    {"bubble_id": 3, "translated_text": "c"},
+                ],
+                "s2",
+            ),
+        ]
+        cv_2 = [
+            [{"bubble_id": 1, "glyph_count": 8}],
+            [
+                {"bubble_id": 1, "glyph_count": 10},
+                {"bubble_id": 2, "glyph_count": 10},
+                {"bubble_id": 3, "glyph_count": 10},
+                {"bubble_id": 4, "glyph_count": 9, "is_dark": True},
+            ],
+        ]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_single):
+            out_res, _ = asyncio.run(
+                mt._recover_omitted_pages_async(pages_2, res_2, cv_2, "Thai", req_id="req-v35-dk")
+            )
+        self.assertEqual(rec_calls, ["p2.jpg"])
+        self.assertEqual(len(out_res[1][0]), 4)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

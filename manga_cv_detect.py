@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v41"
+MANGA_CV_RENDER_VERSION = "v42"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -1093,14 +1093,10 @@ def _detect_uncovered_flash_and_open_text_cv2(
     col_art_px = (vis_chroma >= 28)
     dark_ink = (vis_gray <= 135) & (vis_chroma <= 26)
     white_near = cv2.dilate(white_px.astype(np.uint8), _CV2_K5, iterations=1) > 0
-    # v41: Run CC on solid `dark_ink` (not hollowed by `white_near`) so thick bold shout
-    # strokes keep their full solid area & white-ring ratio while O(1) size filtering skips art!
-    cand_ink = np.where(dark_ink & (cov_vis == 0), np.uint8(255), np.uint8(0))
-    if not np.any(cand_ink):
-        return []
-
-    n_cc, lbls, st, _ = cv2.connectedComponentsWithStats(cand_ink, connectivity=8)
-    if n_cc <= 1:
+    # v42 Hybrid Pass A5: run normal glyphs on `dark_ink & white_near` (blocks anime eyes/faces/legs!),
+    # and run solid `dark_ink` ONLY for giant bold shout kanji (>=28px, area>=420, wr>=0.64, asp<=2.4)!
+    cand_norm = np.where(dark_ink & white_near & (cov_vis == 0), np.uint8(255), np.uint8(0))
+    if not np.any(cand_norm):
         return []
 
     g_scale = max(vw, vh) / 1024.0
@@ -1110,8 +1106,11 @@ def _detect_uncovered_flash_and_open_text_cv2(
     max_bgw = int(round(88 * g_scale))
     max_bgh = int(round(92 * g_scale))
     max_bga = int(round(3600 * g_scale * g_scale))
+    min_giant_dim = int(round(28 * g_scale))
+    min_giant_area = int(round(420 * g_scale * g_scale))
 
     glyph_mask = np.zeros((vh, vw), dtype=np.uint8)
+    n_cc, lbls, st, _ = cv2.connectedComponentsWithStats(cand_norm, connectivity=8)
     for k in range(1, n_cc):
         x1 = int(st[k, cv2.CC_STAT_LEFT])
         y1 = int(st[k, cv2.CC_STAT_TOP])
@@ -1123,8 +1122,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
             14 <= gw <= max_bgw
             and 14 <= gh <= max_bgh
             and 150 <= ga <= max_bga
-            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 3.2
-            and (ga / float(max(1, gw * gh))) >= 0.20
+            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 2.4
+            and (ga / float(max(1, gw * gh))) >= 0.22
         )
         is_punct = (2 <= gw <= 8 and 2 <= gh <= 8 and 4 <= ga <= 36)
         if not (is_char or is_bold_char or is_punct):
@@ -1134,13 +1133,38 @@ def _detect_uncovered_flash_and_open_text_cv2(
         px1, py1 = max(0, x1 - 4), max(0, y1 - 4)
         px2, py2 = min(vw, x1 + gw + 4), min(vh, y1 + gh + 4)
         sc = (lbls[py1:py2, px1:px2] == k).astype(np.uint8)
-        if not np.any((sc > 0) & white_near[py1:py2, px1:px2]):
-            continue
         ring = cv2.dilate(sc, _CV2_K7, iterations=1) - sc
         rcnt = float(max(1, int(np.count_nonzero(ring))))
         wr = int(np.count_nonzero((ring > 0) & white_px[py1:py2, px1:px2])) / rcnt
         cr = int(np.count_nonzero((ring > 0) & col_art_px[py1:py2, px1:px2])) / rcnt
         if wr >= 0.56 and cr <= 0.12:
+            glyph_mask[py1:py2, px1:px2][sc > 0] = 255
+
+    cand_solid = np.where(dark_ink & (cov_vis == 0), np.uint8(255), np.uint8(0))
+    n_sc, slbls, sst, _ = cv2.connectedComponentsWithStats(cand_solid, connectivity=8)
+    for k in range(1, n_sc):
+        x1 = int(sst[k, cv2.CC_STAT_LEFT])
+        y1 = int(sst[k, cv2.CC_STAT_TOP])
+        gw = int(sst[k, cv2.CC_STAT_WIDTH])
+        gh = int(sst[k, cv2.CC_STAT_HEIGHT])
+        ga = int(sst[k, cv2.CC_STAT_AREA])
+        if not (
+            (gw >= min_giant_dim or gh >= min_giant_dim)
+            and 16 <= gw <= max_bgw
+            and 16 <= gh <= max_bgh
+            and min_giant_area <= ga <= max_bga
+            and (max(gw, gh) / float(max(1, min(gw, gh)))) <= 2.4
+            and (ga / float(max(1, gw * gh))) >= 0.22
+        ):
+            continue
+        px1, py1 = max(0, x1 - 4), max(0, y1 - 4)
+        px2, py2 = min(vw, x1 + gw + 4), min(vh, y1 + gh + 4)
+        sc = (slbls[py1:py2, px1:px2] == k).astype(np.uint8)
+        ring = cv2.dilate(sc, _CV2_K7, iterations=1) - sc
+        rcnt = float(max(1, int(np.count_nonzero(ring))))
+        wr = int(np.count_nonzero((ring > 0) & white_px[py1:py2, px1:px2])) / rcnt
+        cr = int(np.count_nonzero((ring > 0) & col_art_px[py1:py2, px1:px2])) / rcnt
+        if wr >= 0.64 and cr <= 0.10:
             glyph_mask[py1:py2, px1:px2][sc > 0] = 255
 
     if not np.any(glyph_mask):
@@ -1411,9 +1435,19 @@ def _detect_uncovered_white_halo_whispers_cv2(
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
             is_solid_cloud = (p25_g <= 35.0 and mean_loc_bg <= 112.0) or (p25_g <= 25.0 and mean_loc_bg <= 132.0 and avg_w >= 0.62)
             is_half_cloud_caption = (avg_w >= 0.62 and ng >= 16 and p25_g <= 65.0 and mean_loc_bg <= 125.0)
-            if ng < 8 and not (is_solid_cloud and avg_w >= 0.60):
+            is_midgray_halo_col = (
+                th >= int(tw * 1.90)
+                and tw <= int(vw * 0.075)
+                and ng >= 4
+                and big_g >= 2
+                and avg_w >= 0.60
+                and gfill >= 0.062
+                and p25_g <= 150.0
+                and mean_loc_bg <= 195.0
+            )
+            if ng < 8 and not (is_solid_cloud and avg_w >= 0.60) and not is_midgray_halo_col:
                 continue
-            if not (is_solid_cloud or is_half_cloud_caption):
+            if not (is_solid_cloud or is_half_cloud_caption or is_midgray_halo_col):
                 continue
 
         raw_clusters.append({"x1": tx1, "y1": ty1, "x2": tx2, "y2": ty2, "ng": int(ng)})
@@ -2315,6 +2349,8 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
             w_dot = 0
             w_big = 0
             w_streak = 0
+            w_gly_area = 0
+            w_big_area = 0
             for k_d in range(1, vn_cc_d):
                 gw_d = int(vst_d[k_d, cv2.CC_STAT_WIDTH])
                 gh_d = int(vst_d[k_d, cv2.CC_STAT_HEIGHT])
@@ -2326,13 +2362,18 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                     w_streak += 1
                 elif 3 <= gw_d <= 36 and 3 <= gh_d <= 38 and ga_d >= 8:
                     w_gly += 1
+                    w_gly_area += ga_d
                 elif 2 <= gw_d <= 5 and 2 <= gh_d <= 5 and 4 <= ga_d <= 16:
                     w_dot += 1
                 elif max(gw_d, gh_d) > 48 and ga_d > 220:
                     w_big += 1
+                    w_big_area += ga_d
             if w_gly < 3 or w_streak >= max(4, w_gly):
                 return None
             if w_big >= 2 and (w_gly + w_dot) < w_big * 3:
+                return None
+            v_br_rat = float(np.count_nonzero(v_br_d)) / float(max(1, int(np.count_nonzero(vin_d))))
+            if sol_d < 0.84 and ((w_big >= 2 and w_big_area > w_gly_area * 3) or v_br_rat > 0.34):
                 return None
 
             already_covered[by1:by2, bx1:bx2] |= f_crop
@@ -2435,6 +2476,93 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                             )
                             if sub_ok is not None:
                                 detected.append(sub_ok)
+
+        # Pass B2 (v42): Detach compact pitch-black speech ovals fused to thin panel borders
+        inv_d = cv2.bitwise_not(dark_bin)
+        ni_d, il_d, ist_d, _ = cv2.connectedComponentsWithStats(inv_d, connectivity=4)
+        db_hf = dark_bin.copy()
+        for ik_d in range(1, ni_d):
+            ia_d = int(ist_d[ik_d, cv2.CC_STAT_AREA])
+            ix_d, iy_d = int(ist_d[ik_d, cv2.CC_STAT_LEFT]), int(ist_d[ik_d, cv2.CC_STAT_TOP])
+            iw_d, ih_d = int(ist_d[ik_d, cv2.CC_STAT_WIDTH]), int(ist_d[ik_d, cv2.CC_STAT_HEIGHT])
+            if ia_d <= 140 and ix_d > 0 and iy_d > 0 and (ix_d + iw_d) < sw and (iy_d + ih_d) < sh:
+                db_hf[il_d == ik_d] = 255
+        nd_h, dl_h, dst_h, _ = cv2.connectedComponentsWithStats(db_hf, connectivity=4)
+        dm_h = _collect_margin_labels_cv2(dl_h, dst_h, sw, sh, max_area_px, edge_pad=1)
+        m_ids_h = [m for m in dm_h if m > 0]
+        if m_ids_h:
+            mm_h = np.isin(dl_h, m_ids_h).astype(np.uint8) * 255
+            mm_op = cv2.morphologyEx(mm_h, cv2.MORPH_OPEN, _CV2_ELLIPSE_7)
+            on_h, ol_h, ost_h, _ = cv2.connectedComponentsWithStats(mm_op, connectivity=4)
+            for j_h in range(1, on_h):
+                ox_h = int(ost_h[j_h, cv2.CC_STAT_LEFT])
+                oy_h = int(ost_h[j_h, cv2.CC_STAT_TOP])
+                ow_h = int(ost_h[j_h, cv2.CC_STAT_WIDTH])
+                oh_h = int(ost_h[j_h, cv2.CC_STAT_HEIGHT])
+                oa_h = int(ost_h[j_h, cv2.CC_STAT_AREA])
+                if not (10 <= ow_h <= int(sw * 0.22) and 12 <= oh_h <= int(sh * 0.22) and 110 <= oa_h <= 1400):
+                    continue
+                if ox_h <= 2 or oy_h <= 2 or (ox_h + ow_h) >= (sw - 2) or (oy_h + oh_h) >= (sh - 2):
+                    continue
+                sf_h = np.where(ol_h[oy_h : oy_h + oh_h, ox_h : ox_h + ow_h] == j_h, np.uint8(255), np.uint8(0))
+                if int(np.count_nonzero(sf_h & already_covered[oy_h : oy_h + oh_h, ox_h : ox_h + ow_h])) > oa_h * 0.15:
+                    continue
+                rf_h = oa_h / float(max(1, ow_h * oh_h))
+                cnts_h, _ = cv2.findContours(sf_h, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+                if not cnts_h:
+                    continue
+                mc_h = max(cnts_h, key=cv2.contourArea)
+                sol_h = cv2.contourArea(mc_h) / max(1.0, cv2.contourArea(cv2.convexHull(mc_h)))
+                if rf_h < 0.68 or sol_h < 0.85:
+                    continue
+                s_vals_h = small_sat[oy_h : oy_h + oh_h, ox_h : ox_h + ow_h][sf_h > 0]
+                if s_vals_h.size == 0 or float(s_vals_h.mean()) >= 22.0:
+                    continue
+                bg_p25_h = float(np.percentile(small_gray[oy_h : oy_h + oh_h, ox_h : ox_h + ow_h][sf_h > 0], 25))
+                if bg_p25_h > 25.0:
+                    continue
+                vy1_h = max(0, int(round((oy_h / float(sh)) * vh_d)))
+                vx1_h = max(0, int(round((ox_h / float(sw)) * vw_d)))
+                vy2_h = min(vh_d, int(round(((oy_h + oh_h) / float(sh)) * vh_d)))
+                vx2_h = min(vw_d, int(round(((ox_h + ow_h) / float(sw)) * vw_d)))
+                if (vx2_h - vx1_h) < 12 or (vy2_h - vy1_h) < 12:
+                    continue
+                vm_h = cv2.resize(sf_h, (vx2_h - vx1_h, vy2_h - vy1_h), interpolation=cv2.INTER_NEAREST)
+                vin_h = cv2.erode(vm_h, _CV2_K5, iterations=1)
+                if not np.any(vin_h):
+                    continue
+                v_br_h = np.where((vin_h > 0) & (vis_gray[vy1_h:vy2_h, vx1_h:vx2_h] >= 185) & (vis_chroma[vy1_h:vy2_h, vx1_h:vx2_h] < 35), np.uint8(255), np.uint8(0))
+                ncc_h, _, vst_h, _ = cv2.connectedComponentsWithStats(v_br_h, connectivity=8)
+                wg_h = 0
+                wb_h = 0
+                ws_h = 0
+                for kh_i in range(1, ncc_h):
+                    gwh, ghh, gah = int(vst_h[kh_i, cv2.CC_STAT_WIDTH]), int(vst_h[kh_i, cv2.CC_STAT_HEIGHT]), int(vst_h[kh_i, cv2.CC_STAT_AREA])
+                    asph = max(gwh, ghh) / float(max(1, min(gwh, ghh)))
+                    fillh = gah / float(max(1, gwh * ghh))
+                    if (min(gwh, ghh) <= 5 and asph > 2.8 and (fillh < 0.55 or max(gwh, ghh) > 26)):
+                        ws_h += 1
+                    elif 4 <= gwh <= 32 and 4 <= ghh <= 34 and gah >= 12:
+                        wg_h += 1
+                    elif max(gwh, ghh) > 42 and gah > 180:
+                        wb_h += 1
+                br_rat_h = float(np.count_nonzero(v_br_h)) / float(max(1, int(np.count_nonzero(vin_h))))
+                if wg_h >= 2 and wb_h == 0 and ws_h == 0 and 0.06 <= br_rat_h <= 0.48:
+                    already_covered[oy_h : oy_h + oh_h, ox_h : ox_h + ow_h] |= sf_h
+                    detected.append({
+                        "bbox_norm": [
+                            int(round((oy_h / float(sh)) * 1000.0)),
+                            int(round((ox_h / float(sw)) * 1000.0)),
+                            int(round(((oy_h + oh_h) / float(sh)) * 1000.0)),
+                            int(round(((ox_h + ow_h) / float(sw)) * 1000.0)),
+                        ],
+                        "mask_np": sf_h,
+                        "rect_fill": rf_h,
+                        "solidity": sol_h,
+                        "glyph_count": wg_h,
+                        "is_dark": True,
+                        "is_pastel": False,
+                    })
 
     # Pass A5 (v23) vs Pass C:
     # - When classic white/dark bubbles exist (standard manga pages), run Pass A5 strictly on
