@@ -55,7 +55,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.38"
+MANGA_TRANSLATOR_VERSION = "v17.39"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -674,9 +674,13 @@ def _dedupe_hallucinated_page_bubbles(
         for src_key, idxs in groups.items():
             if len(idxs) <= 1:
                 continue
-            best_i = max(idxs, key=lambda ii: (not _is_outlined_or_halo(bubbles[ii].get("bubble_id")), _cv_text_score(bubbles[ii]), -ii))
+            def _is_pastel_cv(bid) -> bool:
+                c_p = cv_by_id.get(int(bid)) if bid is not None else None
+                return bool(c_p and c_p.get("is_pastel"))
+
+            best_i = max(idxs, key=lambda ii: ((not _is_outlined_or_halo(bubbles[ii].get("bubble_id"))) and (not _is_pastel_cv(bubbles[ii].get("bubble_id"))), _cv_text_score(bubbles[ii]), -ii))
             best_bid = bubbles[best_i].get("bubble_id")
-            best_is_classic = not _is_outlined_or_halo(best_bid)
+            best_is_classic = (not _is_outlined_or_halo(best_bid)) and (not _is_pastel_cv(best_bid))
             for ii in idxs:
                 if ii == best_i:
                     continue
@@ -684,7 +688,7 @@ def _dedupe_hallucinated_page_bubbles(
                 if (
                     _is_weak_cv_badge(cand_bid)
                     or _are_cv_bubbles_adjacent(best_bid, cand_bid)
-                    or (best_is_classic and _is_outlined_or_halo(cand_bid))
+                    or (best_is_classic and (_is_outlined_or_halo(cand_bid) or _is_pastel_cv(cand_bid)))
                 ):
                     drop_idx.add(ii)
 
@@ -958,14 +962,72 @@ async def _recover_omitted_pages_async(
             and int(c.get("glyph_count") or 0) >= (6 if c.get("is_dark") else 12)
             and int(c["bubble_id"]) not in acc_bids
         ]
+        # v17.39: Detect classic enclosed white speech bubbles omitted via adjacent merge (Pages 30 & 37)
+        # or skipped completely without even entering empty_badge_ids (Page 39)!
+        cv_by_id_p = {int(c["bubble_id"]): c for c in page_cv if c.get("bubble_id") is not None}
+        missing_speech_bubbles: list[int] = []
+        merged_bubble_omissions: list[int] = []
+        for c in page_cv:
+            cid_i = int(c["bubble_id"])
+            if cid_i in returned_bids:
+                continue
+            if (
+                c.get("is_dark") or c.get("is_pastel") or c.get("is_outlined_text")
+                or c.get("is_halo_whisper") or c.get("is_ui_banner") or c.get("is_pastel_label")
+            ):
+                continue
+            gly_c = int(c.get("glyph_count") or 0)
+            sol_c = float(c.get("solidity") or 0.0)
+            rf_c = float(c.get("rect_fill") or 0.0)
+            bb_c = c.get("bbox_norm")
+            area_c = (
+                (max(0, bb_c[2] - bb_c[0]) * max(0, bb_c[3] - bb_c[1])) / 1_000_000.0
+                if (isinstance(bb_c, (list, tuple)) and len(bb_c) == 4)
+                else 0.0
+            )
+            if gly_c < 5 or sol_c < 0.85 or rf_c < 0.62 or area_c < 0.0035:
+                continue
+            if cid_i not in acc_bids and sol_c >= 0.86 and rf_c >= 0.65 and area_c >= 0.004:
+                missing_speech_bubbles.append(cid_i)
+            if isinstance(bb_c, (list, tuple)) and len(bb_c) == 4:
+                cy1, cx1, cy2, cx2 = bb_c
+                ccx, ccy = (cx1 + cx2) / 2.0, (cy1 + cy2) / 2.0
+                for _b_ret in bubbles:
+                    _rbid = _b_ret.get("bubble_id")
+                    _rc = cv_by_id_p.get(int(_rbid)) if _rbid is not None else None
+                    _rbb = (_rc or {}).get("bbox_norm")
+                    if not (isinstance(_rbb, (list, tuple)) and len(_rbb) == 4):
+                        continue
+                    ry1, rx1, ry2, rx2 = _rbb
+                    gap_x = max(0, max(cx1, rx1) - min(cx2, rx2))
+                    gap_y = max(0, max(cy1, ry1) - min(cy2, ry2))
+                    dist = ((ccx - (rx1 + rx2) / 2.0) ** 2 + (ccy - (ry1 + ry2) / 2.0) ** 2) ** 0.5
+                    if (gap_x <= 60 and gap_y <= 60) or dist <= 240.0:
+                        _rsrc = (_b_ret.get("source_text") or "").strip()
+                        _rtr = (_b_ret.get("translated_text") or "").strip()
+                        _has_multi_clause = bool(re.search(r"[？?！!…。\.\-—―]", _rsrc[1:-1])) if len(_rsrc) >= 16 else False
+                        if (len(_rsrc) >= 16 and _has_multi_clause) or len(_rtr) >= 34:
+                            merged_bubble_omissions.append(cid_i)
+                            break
+
         severe_drop = (len(page_cv) >= 2 and len(bubbles) < max(2, int(len(page_cv) * 0.55)))
         is_shifted, shift_missing = _detect_sequential_badge_shift(bubbles, page_cv, acc_bids)
-        if is_shifted or missing_rect_boxes or missing_dense_badges or severe_drop:
-            missing_all = shift_missing or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
-            reason_tag = "sequential_shift" if is_shifted else ("missing_rect" if missing_rect_boxes else ("missing_dense_badge" if missing_dense_badges else "severe_drop"))
+        if is_shifted or missing_rect_boxes or missing_dense_badges or severe_drop or merged_bubble_omissions or missing_speech_bubbles:
+            missing_all = shift_missing or merged_bubble_omissions or missing_speech_bubbles or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
+            reason_tag = (
+                "sequential_shift" if is_shifted else (
+                    "missing_rect" if missing_rect_boxes else (
+                        "missing_dense_badge" if missing_dense_badges else (
+                            "merged_bubble_omission" if merged_bubble_omissions else (
+                                "missing_speech_bubble" if missing_speech_bubbles else "severe_drop"
+                            )
+                        )
+                    )
+                )
+            )
             partial_suspects.append((p_idx, missing_all, reason_tag))
 
-    _prio = {"sequential_shift": 0, "severe_drop": 1, "missing_rect": 2, "missing_dense_badge": 3}
+    _prio = {"sequential_shift": 0, "severe_drop": 1, "missing_rect": 2, "missing_dense_badge": 3, "merged_bubble_omission": 4, "missing_speech_bubble": 5}
     partial_suspects.sort(key=lambda t: (_prio.get(t[2], 9), t[0]))
     targets = zero_suspects + partial_suspects[:max_pages_to_recover]
     if not targets:
@@ -1918,11 +1980,16 @@ def _build_katakana_proper_noun_glossary_for_thai(flat_bubbles: list[dict]) -> d
             continue
         src_stripped = re.sub(r'[\s『』「」“”"\'・!！?？…—–\-]+', "", src_t)
         if _JP_KATA_PROPER_RE.fullmatch(src_stripped):
+            # v17.39: Skip repetitive Katakana laughter/SFX (e.g. `シシシッ -> หึๆๆ`)
+            if re.fullmatch(r"([\u30A1-\u30FA]{1,2})\1{2,}[ッー]*", src_stripped):
+                continue
             tr_trim = re.sub(r'^[\s"\'!?.,…\-]+|[\s"\'!?.,…\-]+$', "", tr_t).strip()
             if 3 <= len(tr_trim) <= 28 and re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", tr_trim):
                 m = counts.setdefault(src_stripped, {})
                 m[tr_trim] = m.get(tr_trim, 0) + 3
                 first_seen.setdefault((src_stripped, tr_trim), idx_b)
+                continue
+            if "ๆ" in tr_t:
                 continue
             tr_clean = re.sub(r'[\s"\'!?.,…\-]+', "", tr_t)
             if 4 <= len(tr_clean) <= 22 and re.fullmatch(r"[\u0E00-\u0E5B]+", tr_clean):
@@ -1947,6 +2014,26 @@ def _build_katakana_proper_noun_glossary_for_thai(flat_bubbles: list[dict]) -> d
                 m = counts.setdefault(kt, {})
                 m[tq_list[0]] = m.get(tq_list[0], 0) + 2
                 first_seen.setdefault((kt, tq_list[0]), idx_b)
+    # v17.39: Pass 2 — if an already-discovered Katakana anchor (>=4 chars) appears in unbracketed
+    # dialogue alongside a clean Capitalized English proper name/codename, prefer that clean English form!
+    _en_codename_re = re.compile(r"\b[A-Z][a-z]{2,}(?:[ \t-][A-Z][a-z]{2,}){0,2}\b")
+    _en_non_codename = frozenset({"The", "This", "That", "Yes", "No", "Wait", "Stop", "What", "Who", "Why", "How", "Hey", "Hello", "Sorry", "Thanks", "Please", "Chapter", "Page", "Part", "Episode"})
+    for idx_b, b in enumerate(flat_bubbles):
+        src_t = (b.get("source_text") or "").strip()
+        tr_t = (b.get("_raw_translated_text") or b.get("translated_text") or "").strip()
+        if not src_t or not tr_t:
+            continue
+        en_cands = [e.strip() for e in _en_codename_re.findall(tr_t) if e.strip() not in _en_non_codename]
+        if len(en_cands) != 1:
+            continue
+        en_val = en_cands[0]
+        matched_kts = [kt for kt in counts if len(kt) >= 4 and kt in src_t]
+        if len(matched_kts) == 1:
+            kt_hit = matched_kts[0]
+            m = counts[kt_hit]
+            m[en_val] = m.get(en_val, 0) + 3
+            first_seen.setdefault((kt_hit, en_val), idx_b)
+
     canonical: dict[str, str] = {}
     for kt, name_counts in counts.items():
         best_val = max(
@@ -3619,16 +3706,27 @@ def _build_cross_batch_manga_carryover_hint(
                 unconfirmed_single_kanji_th[th_n] = confirmed_furi[jp_s]
         gloss = _build_combined_thai_glossary(completed_results, degraded_flags=degraded_flags)
         if gloss:
-            pairs = [
-                f"{k}({kana_readings[k]})={v}" if k in kana_readings else f"{k}={v}"
-                for k, v in list(gloss.items())[:12]
-            ]
-            notes.append(
-                "Character names & codenames seen in earlier pages (keep spelling consistent, and resolve truncated "
-                "kana stammers only when they match the start of a name/codename listed here; if printed ruby "
-                "furigana on a new page shows a different reading, follow the printed ruby furigana): "
-                + ", ".join(pairs)
-            )
+            locked_pairs: list[str] = []
+            kata_thai_advisory: list[str] = []
+            for k, v in list(gloss.items())[:14]:
+                is_pure_kata_key = bool(_JP_KATA_PROPER_RE.fullmatch(k))
+                is_en_val = bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", v or ""))
+                if is_pure_kata_key and not is_en_val:
+                    kata_thai_advisory.append(f"{k} (draft={v})")
+                else:
+                    locked_pairs.append(f"{k}({kana_readings[k]})={v}" if k in kana_readings else f"{k}={v}")
+            if locked_pairs:
+                notes.append(
+                    "Character names & codenames seen in earlier pages (keep spelling consistent, and resolve truncated "
+                    "kana stammers only when they match the start of a name/codename listed here; if printed ruby "
+                    "furigana on a new page shows a different reading, follow the printed ruby furigana): "
+                    + ", ".join(locked_pairs[:12])
+                )
+            if kata_thai_advisory:
+                notes.append(
+                    "Katakana codenames (prefer clean English if it is an English-origin codename/alias; otherwise keep consistent Thai): "
+                    + ", ".join(kata_thai_advisory[:6])
+                )
     recent_sums = []
     for _, s in completed_results[-2:]:
         sc = (s or "").strip()
@@ -4544,6 +4642,25 @@ def _extract_root_tweet_id_from_embed_meta(embed_meta_sections: list[str]) -> st
     return m.group(1) if m else ""
 
 
+_VERIFIED_ROSTER_FURI_RE = re.compile(r"[\u4E00-\u9FFF]{1,4}\s*[（(][\u3041-\u3096\u30A1-\u30FAー]{2,10}[）)]")
+
+
+def _extract_verified_visual_roster_from_cached_ocr(cached_ocr: str) -> str:
+    """Extracts a verified Gemini Tier 1 `[Verified Full-Thread Character Roster]` strictly when it has >=1 confirmed `<Kanji>(<kana>)` furigana pair."""
+    if not cached_ocr or "[VisionFallback: non_gemini]" in cached_ocr:
+        return ""
+    m_verified = re.search(
+        r"\[Verified Full-Thread Character Roster[^\]]*\]:\s*([\s\S]{0,950}?)(?=\n\n---|\Z)",
+        cached_ocr,
+    )
+    if not m_verified:
+        return ""
+    roster_txt = m_verified.group(1).strip()
+    if not _VERIFIED_ROSTER_FURI_RE.search(roster_txt):
+        return ""
+    return roster_txt[:820]
+
+
 async def process_manga_translation_request(ctx_or_message, user_prompt: str):
     """
     Translates 1 to 48 manga pages (up to 12-part X threads; 6-page Vision batches at
@@ -4666,15 +4783,23 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                 context_hints.append(_clean_meta_h[:600])
         if cached_hit and channel and getattr(channel, "id", None):
             cached_ocr = get_cached_channel_attachments(channel.id, ttl_sec=1800, max_total_chars=5000)
-            # On social-embed manga threads with Japanese dialogue, skip low-res pre-OCR name guesses so
-            # full-res 1280px Anchor Batch reads printed ruby furigana cleanly without pre-OCR bias!
+            # v17.39: Pass cached Gemini `[Verified Full-Thread Character Roster]` ONLY when it already has
+            # confirmed `<Kanji>(<kana>)` furigana readings (provides hair/glasses/outfit anchors for accurate
+            # `speaker_or_note` across chapters & recoveries while still blocking unverified pre-OCR guesses!).
+            _verified_vis_roster = _extract_verified_visual_roster_from_cached_ocr(cached_ocr or "")
             _skip_pre_ocr_names = bool(
                 embed_meta_sections
                 and cached_ocr
                 and "type=manga_comic" in cached_ocr
                 and "has_japanese_dialogue=True" in cached_ocr
+                and not _verified_vis_roster
             )
-            if cached_ocr and (not _skip_pre_ocr_names) and "[VisionFallback: non_gemini]" not in cached_ocr:
+            if _verified_vis_roster:
+                context_hints.append(
+                    _verified_vis_roster
+                    + "\n[Visual Character Reference — match speaker_or_note by hair/glasses/outfit; printed ruby furigana on full-res pages always overrides pre-OCR name guesses.]"
+                )
+            elif cached_ocr and (not _skip_pre_ocr_names) and "[VisionFallback: non_gemini]" not in cached_ocr:
                 m_verified = re.search(
                     r"\[Verified Full-Thread Character Roster[^\]]*\]:\s*([\s\S]{0,750}?)(?=\n\n---|\Z)",
                     cached_ocr,

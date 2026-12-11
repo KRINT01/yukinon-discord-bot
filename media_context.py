@@ -2297,7 +2297,7 @@ async def _extract_multi_images_single_vision_batch(
     else:
         batch_prompt = (
             f"You are analyzing a sequential multi-image post/comic (Pages {page_offset + 1} to {page_offset + len(encoded_images)}" + (f" of {total_all_pages}" if total_all_pages > len(encoded_images) else "") + ") for Yukino Yukinoshita.\n"
-            + (f"Post Metadata / Caption Context:\n{post_meta_hint[:1400]}\n\n" if post_meta_hint else "")
+            + (f"Post Metadata / Caption Context:\n{post_meta_hint[:2200]}\n\n" if post_meta_hint else "")
             + "Examine ALL pages together in sequence so you maintain strict character & franchise consistency across every page:\n"
             "(Keep the exact English headers `1. [Series / Franchise & Character Identification]` and `2. [Page-by-Page Story]` verbatim so multi-batch continuity works reliably.)\n"
             "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
@@ -2572,7 +2572,8 @@ async def extract_multi_images_batch_ocr(
                 if is_product_triage
                 else "[Previous Batch Character Roster (keep names 100% consistent)]:"
             )
-            chunk_meta = f"{post_meta_hint}\n\n{_prev_hdr}\n{carryover_roster}".strip()
+            _trimmed_meta = (post_meta_hint or "").strip()[:1000]
+            chunk_meta = f"{_prev_hdr}\n{carryover_roster}\n\n{_trimmed_meta}".strip()
         c_out, c_triage = await _extract_multi_images_single_vision_batch(
             chunk,
             post_meta_hint=chunk_meta,

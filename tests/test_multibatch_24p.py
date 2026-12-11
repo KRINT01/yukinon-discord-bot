@@ -579,5 +579,66 @@ class MultiBatchRosterCarryoverAndNonMangaSafetyTests(unittest.TestCase):
         self.assertIn('or (is_japanese_or_social_media and "--- Batch 1/" in user_content)', cp_src)
 
 
+    def test_v17_39_batch2_keeps_full_roster_ahead_of_long_thread_metadata(self):
+        seen_prompts = []
+
+        async def _fake_gemini_batch(encoded_images, batch_prompt, **kwargs):
+            seen_prompts.append(batch_prompt)
+            if kwargs.get("page_offset", 0) == 0:
+                return (
+                    "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+                    "[ImageTriage: type=manga_comic | conf=0.99 | has_japanese_dialogue=True]\n"
+                    "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
+                    "- **Series Title**: テスト漫画\n"
+                    "- **Character Identification**:\n"
+                    "  - **蒼(あおい) / Aoi / อาโออิ**: Spiky haired boy protagonist.\n"
+                    "  - **蓮(れん) / Ren / เร็น**: Calm dark-haired childhood friend.\n"
+                    "  - **星(ほし) / Hoshi / โฮชิ**: Older sister neighbor with glasses.\n"
+                    "2. [Page-by-Page Story]: Pages 1..12"
+                )
+            return (
+                "=== Unified Multi-Image Visual & OCR Analysis (12 Images) ===\n"
+                "[ImageTriage: type=manga_comic | conf=0.99 | has_japanese_dialogue=True]\n"
+                "1. [Series / Franchise & Character Identification — STRICT EVIDENCE RULE]:\n"
+                "- **Series Title**: テスト漫画\n"
+                "2. [Page-by-Page Story]: Pages 13..24"
+            )
+
+        # Simulate a long 6-part X thread metadata header (>1100 chars) that previously truncated Batch 1's roster at [:1400]!
+        long_thread_meta = (
+            "=== Embedded X (Twitter) Post Metadata & Caption ===\n"
+            "Author / Artist: TestAuthor (@test_auth)\n"
+            + "\n".join(
+                f"[Part {i}/6 — https://x.com/test_auth/status/200000000000000000{i} (4 photo(s))]\n"
+                f"Caption: 長いテスト用スレッドのキャプション説明文 ({i}/11) #manga #comic #test"
+                for i in range(1, 7)
+            )
+        )
+        self.assertGreater(len(long_thread_meta), 800)
+        imgs_24 = [(b"img", f"p{i:02d}.jpg", f"https://x.com/i/{i}") for i in range(1, 25)]
+        with (
+            patch.object(mc, "GEMINI_API_KEY", "k"),
+            patch.object(mc, "CF_ACCOUNT_ID", ""),
+            patch.object(mc, "CF_API_TOKEN", ""),
+            patch.object(mc, "_compress_image_for_vision_ocr_sync", return_value=("AAA", "image/jpeg", True)),
+            patch.object(
+                mc,
+                "triage_image_with_decision_1",
+                return_value={"image_type": "manga_comic", "image_type_confidence": 0.99, "has_japanese_dialogue": True, "needs_source_lookup": False},
+            ),
+            patch.object(mc, "_call_gemini_multi_image_batch", side_effect=_fake_gemini_batch),
+            patch.object(mc, "get_google_model_cooldown", return_value=0.0),
+            patch.object(mc, "release_unused_memory", return_value=(120.0, 118.0)),
+        ):
+            asyncio.run(mc.extract_multi_images_batch_ocr(imgs_24, post_meta_hint=long_thread_meta))
+
+        self.assertEqual(len(seen_prompts), 2)
+        # Batch 2 prompt MUST include ALL 3 characters from Batch 1's roster (NOT sliced off by [:1400]!)
+        self.assertIn("Previous Batch Character Roster", seen_prompts[1])
+        self.assertIn("蒼(あおい) / Aoi / อาโออิ", seen_prompts[1])
+        self.assertIn("蓮(れん) / Ren / เร็น", seen_prompts[1])
+        self.assertIn("星(ほし) / Hoshi / โฮชิ", seen_prompts[1])
+
+
 if __name__ == "__main__":
     unittest.main()

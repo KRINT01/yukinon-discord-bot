@@ -1102,6 +1102,117 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(out_v38[1][0][0]["translated_text"], "gem1")
 
 
+    def test_v17_39_katakana_english_upgrade_sfx_skip_visual_roster_pastel_dedupe_and_merged_recovery(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 39))
+
+        # 1) `_build_katakana_proper_noun_glossary_for_thai`:
+        #    - Prefers unbracketed clean English codename (`Silver Wing`) over garbled Thai (`ซิลเวอร์วิงง`)!
+        #    - Skips repetitive Katakana laughter/SFX (`シシシッ -> หึๆๆ`)!
+        bubs_kata = [
+            {"source_text": "『シルバーウィング』", "translated_text": '"ซิลเวอร์วิงง"'},
+            {"source_text": "シルバーウィングを守るんだ！", "translated_text": "ต้องปกป้อง Silver Wing ให้ได้!"},
+            {"source_text": "シシシ…ッ", "translated_text": "หึๆๆ..."},
+        ]
+        k_gloss = mt._build_katakana_proper_noun_glossary_for_thai(bubs_kata)
+        self.assertEqual(k_gloss.get("シルバーウィング"), "Silver Wing")
+        self.assertNotIn("シシシッ", k_gloss)
+
+        # 2) `_build_cross_batch_manga_carryover_hint`:
+        #    - Keeps English-rendered Katakana codenames hard-locked (`シルバーウィング=Silver Wing`),
+        #      while keeping Thai-only Katakana drafts advisory (never hard-locking garbled Thai across chapters!)
+        thai_only_kata = [([{"source_text": "『スターブレイド』", "translated_text": '"สตาร์เบลท"'}], "ฉาก")]
+        hint_adv = mt._build_cross_batch_manga_carryover_hint(thai_only_kata, "Thai")
+        self.assertIn("prefer clean English", hint_adv)
+        self.assertNotIn("keep spelling consistent): スターブレイド=สตาร์เบลท", hint_adv)
+
+        # 3) `_extract_verified_visual_roster_from_cached_ocr`:
+        #    - Accepts `[Verified Full-Thread Character Roster]` when it contains furigana-confirmed entries (`Kanji(kana)`),
+        #      and rejects un-furigana'd / `[VisionFallback: non_gemini]` OCR!
+        good_ocr = (
+            "=== Unified Multi-Image Visual & OCR Analysis (24 Images, 2 Batches) ===\n"
+            "[ImageTriage: type=manga_comic | conf=0.99 | has_japanese_dialogue=True]\n"
+            "[Verified Full-Thread Character Roster (use these exact Thai spellings throughout summary)]:\n"
+            "1. [Series / Franchise & Character Identification]:\n"
+            "- **蒼(あおい) / Aoi / อาโออิ**: Spiky-haired boy protagonist.\n"
+            "- **蓮(れん) / Ren / เร็น**: Calm dark-haired boy.\n\n"
+            "--- Batch 1/2 ---"
+        )
+        vis_roster = mt._extract_verified_visual_roster_from_cached_ocr(good_ocr)
+        self.assertIn("Spiky-haired boy protagonist", vis_roster)
+        self.assertIn("蒼(あおい)", vis_roster)
+
+        bad_ocr_unverified = (
+            "[Verified Full-Thread Character Roster]:\n"
+            "- **蒼 / Sou**: Unconfirmed guess with no furigana\n\n--- Batch 1/2 ---"
+        )
+        self.assertEqual(mt._extract_verified_visual_roster_from_cached_ocr(bad_ocr_unverified), "")
+        self.assertEqual(
+            mt._extract_verified_visual_roster_from_cached_ocr("[VisionFallback: non_gemini]\n" + good_ocr),
+            "",
+        )
+
+        # 4) `_dedupe_hallucinated_page_bubbles` drops non-adjacent `is_pastel` duplicate when a classic enclosed bubble has the same text!
+        cv_p25 = [
+            {"bubble_id": 3, "bbox_norm": [33, 128, 108, 217], "glyph_count": 9, "rect_fill": 0.67, "solidity": 0.83, "is_pastel": True},
+            {"bubble_id": 5, "bbox_norm": [222, 72, 356, 123], "glyph_count": 8, "rect_fill": 0.79, "solidity": 0.96, "is_pastel": False},
+        ]
+        res_p25 = [([
+            {"bubble_id": 3, "source_text": "イジメ…るう", "translated_text": "รังแก... กัน..."},
+            {"bubble_id": 5, "source_text": "イジメ…るう", "translated_text": "รังแก... กัน..."},
+        ], "P25")]
+        dedup_p25 = mt._dedupe_hallucinated_page_bubbles(res_p25, [cv_p25], req_id="req-v39-p25")
+        self.assertEqual([b["bubble_id"] for b in dedup_p25[0][0]], [5])
+
+        # 5) `_recover_omitted_pages_async` detects `merged_bubble_omission` (e.g. Page 37 `#5` merged `#6` and dumped `#6` into empty_badge_ids!)
+        async def _fake_rec_merged(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [
+                    {"bubble_id": 1, "source_text": "台詞1", "translated_text": "บทพูด1"},
+                    {"bubble_id": 2, "source_text": "え?そんなん知らねぇし", "translated_text": "หา? ฉันไม่รู้เรื่องเว้ย"},
+                    {"bubble_id": 3, "source_text": "ボクを握って～", "translated_text": "กำฉันไว้สิ~"},
+                ],
+                "sum",
+                [
+                    {"bubble_id": 1, "bbox_norm": [100, 700, 250, 900], "glyph_count": 12, "rect_fill": 0.80, "solidity": 0.92},
+                    {"bubble_id": 2, "bbox_norm": [477, 39, 599, 97], "glyph_count": 20, "rect_fill": 0.79, "solidity": 0.88},
+                    {"bubble_id": 3, "bbox_norm": [577, 19, 692, 75], "glyph_count": 10, "rect_fill": 0.75, "solidity": 0.86},
+                ],
+            )
+
+        cv_m = [
+            [{"bubble_id": 1, "bbox_norm": [100, 100, 200, 250], "glyph_count": 10, "rect_fill": 0.80, "solidity": 0.92}],
+            [
+                {"bubble_id": 1, "bbox_norm": [100, 700, 250, 900], "glyph_count": 12, "rect_fill": 0.80, "solidity": 0.92},
+                {"bubble_id": 2, "bbox_norm": [477, 39, 599, 97], "glyph_count": 20, "rect_fill": 0.79, "solidity": 0.88},
+                {"bubble_id": 3, "bbox_norm": [577, 19, 692, 75], "glyph_count": 10, "rect_fill": 0.75, "solidity": 0.86},
+            ],
+        ]
+        res_m = [
+            ([{"bubble_id": 1, "source_text": "ok", "translated_text": "โอเค"}], "s1"),
+            (
+                [
+                    {"bubble_id": 1, "source_text": "台詞1", "translated_text": "บทพูด1"},
+                    {"bubble_id": 2, "source_text": "え?そんなん知らねぇしボクを握って～", "translated_text": "หา? ฉันไม่รู้เรื่องเว้ย กำฉันไว้ส-"},
+                ],
+                "s2",
+            ),
+        ]
+        # Note: badge #3 was dumped into `empty_badge_ids` (so accounted_bids={1,2,3})!
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_merged):
+            out_m, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p37.bin", "p37.jpg")],
+                    res_m,
+                    cv_m,
+                    "Thai",
+                    req_id="req-v39-merge",
+                    accounted_bids_per_page=[{1}, {1, 2, 3}],
+                )
+            )
+        self.assertEqual(len(out_m[1][0]), 3)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!
