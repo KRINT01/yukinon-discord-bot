@@ -961,6 +961,147 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertIn(9, {b["bubble_id"] for b in out_r[1][0]})
 
 
+    def test_v17_38_clean_name_like_kinship_furi_degraded_isolation_recovery_and_furigana_dedupe(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 38))
+
+        # 1) `_detect_furigana_contradictions_for_thai` must NOT ban `พี่จุน` for `純(じゅん)` (strips Thai kinship prefix `พี่`/`คุณ`),
+        #    while still catching genuine contradictions (`魂(こころ)` vs `ชิซึ` / `静(せい)` vs `ชิซุกะ`)!
+        p_furi = [
+            {"source_text": "純(じゅん)さんおはよう", "translated_text": "คุณจุน อรุณสวัสดิ์"},
+            {"source_text": "魂(こころ)後ろっ！", "translated_text": "โคโคโระ ข้างหลัง!"},
+        ]
+        g_test = {"純": "พี่จุน", "魂": "ชิซึ"}
+        overrides = mt._detect_furigana_contradictions_for_thai(p_furi, g_test)
+        self.assertEqual(overrides, [("魂", "こころ", "ชิซึ")])
+        self.assertEqual(g_test.get("純"), "พี่จุน")
+        self.assertNotIn("魂", g_test)
+
+        # 2) Stage 2 glossary extraction ignores generic `"Mysterious Character"` dialogue sentences AND
+        #    excludes `degraded_pages=True` (Nemotron) pages so degraded hallucinations never poison `Stage2Context`!
+        seen_overviews = []
+
+        async def _fake_chunk_v38(chunk_idx, total_chunks, chunk_pages, story_overview, target_lang_name, series_context_hint, req_id, ai_sem, cf_sem):
+            seen_overviews.append(story_overview)
+            b_map = {item["i"]: item["draft"] for pg in chunk_pages for item in pg.get("b", [])}
+            return {pg["p"]: pg.get("sum", "") for pg in chunk_pages}, b_map, "gemma-4-26b-a4b-it", 0.05
+
+        ch_pages_v38 = [
+            # Page 1: degraded Nemotron hallucination (`魂=ชิซึ`, `せん=เซ็น`) -> MUST be excluded from Stage2Context!
+            (
+                [
+                    {"bubble_id": 1, "speaker_or_note": "Boy", "source_text": "せんくんもう来てるよ", "translated_text": "เซ็นคุง มาแล้วนะ"},
+                    {"bubble_id": 2, "speaker_or_note": "Boy", "source_text": "魂ちゃん静か", "translated_text": "ชิซึจัง เงียบๆ"},
+                ],
+                "Degraded page 1",
+            ),
+            # Page 2: trusted Gemini page (`純(じゅん)=จุน`, plus `"Mysterious Character"` dialogue that MUST NOT enter `name_pairs`!)
+            (
+                [
+                    {"bubble_id": 1, "speaker_or_note": "Mysterious Character (female)", "source_text": "アタシが解放してあげる♡", "translated_text": "เดี๋ยวฉันจะปลดปล่อยให้เองนะ♡"},
+                    {"bubble_id": 2, "speaker_or_note": "Boy", "source_text": "純(じゅん)くんおはよう", "translated_text": "จุนคุง อรุณสวัสดิ์"},
+                ],
+                "Trusted page 2",
+            ),
+        ]
+        with patch.object(mt, "_polish_single_chunk_gemma_async", side_effect=_fake_chunk_v38):
+            asyncio.run(
+                mt._polish_manga_translations_gemma_async(
+                    ch_pages_v38,
+                    "Thai",
+                    req_id="req-v38-deg",
+                    degraded_pages=[True, False],
+                )
+            )
+        self.assertTrue(seen_overviews)
+        ov0 = seen_overviews[0]
+        self.assertIn("純(じゅん)=จุน", ov0)
+        self.assertNotIn("เซ็น", ov0)
+        self.assertNotIn("ชิซึ", ov0)
+        self.assertNotIn("アタシが解放", ov0)
+
+        # 3) `_dedupe_hallucinated_page_bubbles` drops adjacent pure-kana furigana split duplicate (`いちじてったい` vs `一時撤退よっ!!!`)
+        cv_p39 = [
+            {"bubble_id": 2, "bbox_norm": [95, 480, 210, 540], "glyph_count": 7, "rect_fill": 0.90, "solidity": 0.95, "is_dark": True},
+            {"bubble_id": 3, "bbox_norm": [205, 485, 232, 535], "glyph_count": 5, "rect_fill": 0.85, "solidity": 0.92, "is_dark": True},
+            {"bubble_id": 4, "bbox_norm": [600, 100, 750, 240], "glyph_count": 12, "rect_fill": 0.80, "solidity": 0.90, "is_dark": False},
+        ]
+        res_p39 = [
+            (
+                [
+                    {"bubble_id": 2, "source_text": "いちじてったい", "translated_text": "ถอยทัพชั่วคราว"},
+                    {"bubble_id": 3, "source_text": "一時撤退よっ!!!", "translated_text": "ถอยทัพชั่วคราวก่อนโว้ย!!!"},
+                    {"bubble_id": 4, "source_text": "なんとか なったのか?", "translated_text": "จัดการได้แล้วงั้นเหรอ?"},
+                ],
+                "Page 39",
+            )
+        ]
+        dedup_p39 = mt._dedupe_hallucinated_page_bubbles(res_p39, [cv_p39], req_id="req-v38-furi")
+        kept_ids = [b["bubble_id"] for b in dedup_p39[0][0]]
+        self.assertEqual(kept_ids, [3, 4])
+
+        # 4) `_detect_sequential_badge_shift` catches tiny-area SFX badge (`area < 1.2%`, 6 glyphs) holding long dialogue while trailing real badge is omitted!
+        cv_p41 = [
+            {"bubble_id": i, "bbox_norm": [100 + i * 50, 100, 180 + i * 50, 240], "glyph_count": 12, "is_dark": False}
+            for i in range(1, 11)
+        ] + [
+            {"bubble_id": 11, "bbox_norm": [880, 180, 945, 245], "glyph_count": 6, "is_dark": False},  # area = 0.0042 (< 1.2%)
+            {"bubble_id": 12, "bbox_norm": [835, 10, 990, 190], "glyph_count": 18, "is_dark": False},
+        ]
+        bubs_p41 = [{"bubble_id": i, "source_text": f"台詞{i}", "translated_text": f"บทพูด{i}"} for i in range(1, 11)] + [
+            {"bubble_id": 11, "source_text": "赤井魂の“従妹”の…", "translated_text": "เป็น... \"ลูกพี่ลูกน้อง\" ของอาไก โคโคโระ..."}
+        ]
+        shifted_41, miss_41 = mt._detect_sequential_badge_shift(bubs_p41, cv_p41, accounted_bids=set(range(1, 13)))
+        self.assertTrue(shifted_41)
+        self.assertIn(12, miss_41)
+
+        # 5) `_recover_omitted_pages_async`:
+        #    (a) Rejects degraded Nemotron equal-count (`5 -> 5`) overwrite over non-degraded Gemini batch;
+        #    (b) Accepts non-degraded Gemini `sequential_shift` (`8 -> 7`) when `new` covers omitted trailing badge `[9]`!
+        async def _fake_rec_v38(src, fn, lang, series_context_hint="", req_id=""):
+            if req_id.endswith("-p1"):
+                mt._LAST_SINGLE_DEGRADED[req_id] = True
+                return (
+                    [{"bubble_id": i, "translated_text": f"nem{i}"} for i in range(1, 6)],
+                    "nem",
+                    [{"bubble_id": i} for i in range(1, 7)],
+                )
+            mt._LAST_SINGLE_DEGRADED[req_id] = False
+            return (
+                [{"bubble_id": i, "translated_text": f"gem{i}"} for i in (1, 2, 3, 4, 5, 6, 9)],
+                "gem",
+                [{"bubble_id": i} for i in range(1, 10)],
+            )
+
+        pages_v38 = [("/tmp/p12.bin", "p12.jpg"), ("/tmp/p13.bin", "p13.jpg")]
+        res_v38 = [
+            ([{"bubble_id": i, "translated_text": f"old12_{i}"} for i in range(1, 6)], "s12"),
+            ([{"bubble_id": i, "translated_text": f"old13_{i}"} for i in range(1, 9)], "s13"),
+        ]
+        cv_v38 = [
+            [{"bubble_id": i, "glyph_count": 10} for i in range(1, 7)],
+            [{"bubble_id": i, "glyph_count": (16 if i == 9 else 10)} for i in range(1, 10)],
+        ]
+        mt._LAST_BATCH_DEGRADED_PAGES["req-v38-rec"] = [False, False]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_v38):
+            out_v38, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    pages_v38,
+                    res_v38,
+                    cv_v38,
+                    "Thai",
+                    req_id="req-v38-rec",
+                    accounted_bids_per_page=[{1, 2, 3, 4, 5}, {1, 2, 3, 4, 5, 6, 7, 8}],
+                )
+            )
+        mt._LAST_BATCH_DEGRADED_PAGES.pop("req-v38-rec", None)
+        # Page 12 kept Gemini `old12_1` (blocked degraded Nemotron `5 -> 5` regression!)
+        self.assertEqual(out_v38[0][0][0]["translated_text"], "old12_1")
+        # Page 13 accepted cleaner non-degraded Gemini `8 -> 7` covering omitted badge `#9`!
+        self.assertIn(9, {b["bubble_id"] for b in out_v38[1][0]})
+        self.assertEqual(out_v38[1][0][0]["translated_text"], "gem1")
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

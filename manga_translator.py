@@ -55,7 +55,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.37"
+MANGA_TRANSLATOR_VERSION = "v17.38"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -703,6 +703,39 @@ def _dedupe_hallucinated_page_bubbles(
             if any(jj != ii and (sk_i in sk_c or sk_c in sk_i) for jj, sk_c in classic_keys if len(sk_c) >= 6):
                 drop_idx.add(ii)
 
+        # v17.38: Drop adjacent pure-kana furigana-split duplicate when a nearby Kanji bubble carries the same translation
+        # (e.g. Page 39: pure-kana furigana `いちじてったい` split from `一時撤退よっ!!!` inside the same black panel)
+        _furi_only_re = re.compile(r"^[\u3041-\u3096\u30A1-\u30FAー]{4,}$")
+        _has_kanji_re = re.compile(r"[\u4E00-\u9FFF]")
+        for ii in range(len(bubbles)):
+            if ii in drop_idx:
+                continue
+            bid_i = bubbles[ii].get("bubble_id")
+            if bid_i is None:
+                continue
+            c_i = cv_by_id.get(int(bid_i)) or {}
+            if c_i.get("is_ui_banner") or c_i.get("is_pastel_label"):
+                continue
+            sk_i = re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[ii].get("source_text") or "")
+            if not _furi_only_re.fullmatch(sk_i):
+                continue
+            tk_i = re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[ii].get("translated_text") or "").lower()
+            if len(tk_i) < 7:
+                continue
+            for jj in range(len(bubbles)):
+                if jj == ii or jj in drop_idx:
+                    continue
+                bid_j = bubbles[jj].get("bubble_id")
+                if bid_j is None or not _are_cv_bubbles_adjacent(bid_i, bid_j):
+                    continue
+                sk_j = re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[jj].get("source_text") or "")
+                if not _has_kanji_re.search(sk_j):
+                    continue
+                tk_j = re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[jj].get("translated_text") or "").lower()
+                if len(tk_j) >= 7 and (tk_i in tk_j or tk_j in tk_i):
+                    drop_idx.add(ii)
+                    break
+
         if drop_idx:
             total_dropped += len(drop_idx)
         # v17.34: Guarded deterministic adjacent suffix/middle-overlap trimmer (0 API cost):
@@ -789,6 +822,7 @@ def _dedupe_hallucinated_page_bubbles(
 
 _LAST_BATCH_ACCOUNTED_BIDS: dict[str, list[set[int]]] = {}
 _LAST_BATCH_DEGRADED_PAGES: dict[str, list[bool]] = {}
+_LAST_SINGLE_DEGRADED: dict[str, bool] = {}
 
 
 def _detect_sequential_badge_shift(
@@ -844,11 +878,20 @@ def _detect_sequential_badge_shift(
             if not isinstance(_b_s, dict) or _b_s.get("bubble_id") is None:
                 continue
             _c_s = cv_by_id.get(int(_b_s["bubble_id"]))
-            if _c_s and (not _c_s.get("is_dark")) and int(_c_s.get("glyph_count") or 0) <= 4:
-                _src_l = len((_b_s.get("source_text") or "").strip())
-                _tr_l = len((_b_s.get("translated_text") or "").strip())
-                if _src_l >= 12 or _tr_l >= 28:
-                    return True, trailing_real
+            if _c_s and (not _c_s.get("is_dark")):
+                _gly_s = int(_c_s.get("glyph_count") or 0)
+                _bb_s = _c_s.get("bbox_norm")
+                _area_s = (
+                    (max(0, _bb_s[2] - _bb_s[0]) * max(0, _bb_s[3] - _bb_s[1])) / 1_000_000.0
+                    if (isinstance(_bb_s, (list, tuple)) and len(_bb_s) == 4)
+                    else 1.0
+                )
+                _is_tiny_sfx_badge = (_gly_s <= 4) or (_area_s < 0.012 and _gly_s <= 8)
+                if _is_tiny_sfx_badge:
+                    _src_l = len((_b_s.get("source_text") or "").strip())
+                    _tr_l = len((_b_s.get("translated_text") or "").strip())
+                    if _src_l >= 10 or _tr_l >= 24:
+                        return True, trailing_real
     return False, []
 
 
@@ -945,18 +988,27 @@ async def _recover_omitted_pages_async(
                 series_context_hint=series_context_hint,
                 req_id=f"{req_id}-p{p_idx + 1}",
             )
+            _rec_sub_id = f"{req_id}-p{p_idx + 1}"
+            _rec_is_degraded = bool(_LAST_SINGLE_DEGRADED.pop(_rec_sub_id, False))
+            _old_is_degraded = bool(degraded_flags and p_idx < len(degraded_flags) and degraded_flags[p_idx])
             _new_bids_rec = {int(b["bubble_id"]) for b in new_bubbles if b.get("bubble_id") is not None}
             _covers_omitted = bool(missing_ids) and any(int(mid) in _new_bids_rec for mid in missing_ids)
-            if (
-                len(new_bubbles) > len(old_bubbles)
-                or (reason_tag == "sequential_shift" and len(new_bubbles) >= len(old_bubbles))
-                or (reason_tag in ("missing_dense_badge", "missing_rect") and len(new_bubbles) >= len(old_bubbles) and _covers_omitted)
-            ):
+            if _rec_is_degraded and (not _old_is_degraded):
+                # Never let degraded fallback (e.g. Nemotron) overwrite a non-degraded Gemini page unless it adds missing bubbles!
+                _accept_rec = (len(new_bubbles) > len(old_bubbles)) and (_covers_omitted or not missing_ids)
+            else:
+                _accept_rec = (
+                    len(new_bubbles) > len(old_bubbles)
+                    or (reason_tag == "sequential_shift" and len(new_bubbles) >= len(old_bubbles))
+                    or (reason_tag == "sequential_shift" and (not _rec_is_degraded) and len(new_bubbles) >= max(2, len(old_bubbles) - 1) and _covers_omitted)
+                    or (reason_tag in ("missing_dense_badge", "missing_rect") and len(new_bubbles) >= len(old_bubbles) and _covers_omitted)
+                )
+            if _accept_rec:
                 _release_cv_page_masks(cv_bubbles_per_page[p_idx])
                 cv_bubbles_per_page[p_idx] = new_cv
                 batch_results[p_idx] = (new_bubbles, new_summary or old_summary)
                 if degraded_flags and p_idx < len(degraded_flags):
-                    degraded_flags[p_idx] = False
+                    degraded_flags[p_idx] = _rec_is_degraded
                 recovered_pages += 1
                 api_log(
                     f"MangaPageRecover [req={req_id}] -> Page {p_idx + 1} RECOVERED "
@@ -1972,7 +2024,9 @@ def _detect_furigana_contradictions_for_thai(
         if not cur_th or not THAI_CHAR_REGEX.search(cur_th):
             continue
         k_skels = _kana_to_phon_skels(top_furi)
-        t_skel = _thai_span_to_phon_skel(cur_th)
+        cur_th_core = re.sub(r"^(?:พี่สาว|พี่ชาย|พี่|คุณ|ท่าน)\s*", "", cur_th).strip()
+        cur_th_core = re.sub(r"(?:คุง|จัง|ซัง|ซามะ|เน่|เนะ)$", "", cur_th_core).strip() or cur_th
+        t_skel = _thai_span_to_phon_skel(cur_th_core)
         if k_skels and t_skel and (t_skel not in k_skels):
             overrides.append((ks, top_furi, cur_th))
             pol_gloss.pop(ks, None)
@@ -2622,6 +2676,7 @@ async def _polish_manga_translations_gemma_async(
     progress_cb=None,
     external_glossary: dict[str, str] | None = None,
     external_kana_readings: dict[str, str] | None = None,
+    degraded_pages: list[bool] | None = None,
 ) -> list[tuple[list[dict], str]]:
     """
     Adaptive Stage 2 Text-Only Proofreading & Localization Polish (Parallel-Chunked Gemma 4):
@@ -2645,14 +2700,18 @@ async def _polish_manga_translations_gemma_async(
         return [(bubbles_p0, clean_sum)]
 
     flat_bubbles: list[dict] = []
+    trusted_gloss_bubbles: list[dict] = []
     compact_pages: list[dict] = []
     overview_lines: list[str] = []
 
     for p_idx, (bubbles, summary) in enumerate(batch_results, 1):
+        _pg_is_deg = bool(degraded_pages and (p_idx - 1) < len(degraded_pages) and degraded_pages[p_idx - 1])
         p_items = []
         for b in bubbles:
             g_idx = len(flat_bubbles)
             flat_bubbles.append(b)
+            if not _pg_is_deg:
+                trusted_gloss_bubbles.append(b)
             draft_val = b.get("_raw_translated_text") or b.get("translated_text") or ""
             p_items.append({
                 "i": g_idx,
@@ -2677,14 +2736,18 @@ async def _polish_manga_translations_gemma_async(
     name_pairs: list[str] = []
     seen_terms: set[str] = set()
     seen_names: set[str] = set()
-    for b in flat_bubbles:
+    for b in trusted_gloss_bubbles:
         s_t = (b.get("source_text") or "").strip()
         d_t = (b.get("_raw_translated_text") or b.get("translated_text") or "").strip()
         spk_l = (b.get("speaker_or_note") or "").lower()
         if not (s_t and d_t and len(s_t) <= 32 and len(d_t) <= 40):
             continue
-        is_name_like = any(k in spk_l for k in ("name", "ชื่อ", "character", "ฟูริคานะ", "furigana"))
-        if is_name_like and len(s_t) <= 16:
+        is_name_like = (
+            any(k in spk_l for k in ("nameplate", "name label", "character name", "ป้ายชื่อ", "ชื่อตัวละคร", "ฟูริคานะ", "furigana"))
+            or bool(re.search(r"\bname\b", spk_l))
+        )
+        _has_sent_punct = bool(re.search(r"[…\.!！?？♡♥。、「」『』《》“”\x22\x27\s]", s_t))
+        if is_name_like and len(s_t) <= 14 and len(d_t) <= 24 and (not _has_sent_punct):
             nk = s_t.lower()
             if nk not in seen_names and len(name_pairs) < 8:
                 seen_names.add(nk)
@@ -2709,16 +2772,16 @@ async def _polish_manga_translations_gemma_async(
     if target_lang_name.lower() == "thai":
         combined_pol_gloss = dict(external_glossary or {})
         pol_kana_map = dict(external_kana_readings or {})
-        furi_here, kana_here = _extract_furigana_confirmed_names_for_thai(flat_bubbles, return_kana_readings=True)
+        furi_here, kana_here = _extract_furigana_confirmed_names_for_thai(trusted_gloss_bubbles, return_kana_readings=True)
         pol_kana_map.update(kana_here)
         for jp_s, th_n in furi_here.items():
             combined_pol_gloss[jp_s] = th_n
-        for jp_s, th_n in _build_dialogue_name_glossary_for_thai(flat_bubbles).items():
+        for jp_s, th_n in _build_dialogue_name_glossary_for_thai(trusted_gloss_bubbles).items():
             combined_pol_gloss.setdefault(jp_s, th_n)
-        for kt, th_k in _build_katakana_proper_noun_glossary_for_thai(flat_bubbles).items():
+        for kt, th_k in _build_katakana_proper_noun_glossary_for_thai(trusted_gloss_bubbles).items():
             combined_pol_gloss.setdefault(kt, th_k)
         # v17.33: Eject any un-furigana'd guess contradicted by printed inline `<Kanji>(<kana>)` in this chapter!
-        for _ks, _fr, _wrong_th in _detect_furigana_contradictions_for_thai(flat_bubbles, combined_pol_gloss):
+        for _ks, _fr, _wrong_th in _detect_furigana_contradictions_for_thai(trusted_gloss_bubbles, combined_pol_gloss):
             furi_override_notes.append(f"{_ks}({_fr}): MUST transcribe strictly from {_fr}, NEVER {_wrong_th}")
             wrong_furi_guesses.append(_wrong_th)
         kata_advisory_pairs: list[str] = []
@@ -4385,6 +4448,10 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                         _or_clean.append(_ob)
                     bubbles = _or_clean
                 if bubbles and _consider_candidate("Tier 3.5 OpenRouter Nemotron", bubbles, summary):
+                    if req_id:
+                        if len(_LAST_SINGLE_DEGRADED) > 64:
+                            _LAST_SINGLE_DEGRADED.clear()
+                        _LAST_SINGLE_DEGRADED[req_id] = True
                     return bubbles, summary, cv_bubbles
         except Exception as e:
             api_log(f"MangaSingle [req={req_id}] Tier 3.5 OpenRouter warning: {e}")
@@ -4430,6 +4497,10 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 
     if best_candidate is not None:
         b_score, b_bubs, b_sum, b_tier = best_candidate
+        if req_id and any(k in b_tier for k in ("OpenRouter", "Nemotron", "Qwen")):
+            if len(_LAST_SINGLE_DEGRADED) > 64:
+                _LAST_SINGLE_DEGRADED.clear()
+            _LAST_SINGLE_DEGRADED[req_id] = True
         api_log(
             f"MangaSingle [req={req_id}] RESPONSE -> Best available fallback ({b_tier}, "
             f"{len(b_bubs)} bubbles, grounding={b_score:.2f})"
@@ -4782,6 +4853,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                             progress_cb=lambda txt, _p=ch_prefix_note: _update_progress(f"{_p}{txt}", force=True),
                             external_glossary=prior_glossary,
                             external_kana_readings=prior_kana_readings,
+                            degraded_pages=ch_deg,
                         )
                         prior_results.extend(batch_results)
                         prior_degraded.extend(ch_deg[:ch_len])
