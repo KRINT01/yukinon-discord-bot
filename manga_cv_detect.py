@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v45"
+MANGA_CV_RENDER_VERSION = "v46"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -145,6 +145,26 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
             v_ov = max(0, min(ay2, by2) - max(ay1, by1)) / float(ah)
             h_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
             if v_ov >= 0.55 and h_gap <= 45:
+                drop_indices.add(i)
+                break
+
+    # v46: Prune Pass A5 open-text false positives overlapping a larger `is_dark` speech bubble by >= 20%
+    # (prevents white clothing/wings/highlights on the rim of a black bubble from stealing its badge!)
+    for i, a in enumerate(detected):
+        if i in drop_indices or not a.get("is_flash_or_open_text"):
+            continue
+        ay1, ax1, ay2, ax2 = a["bbox_norm"]
+        a_area = max(1, (ay2 - ay1) * (ax2 - ax1))
+        for j, b in enumerate(detected):
+            if i == j or j in drop_indices or not b.get("is_dark"):
+                continue
+            by1, bx1, by2, bx2 = b["bbox_norm"]
+            b_area = max(1, (by2 - by1) * (bx2 - bx1))
+            if b_area <= a_area:
+                continue
+            ov_y = max(0, min(ay2, by2) - max(ay1, by1))
+            ov_x = max(0, min(ax2, bx2) - max(ax1, bx1))
+            if ((ov_x * ov_y) / float(a_area)) >= 0.20:
                 drop_indices.add(i)
                 break
 
@@ -1257,14 +1277,16 @@ def _detect_uncovered_flash_and_open_text_cv2(
         w_bg = float(w_cnt) / float(non_ink_cnt)
         c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
         gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
-        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58)
+        mid_art = float(np.count_nonzero((sg >= 120) & (sg <= 215))) / float(max(1, sg.size))
+        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58 and mid_art <= 0.18)
         if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
             continue
-        # v30/v35: Solid black printed-ink purity guard (rejects light-gray hollow SFX like `ドタ` [0.25],
-        # while keeping 100% of crisp black flash & soft-sparkle dialogue [>= 0.50] across all resolutions!)
+        # v30/v35/v46: Solid black printed-ink purity & screentone-art guard (rejects light-gray hollow SFX
+        # and shaded anime/manga skin/wing artwork [mid_art > 0.20, dk_pur < 0.55] while keeping crisp flash/sparkle text!)
         dk135_cnt = int(np.count_nonzero((sg <= 135) & (sc_ <= 26)))
         dk65_cnt = int(np.count_nonzero((sg <= 65) & (sc_ <= 26)))
-        if (dk65_cnt / float(max(1, dk135_cnt))) < 0.45:
+        dk_pur = dk65_cnt / float(max(1, dk135_cnt))
+        if dk_pur < 0.45 or (mid_art > 0.20 and dk_pur < 0.55):
             continue
 
         ms_w = max(8, min(96, tw // 2))

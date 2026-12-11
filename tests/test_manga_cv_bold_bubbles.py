@@ -693,5 +693,41 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertEqual(kept_ids, [1, 3, 4])
 
 
+    def test_v46_pass_a5_rejects_shaded_artwork_and_prunes_open_text_overlapping_dark_bubble(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 46)
+
+        # 1) `_prune_nested_child_bubbles` drops Pass A5 open-text false positive overlapping a larger `is_dark` bubble by >=20%
+        detected = [
+            {"bubble_id": 6, "bbox_norm": [555, 317, 638, 430], "glyph_count": 12, "is_outlined_text": True, "is_flash_or_open_text": True},
+            {"bubble_id": 7, "bbox_norm": [603, 196, 800, 404], "glyph_count": 3, "is_dark": True},
+            {"bubble_id": 9, "bbox_norm": [806, 552, 1000, 762], "glyph_count": 26, "is_outlined_text": True, "is_flash_or_open_text": True},
+        ]
+        pruned = mcd._prune_nested_child_bubbles(detected, close_pil=False)
+        self.assertEqual([d["bubble_id"] for d in pruned], [7, 9])
+
+        if not _HAS_REAL_CV2:
+            return
+        # 2) Pass A5 screentone-art guard rejects mid-gray shaded artwork clusters (`mid_art > 0.20, dk_pur < 0.55`)
+        #    while keeping crisp black-on-white open-text dialogue (`mid_art <= 0.16, dk_pur >= 0.70`)!
+        h, w = 800, 600
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+        # Left panel: shaded screentone artwork region (gray 165 background with light-gray 100 lines -> mid_art > 0.25, dk_pur < 0.50)
+        img[120:420, 60:180] = 175
+        for ry in range(140, 400, 28):
+            cv2.rectangle(img, (80, ry), (155, ry + 14), (255, 255, 255), -1)
+            cv2.rectangle(img, (92, ry + 2), (108, ry + 12), (95, 95, 95), -1)
+            cv2.rectangle(img, (120, ry + 2), (138, ry + 12), (95, 95, 95), -1)
+        # Right panel: crisp black printed open-text column on clean white (`dk_pur ~ 0.95, mid_art ~ 0.0`)
+        for ry in range(140, 360, 26):
+            cv2.rectangle(img, (420, ry), (442, ry + 16), (12, 12, 12), -1)
+            cv2.rectangle(img, (452, ry), (470, ry + 16), (12, 12, 12), -1)
+        vg = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        vc = np.zeros((h, w), dtype=np.uint8)
+        cov = np.zeros((h, w), dtype=np.uint8)
+        res = mcd._detect_uncovered_flash_and_open_text_cv2(vg, vc, cov)
+        self.assertTrue(any(b["bbox_norm"][1] > 600 for b in res), f"Real crisp open-text column missed: {res}")
+        self.assertFalse(any(b["bbox_norm"][3] < 380 for b in res), f"Shaded screentone artwork leaked into Pass A5: {res}")
+
+
 if __name__ == "__main__":
     unittest.main()
