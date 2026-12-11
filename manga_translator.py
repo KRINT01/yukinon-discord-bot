@@ -56,7 +56,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.41"
+MANGA_TRANSLATOR_VERSION = "v17.42"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -1031,9 +1031,9 @@ async def _recover_omitted_pages_async(
                 if (isinstance(bb_c, (list, tuple)) and len(bb_c) == 4)
                 else 0.0
             )
-            if c.get("is_dark") and not c.get("is_ui_banner") and not c.get("is_pastel_label"):
-                # v17.40: Catch prominent omitted dark speech bubbles (e.g. Page 22 area=4.78%, gly=3)
-                if area_c >= 0.022 and gly_c >= 3:
+            if (c.get("is_dark") or c.get("is_halo_whisper")) and not c.get("is_ui_banner") and not c.get("is_pastel_label"):
+                # v17.40 / v17.42: Catch prominent omitted dark speech bubbles & dark-aura whispers (Pages 15, 22, 23, 34)
+                if (c.get("is_dark") and area_c >= 0.022 and gly_c >= 3) or (c.get("is_halo_whisper") and area_c >= 0.020 and gly_c >= 5):
                     missing_dark_bubbles.append(cid_i)
                 continue
             if (
@@ -2175,7 +2175,7 @@ def _detect_furigana_contradictions_for_thai(
         k_skels = _kana_to_phon_skels(top_furi)
         cur_th_core = re.sub(r"^(?:พี่สาว|พี่ชาย|พี่|คุณ|ท่าน)\s*", "", cur_th).strip()
         cur_th_core = re.sub(r"(?:คุง|จัง|ซัง|ซามะ|เน่|เนะ)$", "", cur_th_core).strip() or cur_th
-        t_skel = _thai_span_to_phon_skel(cur_th_core)
+        t_skel = _thai_span_to_phon_skel(re.sub(r"\s+", "", cur_th_core))
         if k_skels and t_skel and (t_skel not in k_skels):
             overrides.append((ks, top_furi, cur_th))
             pol_gloss.pop(ks, None)
@@ -2229,7 +2229,7 @@ def _th_loan_skel(th_s: str) -> str:
     return "".join(out)
 
 
-def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, min_sim: float = 0.82) -> tuple[str, str]:
+def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, min_sim: float = 0.82, strict_boundary: bool = False) -> tuple[str, str]:
     """Deterministically replaces Thai phonetic variants of a locked English Katakana codename (0 hardcoded names)."""
     if not text or not kt or not canon_en or canon_en in text or len(kt) < 3:
         return text, ""
@@ -2249,7 +2249,7 @@ def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, m
         return text, ""
     _min_skel_c = min(len(sk) for sk in skels)
     first_cons = {sk[0] for sk in skels}
-    min_th_len = max(4, len(kt))
+    min_th_len = max(8, len(kt) + 2) if len(kt) >= 5 else max(4, len(kt))
     max_th_len = len(kt) + 12
     best = None
     best_key = (0.0, 0, -9999)
@@ -2265,6 +2265,8 @@ def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, m
                 if not (("\u0E01" <= c0 <= "\u0E2E") or c0 in _THAI_LEAD_VOWEL_SET):
                     continue
                 if cand[-1].isspace() or cand[-1] == ".":
+                    continue
+                if strict_boundary and pos > 0 and not run_s[pos - 1].isspace():
                     continue
                 if (" " in cand or "." in cand) and pos > 0 and not run_s[pos - 1].isspace():
                     continue
@@ -2543,8 +2545,18 @@ def _unify_thai_character_names_across_batch(
                             if len(fixed_samples) < 4:
                                 fixed_samples.append(f"sum:{old_s}->{canon_th}")
                 for kt, canon_en in kata_jp_to_en.items():
-                    if canon_en not in new_sum and (len(kt) >= 5 or any(kt in re.sub(r'[\s…\.\-—―・]+', '', (pb.get('source_text') or '')) for pb in p_bubs)):
-                        upd_se, old_se = _replace_thai_katakana_with_en_codename(new_sum, kt, canon_en)
+                    if canon_en not in new_sum:
+                        _has_exact_kt = any(kt in re.sub(r'[\s…\.\-—―・]+', '', (pb.get('source_text') or '')) for pb in p_bubs)
+                        _has_stutter_kt = (not _has_exact_kt) and len(kt) >= 5 and any(kt[0] in (pb.get('source_text') or '') for pb in p_bubs)
+                        if not (_has_exact_kt or _has_stutter_kt):
+                            continue
+                        upd_se, old_se = _replace_thai_katakana_with_en_codename(
+                            new_sum,
+                            kt,
+                            canon_en,
+                            min_sim=(0.82 if _has_exact_kt else 0.90),
+                            strict_boundary=(not _has_exact_kt),
+                        )
                         if old_se and upd_se != new_sum:
                             new_sum = upd_se
                             fixed_count += 1
@@ -3151,8 +3163,8 @@ async def _polish_manga_translations_gemma_async(
         for _ks, _fr, _wrong_th in _detect_furigana_contradictions_for_thai(trusted_gloss_bubbles, combined_pol_gloss):
             furi_override_notes.append(f"{_ks}({_fr}): MUST transcribe strictly from {_fr}, NEVER {_wrong_th}")
             wrong_furi_guesses.append(_wrong_th)
-        # v17.41: Detect literalized 2-Kanji furigana surnames after nickname/demonstrative prefixes (`ちび`/`あの`/`この`) when Stage 1 translated kanji literally!
-        _pref_surname_furi_re = re.compile(r"(?:ちび|チビ|あの|この)([\u4E00-\u9FFF]{2})\s*[（(]([\u3041-\u3096]{3,6})[）)]")
+        # v17.42: Detect literalized 2-Kanji furigana surnames strictly after diminutive nickname prefixes (`ちび`/`チビ`) — never generic demonstratives (`あの`/`この`)!
+        _pref_surname_furi_re = re.compile(r"(?:ちび|チビ)([\u4E00-\u9FFF]{2})\s*[（(]([\u3041-\u3096]{3,6})[）)]")
         _seen_lit_sn: set[str] = set()
         for _b_sn in trusted_gloss_bubbles:
             _src_sn = (_b_sn.get("source_text") or "").strip()
@@ -4235,7 +4247,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
   - Each page header lists the exact numbered badge IDs present on that page (`[1, 2, ..., K]`).
   - You MUST inspect and output an entry for EVERY SINGLE badge ID `1..K` on that page — NEVER skip a badge ID, NEVER merge two separate badges into one entry, and NEVER put text from a DIFFERENT bubble into another bubble's badge ID!
-  - Double-check which exact RED/WHITE NUMBERED badge touches the bubble, banner, table label, or caption whose Japanese text you are reading before assigning `"bubble_id"`.
+  - Double-check which exact RED/WHITE NUMBERED badge touches the bubble, banner, table label, or caption whose Japanese text you are reading before assigning `"bubble_id"`. White text inside a dark/black cloud or dark box belongs STRICTLY to that dark bubble's own badge ID — NEVER assign it to an adjacent white artwork, clothing, or object badge!
   - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
 {en_preserve_rule}  - CRITICAL ANTI-DUPLICATE & ANTI-SFX BADGE RULE: If badge `k` outlines a character face, dark hair/head, body, clothing, hand, background art, OR pure decorative/motion sound-effect SFX (e.g. `ホワン`, `もぐ`, `ドス`, `バタ`, `ガサ`, `ムチッ`, `ザッ`, `シュゥゥ`, `グゥゥ`) with NO spoken dialogue or narration inside badge `k`, you MUST set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER label SFX as `Narration` and NEVER copy or duplicate text from a neighboring bubble onto an empty face/body badge!
 2. MANDATORY SECOND SWEEP FOR UNMARKED / UNBADGED DIALOGUE (`bubble_id: null`):
@@ -4629,7 +4641,7 @@ Translate EVERY SINGLE foreign-language (Japanese, Chinese, Korean, or English) 
 
 CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
 1. MANDATORY 1-TO-1 NUMBERED BADGE CHECKLIST (`bubble_id`):
-  - Output an entry for EVERY SINGLE badge ID listed above — NEVER skip a badge ID, NEVER merge two separate badges, and NEVER put text from a different bubble into another bubble's badge ID!
+  - Output an entry for EVERY SINGLE badge ID listed above — NEVER skip a badge ID, NEVER merge two separate badges, and NEVER put text from a different bubble into another bubble's badge ID! White text inside a dark/black cloud or dark box belongs STRICTLY to that dark bubble's own badge ID — NEVER assign it to an adjacent white artwork, clothing, or object badge!
   - MANDATORY: Translate spoken speech bubbles, rectangular narration/caption boxes, AND EVERY badged Japanese section banner, table row header, and expression/detail label (e.g. `基本情報`, `年齢`, `身長`, `誕生日`, `所属`, `表情差分`, `通常`, `嬉`, `怒`, `哀`, `楽`, `照`, `能力`, `固有武器`, `必殺技`, `弱点・制約`, `武器・装備`, `デカい`)! Keep compact banner/table/expression labels concise (1-3 short words) so they fit cleanly inside the pill.
 {en_preserve_rule}  - CRITICAL ANTI-DUPLICATE & ANTI-SFX BADGE RULE: If badge `k` outlines a character face, dark hair/head, body, clothing, hand, background art, OR pure decorative/motion sound-effect SFX (e.g. `ホワン`, `もぐ`, `ドス`, `バタ`, `ガサ`, `ムチッ`, `ザッ`, `シュゥゥ`, `グゥゥ`) with NO spoken dialogue or narration inside it, set `"should_translate": false`, `"source_text": ""`, `"translated_text": ""` — NEVER label SFX as `Narration` and NEVER copy text from a nearby bubble onto an empty face/body badge!
 2. MANDATORY SECOND SWEEP FOR UNMARKED / UNBADGED DIALOGUE (`bubble_id: null`):

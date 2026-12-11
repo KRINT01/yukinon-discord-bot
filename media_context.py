@@ -2088,7 +2088,7 @@ async def _call_gemini_multi_image_batch(
             timeout_sec=timeout_sec,
             purpose=purpose,
             max_models=4,
-            max_wall_sec=75.0,
+            max_wall_sec=110.0,
             preferred_models=preferred_models,
         )
         out_txt = _extract_gemini_vision_text_with_diag(data, purpose) if data else ""
@@ -2199,7 +2199,7 @@ async def _call_cf_multi_image_batch(
     sub_outputs: list[str] = []
     sub_off = page_offset
     for s_idx, sub_imgs in enumerate(sub_chunks, 1):
-        s_out = await _call_cf_one_sub(sub_imgs, sub_off, min(38.0, float(timeout_sec)), min(2400, max_tokens))
+        s_out = await _call_cf_one_sub(sub_imgs, sub_off, min(45.0, float(timeout_sec)), min(2400, max_tokens))
         if s_out:
             sub_outputs.append(f"--- Part {s_idx}/{len(sub_chunks)} (Pages {sub_off + 1}-{sub_off + len(sub_imgs)}) ---\n{s_out}")
         sub_off += len(sub_imgs)
@@ -2322,7 +2322,7 @@ async def _extract_multi_images_single_vision_batch(
 
     has_gemini = bool(GEMINI_API_KEY)
     has_cf = bool(CF_ACCOUNT_ID and CF_API_TOKEN)
-    gemini_timeout = min(48, 20 + int(2.5 * len(encoded_images)))
+    gemini_timeout = min(38, 20 + int(1.5 * len(encoded_images)))
     cf_timeout = min(55, 25 + (3 * len(encoded_images)))
     ocr_hedge_delay = 22.0 if len(encoded_images) >= 5 else 16.0
     multi_thinking_level = "MINIMAL" if triage_type in ("code_or_error", "document_table") else "LOW"

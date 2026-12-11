@@ -1485,6 +1485,107 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertIn("เรย์", open(mc_mod.__file__, encoding="utf-8").read())
 
 
+    def test_v17_42_codename_false_match_guard_spaced_furi_demonstrative_fix_dark_aura_and_ocr_budget(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 42))
+
+        # 1) `MangaNameSync` must NEVER corrupt unrelated Thai words like `สภาวะสับสน` into `ส Pure Silver สน`,
+        #    while still unifying genuine phonetic drifts on full & stutter pages!
+        ch_sum = [
+            (
+                [{"source_text": "魔物の力だ", "translated_text": "พลังของปีศาจ"}],
+                "ตัวร้ายโจมตีขณะที่ตัวเอกตกอยู่ในสภาวะสับสนและถูกครอบงำ",
+            ),
+            (
+                [{"source_text": "—ス…", "translated_text": "-ส..."}],
+                "จู่ๆ สตาร์เบลดก็ปรากฏตัวขึ้น",
+            ),
+        ]
+        synced = mt._unify_thai_character_names_across_batch(
+            ch_sum,
+            "Thai",
+            req_id="req-v42-safe",
+            external_glossary={"ピュアシルバー": "Pure Silver", "スターブレイド": "Star Blade"},
+        )
+        self.assertIn("สภาวะสับสน", synced[0][1])
+        self.assertNotIn("Pure Silver", synced[0][1])
+        self.assertEqual(synced[1][1], "จู่ๆ Star Blade ก็ปรากฏตัวขึ้น")
+
+        # 2) `_detect_furigana_contradictions_for_thai` strips spaces in multi-word Thai names (`อาไค โคโคโระ` vs `あかいこころ`)
+        p_sp = [{"source_text": "『赤井心(あかいこころ)』…ですぅ〜", "translated_text": '"อาไค โคโคโระ"...ค่ะ~'}]
+        g_sp = {"赤井心": "อาไค โคโคโระ"}
+        self.assertEqual(mt._detect_furigana_contradictions_for_thai(p_sp, g_sp), [])
+        self.assertEqual(g_sp.get("赤井心"), "อาไค โคโคโระ")
+
+        # 3) Stage 2 surname literalization detector ignores demonstratives (`あの背中(せなか)`, `この俺様(おれさま)`),
+        #    while still catching diminutive nickname prefix (`ちび<K2>(<kana>)`) when literalized!
+        seen_ov = []
+
+        async def _fake_chunk_v42(chunk_idx, total_chunks, chunk_pages, story_overview, target_lang_name, series_context_hint, req_id, ai_sem, cf_sem):
+            seen_ov.append(story_overview)
+            b_map = {item["i"]: item["draft"] for pg in chunk_pages for item in pg.get("b", [])}
+            return {pg["p"]: pg.get("sum", "") for pg in chunk_pages}, b_map, "gemma-4-26b-a4b-it", 0.01
+
+        ch_sn = [
+            (
+                [
+                    {"bubble_id": 1, "source_text": "あの背中(せなか)を見た瞬間", "translated_text": "วินาทีที่เห็นแผ่นหลังนั้น"},
+                    {"bubble_id": 2, "source_text": "この俺様(おれさま)に楯突く気か", "translated_text": "คิดจะลองดีกับท่านผู้นี้รึไง"},
+                    {"bubble_id": 3, "source_text": "なんだよちび赤井(あかい)！", "translated_text": "อะไรวะ ไอ้หัวแดงเตี้ย!"},
+                ],
+                "P1",
+            ),
+            (
+                [{"bubble_id": 1, "source_text": "テスト", "translated_text": "ทดสอบ"}],
+                "P2",
+            ),
+        ]
+        with patch.object(mt, "_polish_single_chunk_gemma_async", side_effect=_fake_chunk_v42):
+            asyncio.run(mt._polish_manga_translations_gemma_async(ch_sn, "Thai", req_id="req-v42-sn"))
+        self.assertTrue(seen_ov)
+        self.assertNotIn("背中", seen_ov[0])
+        self.assertNotIn("俺様", seen_ov[0])
+        self.assertIn("赤井(あかい)", seen_ov[0])
+
+        # 4) `_recover_omitted_pages_async` recovers prominent omitted dark-aura `is_halo_whisper` bubble (Page 15)
+        async def _fake_rec_halo(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [{"bubble_id": 1, "translated_text": "a"}, {"bubble_id": 2, "translated_text": "dark_aura_ok"}],
+                "sum",
+                [{"bubble_id": 1}, {"bubble_id": 2}],
+            )
+
+        cv_h = [
+            [{"bubble_id": 1, "bbox_norm": [10, 10, 100, 100], "glyph_count": 8}],
+            [
+                {"bubble_id": 1, "bbox_norm": [364, 55, 519, 226], "glyph_count": 20, "is_dark": True},
+                {"bubble_id": 2, "bbox_norm": [644, 55, 817, 238], "glyph_count": 6, "is_halo_whisper": True},  # area = 3.17%
+            ],
+        ]
+        res_h = [
+            ([{"bubble_id": 1, "translated_text": "ok"}], "s1"),
+            ([{"bubble_id": 1, "translated_text": "a"}], "s2"),
+        ]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_halo):
+            out_h, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p15.bin", "p15.jpg")],
+                    res_h,
+                    cv_h,
+                    "Thai",
+                    req_id="req-v42-halo",
+                    accounted_bids_per_page=[{1}, {1, 2}],
+                )
+            )
+        self.assertEqual(len(out_h[1][0]), 2)
+
+        # 5) `media_context.py` gives 12p MultiImageOCR adequate wall budget (`>=105s`) & 45s CF 6p sub-chunk timeout
+        import media_context as mc_mod
+        mc_src = open(mc_mod.__file__, encoding="utf-8").read()
+        self.assertIn("max_wall_sec=110.0", mc_src)
+        self.assertIn("min(45.0, float(timeout_sec))", mc_src)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!
