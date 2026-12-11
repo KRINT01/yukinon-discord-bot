@@ -115,6 +115,102 @@ class UiDeepInspectAndStaticFallbackGuardTests(unittest.TestCase):
         self.assertIn("author", hint.lower())
 
 
+    def test_dynamic_button_guardrails_block_news_impact_on_game_and_allow_on_news(self):
+        import decision_orchestrator as do
+
+        # 1) Decision-1 rubric check: btn_news_impact excludes game patches; btn_deep_dive_details covers patch/event details
+        ni_inst = do._DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS["btn_news_impact"]["instructions"].lower()
+        self.assertIn("patch notes", ni_inst)
+        dd_inst = do._DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS["btn_deep_dive_details"]["instructions"].lower()
+        self.assertIn("patch notes", dd_inst)
+
+        # 2) On domain="game", high-scoring `news_impact` is blocked; relevant game/detail buttons remain
+        game_specs = ui._select_dynamic_button_specs(
+            domain="game",
+            button_scores={
+                "summary_3": 0.82,
+                "news_impact": 0.95,
+                "deep_dive_details": 0.68,
+            },
+            has_foreign_dialogue=False,
+            has_artist_or_social=False,
+            triage_type="",
+        )
+        self.assertIsNotNone(game_specs)
+        game_labels = [s[0] for s in game_specs]
+        self.assertNotIn("เช็คผลกระทบ & แนวโน้ม", game_labels)
+        self.assertEqual(game_labels, ["สรุปสั้น 3 ข้อ", "เจาะลึกรายละเอียดสำคัญ"])
+
+        # 3) On domain="game", if dropping `news_impact` leaves <2 dynamic buttons, cleanly returns None -> static game fallback
+        fallback_specs = ui._select_dynamic_button_specs(
+            domain="game",
+            button_scores={"summary_3": 0.80, "news_impact": 0.90},
+            has_foreign_dialogue=False,
+            has_artist_or_social=False,
+            triage_type="",
+        )
+        self.assertIsNone(fallback_specs)
+
+        # 4) Also blocked on social_art, product, and document domains even at prob=0.95
+        for blocked_dom in ("social_art", "product", "document"):
+            sp = ui._select_dynamic_button_specs(
+                domain=blocked_dom,
+                button_scores={"summary_3": 0.80, "deep_dive_details": 0.75, "news_impact": 0.95},
+                has_foreign_dialogue=False,
+                has_artist_or_social=(blocked_dom == "social_art"),
+                triage_type="",
+            )
+            self.assertIsNotNone(sp)
+            self.assertNotIn("เช็คผลกระทบ & แนวโน้ม", [s[0] for s in sp], f"Should block news_impact on {blocked_dom}")
+
+        # 5) Still allowed on domain="news" and high-confidence (>=0.80) domain="general"
+        news_specs = ui._select_dynamic_button_specs(
+            domain="news",
+            button_scores={"summary_3": 0.80, "news_impact": 0.68},
+            has_foreign_dialogue=False,
+            has_artist_or_social=False,
+            triage_type="",
+        )
+        self.assertIn("เช็คผลกระทบ & แนวโน้ม", [s[0] for s in (news_specs or [])])
+
+        gen_low = ui._select_dynamic_button_specs(
+            domain="general",
+            button_scores={"summary_3": 0.80, "deep_dive_details": 0.70, "news_impact": 0.74},
+            has_foreign_dialogue=False,
+            has_artist_or_social=False,
+            triage_type="",
+        )
+        self.assertNotIn("เช็คผลกระทบ & แนวโน้ม", [s[0] for s in (gen_low or [])])
+
+        gen_high = ui._select_dynamic_button_specs(
+            domain="general",
+            button_scores={"summary_3": 0.80, "news_impact": 0.86},
+            has_foreign_dialogue=False,
+            has_artist_or_social=False,
+            triage_type="",
+        )
+        self.assertIn("เช็คผลกระทบ & แนวโน้ม", [s[0] for s in (gen_high or [])])
+
+        # 6) `compare_alternatives` ("เทียบสเกล / ตัวเลือกอื่น") is blocked on social_art/news/document, allowed on product
+        art_cmp = ui._select_dynamic_button_specs(
+            domain="social_art",
+            button_scores={"summary_3": 0.80, "character_lore_jokes": 0.75, "compare_alternatives": 0.90},
+            has_foreign_dialogue=False,
+            has_artist_or_social=True,
+            triage_type="",
+        )
+        self.assertNotIn("เทียบสเกล / ตัวเลือกอื่น", [s[0] for s in (art_cmp or [])])
+
+        prod_cmp = ui._select_dynamic_button_specs(
+            domain="product",
+            button_scores={"thai_price_check": 0.85, "compare_alternatives": 0.72},
+            has_foreign_dialogue=False,
+            has_artist_or_social=False,
+            triage_type="real_world_product",
+        )
+        self.assertIn("เทียบสเกล / ตัวเลือกอื่น", [s[0] for s in (prod_cmp or [])])
+
+
 class ThreeTierSearchFreshnessAndTopicCleanTests(unittest.TestCase):
     def setUp(self):
         se._SEARCH_CACHE.clear()

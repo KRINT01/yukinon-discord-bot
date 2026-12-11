@@ -961,8 +961,16 @@ def _select_dynamic_button_specs(
             continue
         if key == "thai_price_check" and domain not in ("product", "general") and prob < 0.75:
             continue
-        if key == "news_impact" and domain != "news" and prob < 0.72:
-            continue
+        if key == "compare_alternatives":
+            if domain in ("news", "social_art", "document"):
+                continue
+            if domain not in ("product", "general") and prob < 0.78:
+                continue
+        if key == "news_impact":
+            if domain in ("game", "social_art", "product", "document"):
+                continue
+            if domain != "news" and prob < 0.80:
+                continue
 
         if prob >= 0.55:
             scored_candidates.append((prob, key))

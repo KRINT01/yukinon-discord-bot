@@ -117,7 +117,7 @@ _DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS: dict[str, dict] = {
         "type": "noul",
         "instructions": (
             "Would a follow-up button 'Deep Dive into Key Details & Edge Cases' be genuinely helpful "
-            "for exploring numbers, nuances, or technical/document details further?"
+            "for exploring patch notes, event schedules, item/quest details, numbers, nuances, or technical/document details further?"
         ),
     },
     "btn_thai_price_check": {
@@ -132,7 +132,7 @@ _DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS: dict[str, dict] = {
         "type": "noul",
         "instructions": (
             "Would a follow-up button 'Compare Alternatives / Similar Models or Scales' be genuinely helpful "
-            "for comparing competing products, model scales, hardware options, or alternative approaches?"
+            "for comparing competing consumer products, model kit scales, hardware/gear options, or competing technical tools?"
         ),
     },
     "btn_game_build_tips": {
@@ -145,8 +145,9 @@ _DYNAMIC_FOLLOWUP_BUTTON_QUESTIONS: dict[str, dict] = {
     "btn_news_impact": {
         "type": "noul",
         "instructions": (
-            "Would a follow-up button 'Check Impact, Latest Updates & Trends' be genuinely helpful "
-            "because the topic is breaking news, current events, market/price movement, or an ongoing release?"
+            "Would a follow-up button 'Check Impact & Trends' be genuinely helpful because the topic is "
+            "real-world breaking news, market/price/economic trends, policy/industry impact, or major current events? "
+            "(Return NO for routine video game patch notes, in-game events/banners, or anime/manga posts.)"
         ),
     },
     "btn_character_lore_jokes": {
