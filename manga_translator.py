@@ -56,7 +56,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.40"
+MANGA_TRANSLATOR_VERSION = "v17.41"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -412,9 +412,10 @@ async def _discover_manga_batch_models() -> list[tuple[str, bool]]:
     seen: set[str] = set()
 
     gemini_candidates = (
-        ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]
+        ["gemini-3.5-flash-lite"]
         + newer_flash_lites
         + [m for m in (GEMINI_PREVIEW_MODEL, GEMINI_CODE_FLASH_MODEL, "gemini-3.6-flash") if m]
+        + ["gemini-3.1-flash-lite"]
     )
     for m_id in gemini_candidates:
         if m_id and m_id not in seen:
@@ -1000,8 +1001,16 @@ async def _recover_omitted_pages_async(
             if (not c.get("is_halo_whisper"))
             and (not c.get("is_ui_banner"))
             and (not c.get("is_pastel_label"))
-            and int(c.get("glyph_count") or 0) >= (6 if c.get("is_dark") else 12)
-            and int(c["bubble_id"]) not in acc_bids
+            and (
+                (int(c.get("glyph_count") or 0) >= (6 if c.get("is_dark") else 12) and int(c["bubble_id"]) not in acc_bids)
+                or (
+                    int(c["bubble_id"]) not in returned_bids
+                    and not c.get("is_dark") and not c.get("is_pastel") and not c.get("is_outlined_text")
+                    and int(c.get("glyph_count") or 0) >= 22
+                    and isinstance(c.get("bbox_norm"), (list, tuple)) and len(c["bbox_norm"]) == 4
+                    and ((max(0, c["bbox_norm"][2] - c["bbox_norm"][0]) * max(0, c["bbox_norm"][3] - c["bbox_norm"][1])) / 1_000_000.0) >= 0.020
+                )
+            )
         ]
         # v17.39: Detect classic enclosed white speech bubbles omitted via adjacent merge (Pages 30 & 37)
         # or skipped completely without even entering empty_badge_ids (Page 39)!
@@ -1112,7 +1121,7 @@ async def _recover_omitted_pages_async(
                     len(new_bubbles) > len(old_bubbles)
                     or (reason_tag == "sequential_shift" and len(new_bubbles) >= len(old_bubbles))
                     or (reason_tag == "sequential_shift" and (not _rec_is_degraded) and len(new_bubbles) >= max(2, len(old_bubbles) - 1) and _covers_omitted)
-                    or (reason_tag in ("missing_dense_badge", "missing_rect") and len(new_bubbles) >= len(old_bubbles) and _covers_omitted)
+                    or (reason_tag in ("missing_dense_badge", "missing_rect", "missing_dark_bubble") and len(new_bubbles) >= len(old_bubbles) and _covers_omitted)
                 )
             if _accept_rec:
                 _release_cv_page_masks(cv_bubbles_per_page[p_idx])
@@ -2222,13 +2231,25 @@ def _th_loan_skel(th_s: str) -> str:
 
 def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, min_sim: float = 0.82) -> tuple[str, str]:
     """Deterministically replaces Thai phonetic variants of a locked English Katakana codename (0 hardcoded names)."""
-    if not text or not kt or not canon_en or canon_en in text or len(kt) < 4:
+    if not text or not kt or not canon_en or canon_en in text or len(kt) < 3:
         return text, ""
     skels = _kata_loan_skels(kt)
+    if not skels and len(kt) >= 3:
+        _b3_k = []
+        for _ch_k in kt:
+            if _ch_k in "ッー・":
+                continue
+            _mk = _KATA_LOAN_TO_TH_MAP.get(_ch_k, "")
+            if _mk and (not _b3_k or _b3_k[-1] != _mk):
+                _b3_k.append(_mk)
+        if len(_b3_k) >= 3:
+            _s3_k = "".join(_b3_k)
+            skels = {_s3_k, _s3_k.replace("บ", "ว")}
     if not skels:
         return text, ""
+    _min_skel_c = min(len(sk) for sk in skels)
     first_cons = {sk[0] for sk in skels}
-    min_th_len = max(5, len(kt))
+    min_th_len = max(4, len(kt))
     max_th_len = len(kt) + 12
     best = None
     best_key = (0.0, 0, -9999)
@@ -2257,7 +2278,7 @@ def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, m
                     if re.match(r"^(?:อ[\u0E01-\u0E2E]\u0E4C|[\u0E01-\u0E2E]\u0E4C)", nxt):
                         continue
                 c_sk = _th_loan_skel(re.sub(r"[\s\.]+", "", cand))
-                if len(c_sk) < 4 or c_sk[0] not in first_cons:
+                if len(c_sk) < min(4, _min_skel_c) or c_sk[0] not in first_cons:
                     continue
                 c_sk_vars = {c_sk}
                 if "ย" in c_sk[1:]:
@@ -2275,6 +2296,51 @@ def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, m
         post_sp = " " if (e_i < len(text) and "\u0E01" <= text[e_i] <= "\u0E5B") else ""
         return text[:s_i] + pre_sp + canon_en + post_sp + text[e_i:], old_seg
     return text, ""
+
+
+def _match_short_katakana_alias_for_en_codename(src_t: str, kt: str, canon_en: str) -> tuple[str, str]:
+    """When `src_t` contains ONLY a shortened Katakana word/suffix of a multi-word English codename (e.g. `ブレイド` for `スターブレイド=Star Blade`), returns `(short_kt, short_en)`."""
+    en_words = [w for w in re.split(r'\s+', (canon_en or '').strip()) if len(w) >= 3]
+    if len(en_words) < 2 or not src_t or not kt:
+        return "", ""
+    src_no_dots = re.sub(r'[\s…\.\-—―・]+', '', src_t)
+    if kt in src_t or kt in src_no_dots:
+        return "", ""
+    # Check trailing Katakana word in `kt` (length 3..len-2) that appears in `src_t`
+    for cut in range(2, len(kt) - 2):
+        suf_kt = kt[cut:]
+        if len(suf_kt) < 3 or (suf_kt not in src_t and suf_kt not in src_no_dots):
+            continue
+        last_en = en_words[-1]
+        suf_skels = _kata_loan_skels(suf_kt)
+        # Allow 3-consonant shortened words (e.g. `ブレイド` -> `บลด`, `シルバー` -> `ซลว`)
+        if not suf_skels:
+            b3 = []
+            for ch in suf_kt:
+                if ch in "ッー・":
+                    continue
+                mm = _KATA_LOAN_TO_TH_MAP.get(ch, "")
+                if mm and (not b3 or b3[-1] != mm):
+                    b3.append(mm)
+            if len(b3) >= 3:
+                s3 = "".join(b3)
+                suf_skels = {s3, s3.replace("บ", "ว")}
+        if not suf_skels:
+            continue
+        en_s = re.sub(r'[^a-z]', '', last_en.lower())
+        en_map = {'p':'พ','b':'บ','f':'ฟ','v':'ว','w':'ว','s':'ซ','z':'ซ','c':'ซ','l':'ล','r':'ล','m':'ม','n':'น','k':'ก','g':'ก','t':'ท','d':'ด','j':'จ','h':'ฮ','y':'ย'}
+        en_cons = []
+        for ch_e in en_s:
+            if ch_e in 'aeiou':
+                continue
+            me = en_map.get(ch_e, '')
+            if me and (not en_cons or en_cons[-1] != me):
+                en_cons.append(me)
+        en_sk = ''.join(en_cons)
+        en_sk_vars = {en_sk, en_sk[:-1]} if (len(en_sk) >= 4 and en_sk.endswith('ล')) else {en_sk}
+        if en_sk and max(difflib.SequenceMatcher(None, sk, es).ratio() for sk in suf_skels for es in en_sk_vars if es) >= 0.75:
+            return suf_kt, last_en
+    return "", ""
 
 
 def _unify_thai_character_names_across_batch(
@@ -2443,6 +2509,20 @@ def _unify_thai_character_names_across_batch(
                     new_tr = upd_ke
                     if len(fixed_samples) < 4:
                         fixed_samples.append(f"{old_ke}->{canon_en}")
+            else:
+                # v17.41: Preserve shortened Katakana alias (e.g. `ブレイド` -> `Blade`, NEVER force full `Star Blade`!)
+                _skt, _sen = _match_short_katakana_alias_for_en_codename(src_t, kt, canon_en)
+                if _skt and _sen:
+                    if canon_en in new_tr:
+                        new_tr = new_tr.replace(canon_en, _sen, 1)
+                        if len(fixed_samples) < 4:
+                            fixed_samples.append(f"{canon_en}->{_sen}")
+                    elif _sen not in new_tr:
+                        upd_sa, old_sa = _replace_thai_katakana_with_en_codename(new_tr, _skt, _sen, min_sim=0.80)
+                        if old_sa and upd_sa != new_tr:
+                            new_tr = upd_sa
+                            if len(fixed_samples) < 4:
+                                fixed_samples.append(f"{old_sa}->{_sen}")
 
         if new_tr != tr_t:
             b["translated_text"] = new_tr
@@ -2463,7 +2543,7 @@ def _unify_thai_character_names_across_batch(
                             if len(fixed_samples) < 4:
                                 fixed_samples.append(f"sum:{old_s}->{canon_th}")
                 for kt, canon_en in kata_jp_to_en.items():
-                    if canon_en not in new_sum and any(kt in re.sub(r'[\s…\.\-—―・]+', '', (pb.get('source_text') or '')) for pb in p_bubs):
+                    if canon_en not in new_sum and (len(kt) >= 5 or any(kt in re.sub(r'[\s…\.\-—―・]+', '', (pb.get('source_text') or '')) for pb in p_bubs)):
                         upd_se, old_se = _replace_thai_katakana_with_en_codename(new_sum, kt, canon_en)
                         if old_se and upd_se != new_sum:
                             new_sum = upd_se
@@ -2576,8 +2656,8 @@ async def _polish_single_chunk_gemma_async(
             "- ใช้เฉพาะอักษรไทยและเครื่องหมาย ASCII มาตรฐาน (`...`, `~`, `-`, `!`, `?`, `\"`, `'`, `(`, `)`) — แปลงวงเล็บญี่ปุ่น `「」『』` เป็น `\"...\"` เสมอ ห้ามใส่อีโมจิ สัญลักษณ์หัวใจ/โน้ตเพลง หรือภาษาเกาหลี/จีน/อาหรับ\n"
             "- หากในต้นฉบับ `src` มีคำภาษาอังกฤษ/ชื่อองค์กรหรือชื่อตัวละครแบบ Romaji อยู่แล้ว (เช่น `OK`, `HP`, `Character Profile`, `170cm`) ให้คงคำภาษาอังกฤษเหล่านั้นไว้ตามเดิมพร้อมเว้นวรรคให้สวยงาม ห้ามแปลหรือทับศัพท์คำอังกฤษที่มีอยู่ในต้นฉบับเป็นไทย\n"
             "- แยกแยะคำคาตาคานะตามบริบทของทั้งเรื่อง/ทั้งแผ่นอย่างแม่นยำ:\n"
-            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นแท้ (ทั้งคันจิ ฮิรางานะ และชื่อญี่ปุ่นที่เขียนด้วยคาตาคานะที่ไม่ใช่คำภาษาอังกฤษ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุเป็นภาษาอังกฤษ เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ` และห้ามแปลชื่อตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
-            "  2) สำหรับโค้ดเนม/ฉายา/ชื่อระบบ/ชื่อร่าง/ชื่ออาวุธ/ชื่อสกิลที่มาจากคำคาตาคานะภาษาอังกฤษแท้ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษที่ถูกต้องและสม่ำเสมอเหมือนกันทุกช่อง ทุกแบนเนอร์ และทุกหน้า (หาก `draft` ทับศัพท์คำคาตาคานะภาษาอังกฤษเหล่านี้เป็นไทยเพี้ยนๆ ให้แก้เป็นคำภาษาอังกฤษที่ถูกต้องได้ทันที!) แต่ห้ามถอดเสียงคำภาษาญี่ปุ่นแท้ คำประสมคันจิ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
+            "  1) ชื่อคน/ชื่อตัวละคร/ชื่อสัตว์เลี้ยงภาษาญี่ปุ่นแท้ (ทั้งคันจิ ฮิรางานะ และชื่อญี่ปุ่นที่เขียนด้วยคาตาคานะที่ไม่ใช่คำภาษาอังกฤษ) ต้องทับศัพท์เป็นอักษรไทยล้วนให้สม่ำเสมอทุกช่องและทุกหน้า ห้ามเขียนชื่อญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด (แม้ฟิลด์ `spk` จะระบุเป็นภาษาอังกฤษ เช่น ห้ามเขียน `<Romaji> จัง` ให้เขียนเป็น `<ชื่อภาษาไทย>จัง` แทน) โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ`, เสียงท้าย `-ei` ในชื่อญี่ปุ่นใช้ `-เย์` (เช่น `れい` -> `เรย์`, `けい` -> `เคย์` ไม่ตัดสั้นเป็น `เร`/`เค`) และห้ามแปลชื่อ/นามสกุลตัวละครเป็นคำสามัญตรงตัวเด็ดขาด\n"
+            "  2) สำหรับโค้ดเนม/ฉายา/ชื่อระบบ/ชื่อร่าง/ชื่ออาวุธ/ชื่อสกิลที่มาจากคำคาตาคานะภาษาอังกฤษแท้ (เช่น `Boost`, `Overdrive`, `Mode`, `Blade`, `Mana ...`) ให้เขียนเป็นคำภาษาอังกฤษที่ถูกต้องและสม่ำเสมอเหมือนกันทุกช่อง ทุกแบนเนอร์ และทุกหน้า (หาก `draft` ทับศัพท์คำคาตาคานะภาษาอังกฤษเหล่านี้เป็นไทยเพี้ยนๆ ให้แก้เป็นคำภาษาอังกฤษที่ถูกต้องได้ทันที แต่หากต้นฉบับ `src` เรียกเพียงคำย่อสั้นๆ ของโค้ดเนม ให้คงเฉพาะคำย่อภาษาอังกฤษนั้น ห้ามขยายเป็นชื่อเต็ม!) แต่ห้ามถอดเสียงคำภาษาญี่ปุ่นแท้ คำประสมคันจิ หรือชื่อการละเล่น/กิจกรรมญี่ปุ่นเป็นอักษรโรมัน (Romaji) ในคำแปลภาษาไทยเด็ดขาด — ให้แปลเป็นภาษาไทยที่เข้าใจได้ทันที\n"
             "  3) คำคุณศัพท์/สแลงคาตาคานะทั่วไป (เช่น `デカい`, `ハイテンション`, `バイト`, `ヒーロー`) คำคันจิ/ภาษาญี่ปุ่นแท้ (เช่น `基本情報` = `ข้อมูลพื้นฐาน`, `固有武器` = `อาวุธเฉพาะตัว`) และเสียงอุทานญี่ปุ่น (เช่น `えへへ` = `เอะเฮะ`, `…っ!!` = `...อ๊ะ!!`, `コイツ` = `ไอ้หมอนี่`) ให้แปลเป็นภาษาไทยที่ลื่นไหล ห้ามแปลชื่อท่าคันจิเป็นภาษาอังกฤษ\n"
             "- ยึดบริบทภาพจากฟิลด์ `spk` อย่างเคร่งครัด: หาก `spk` ระบุรายละเอียดของภาพที่ซูม/ชี้ให้ดู (เช่น `Detail: chest/bust close-up`, `Detail: right eye`, `Expression`) ให้แปลคำสั้นๆ ให้ตรงกับสิ่งที่ภาพแสดง (เช่น `デカい` ใต้ภาพซูมหน้าอก ต้องแปลว่า `ใหญ่` หรือ `หน้าอกใหญ่` ห้ามแก้เป็น `ตัวใหญ่` เด็ดขาด!)\n"
             "- รักษาความหมายของการกระทำทางกายภาพและน้ำเสียง/มาลาของกริยาจากต้นฉบับ `src` และ `draft` (เพราะ `draft` เห็นภาพจริงโดยตรง): ห้ามเปลี่ยนการกระทำที่มองเห็นได้ในภาพ (เช่น ก้มตัว ย่อตัว ชี้ มอง แอบดู) ให้กลายเป็นความหมายนามธรรมอื่นที่ไม่ตรงภาพ คงน้ำเสียงคำสั่ง/วิงวอน/ลุ้น (เช่น `〜ろ`/`〜てくれ`) ไว้ตามต้นฉบับ ห้ามลดทอนเป็นประโยคบอกเล่าธรรมดา และห้ามเติมคำเกินหรือหมายเหตุไวยากรณ์ต่อท้ายประโยคเด็ดขาด\n"
@@ -3071,6 +3151,20 @@ async def _polish_manga_translations_gemma_async(
         for _ks, _fr, _wrong_th in _detect_furigana_contradictions_for_thai(trusted_gloss_bubbles, combined_pol_gloss):
             furi_override_notes.append(f"{_ks}({_fr}): MUST transcribe strictly from {_fr}, NEVER {_wrong_th}")
             wrong_furi_guesses.append(_wrong_th)
+        # v17.41: Detect literalized 2-Kanji furigana surnames after nickname/demonstrative prefixes (`ちび`/`あの`/`この`) when Stage 1 translated kanji literally!
+        _pref_surname_furi_re = re.compile(r"(?:ちび|チビ|あの|この)([\u4E00-\u9FFF]{2})\s*[（(]([\u3041-\u3096]{3,6})[）)]")
+        _seen_lit_sn: set[str] = set()
+        for _b_sn in trusted_gloss_bubbles:
+            _src_sn = (_b_sn.get("source_text") or "").strip()
+            _tr_sn = (_b_sn.get("_raw_translated_text") or _b_sn.get("translated_text") or "").strip()
+            if not _src_sn or not _tr_sn:
+                continue
+            for _sn_k, _sn_f in _pref_surname_furi_re.findall(_src_sn):
+                if _sn_k in _seen_lit_sn or _sn_k in _JP_NON_PERSON_STEMS:
+                    continue
+                if not _match_thai_name_for_kana_reading(_tr_sn, _sn_f, allow_short=False):
+                    _seen_lit_sn.add(_sn_k)
+                    furi_override_notes.append(f"{_sn_k}({_sn_f}): surname — transcribe phonetically in Thai strictly from {_sn_f}, NEVER translate kanji literally!")
         kata_advisory_pairs: list[str] = []
         for jp_s, val_n in combined_pol_gloss.items():
             nk = jp_s.lower()
@@ -3849,7 +3943,7 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
         "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
         "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
-        "    * ENGLISH-ORIGIN KATAKANA CODENAMES, ALIASES & TECHNICAL TERMS -> CLEAN ENGLISH: Whenever a Katakana word/phrase is an English-origin codename, alias, title, or system/form/weapon/skill term (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render it as its clean, accurate English word consistently across EVERY bubble, banner, and page — NEVER garble multi-word English Katakana codenames into awkward Thai approximations! For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English loanword, translate the Kanji part into Thai and keep ONLY that English loanword in English.\n"
+        "    * ENGLISH-ORIGIN KATAKANA CODENAMES, ALIASES & TECHNICAL TERMS -> CLEAN ENGLISH: Whenever a Katakana word/phrase is an English-origin codename, alias, title, or system/form/weapon/skill term (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render it as its clean, accurate English word consistently across EVERY bubble, banner, and page — NEVER garble multi-word English Katakana codenames into awkward Thai approximations! When a bubble uses only a shortened single-word Katakana alias of a multi-word codename, render ONLY that shortened English word rather than expanding it to the full codename! For native Japanese names ending in `-ei`, use smooth Thai `-เย์` (e.g. れい -> เรย์, けい -> เคย์, never truncated เร/เค). For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English loanword, translate the Kanji part into Thai and keep ONLY that English loanword in English.\n"
         "    * NATIVE JAPANESE / NON-ENGLISH CHARACTER & PET NAMES IN KATAKANA -> CONSISTENT THAI: If a Katakana name is a native Japanese or non-English personal/pet name (NOT an English word), render it in CONSISTENT Thai phonetic spelling across EVERY bubble and page — NEVER romanize native Japanese names/words into Romaji inside Thai and NEVER turn a character's name into an unrelated common noun!\n"
         "    * EVERYDAY KATAKANA & NATIVE KANJI TERMS -> NATURAL THAI: Ordinary Katakana adjectives/slang/everyday nouns (`デカい`, `ハイテンション`, `バイト`, `ヒーロー`) and native Kanji skill/header names (`基本情報`, `固有武器`, `必殺技`) must be translated into natural Thai (`ใหญ่`/`หน้าอกใหญ่`, `ข้อมูลพื้นฐาน`, `อาวุธเฉพาะตัว`, `ท่าไม้ตาย`) — do NOT turn Kanji skill names into English.\n"
         "  - VISUAL CONTEXT GROUNDING FOR SHORT CAPTIONS: For detail zoom panels, callouts, or short ambiguous words/adjectives (e.g. `デカい`, `小さい`, `ここ`, `柔らかい`), ALWAYS inspect the artwork/crop directly above or next to the text first so your translation reflects what is actually drawn (e.g. `デカい` beneath a chest/bust close-up means `หน้าอกใหญ่` or `ใหญ่`, NEVER `ตัวใหญ่`!). Put a brief visual cue in `speaker_or_note` for detail zooms OR dialogue reacting to a visible physical pose/action (e.g. `Detail: chest/bust close-up`, `Friend (male, watching character bend down)`) so downstream proofreading preserves the exact visual meaning and grammatical mood!\n"

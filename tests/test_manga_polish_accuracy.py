@@ -1362,6 +1362,129 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         )
 
 
+    def test_v17_41_batch_model_order_ei_phonetics_short_alias_summary_sync_and_recovery(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 41))
+
+        # 1) `_discover_manga_batch_models` promotes full Flash ahead of `gemini-3.1-flash-lite`
+        with (
+            patch.object(mt, "GEMINI_API_KEY", "test-key"),
+            patch.object(mt, "GEMINI_PREVIEW_MODEL", "gemini-3-flash-preview"),
+            patch.object(mt, "GEMINI_CODE_FLASH_MODEL", "gemini-3.6-flash"),
+            patch.object(mt, "_fetch_google_ai_studio_model_names", return_value=[]),
+        ):
+            chain = asyncio.run(mt._discover_manga_batch_models())
+        names = [m[0] for m in chain]
+        self.assertEqual(names[0], "gemini-3.5-flash-lite")
+        self.assertLess(names.index("gemini-3-flash-preview"), names.index("gemini-3.1-flash-lite"))
+        self.assertLess(names.index("gemini-3.6-flash"), names.index("gemini-3.1-flash-lite"))
+        self.assertLess(names.index("gemini-3.1-flash-lite"), names.index("gemma-4-26b-a4b-it"))
+
+        # 2) Shortened Katakana alias (`ブレイド` from `スターブレイド=Star Blade`) stays `Blade` (NEVER expanded to `Star Blade`),
+        #    while full `スターブレイド` stays `Star Blade`, and stutter-page summary still unifies Thai drift!
+        short_alias_batch = [
+            (
+                [
+                    {"source_text": "ブレイドは？", "translated_text": "แล้ว Star Blade ล่ะ?"},
+                    {"source_text": "ブレイドが消えた", "translated_text": "เบลดหายไปแล้ว"},
+                    {"source_text": "スターブレイド推参！", "translated_text": "สตาร์เบลดมาแล้ว!"},
+                ],
+                "สตาร์เบลดเข้าต่อสู้",
+            ),
+            (
+                [
+                    {"source_text": "—ス…", "translated_text": "-ส..."},
+                ],
+                "จู่ๆ สตาร์เบลดก็ปรากฏตัวขึ้น",
+            ),
+        ]
+        synced = mt._unify_thai_character_names_across_batch(
+            short_alias_batch,
+            "Thai",
+            req_id="req-v41-alias",
+            external_glossary={"スターブレイド": "Star Blade"},
+        )
+        p1_b, p1_s = synced[0]
+        p2_b, p2_s = synced[1]
+        self.assertEqual(p1_b[0]["translated_text"], "แล้ว Blade ล่ะ?")
+        self.assertEqual(p1_b[1]["translated_text"], "Blade หายไปแล้ว")
+        self.assertEqual(p1_b[2]["translated_text"], "Star Blade มาแล้ว!")
+        self.assertEqual(p1_s, "Star Blade เข้าต่อสู้")
+        # Even on stutter page (`—ス…`), summary unifies Thai drift -> `Star Blade`!
+        self.assertEqual(p2_s, "จู่ๆ Star Blade ก็ปรากฏตัวขึ้น")
+
+        # 3) Equal-count `missing_dark_bubble` recovery is accepted when new bubbles cover the omitted dark bubble (Page 34)
+        async def _fake_rec_dk_eq(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [{"bubble_id": 1, "translated_text": "a"}, {"bubble_id": 5, "translated_text": "dark_fixed"}],
+                "sum",
+                [{"bubble_id": 1}, {"bubble_id": 5}],
+            )
+
+        cv_eq = [
+            [{"bubble_id": 1, "bbox_norm": [10, 10, 100, 100], "glyph_count": 8}],
+            [
+                {"bubble_id": 1, "bbox_norm": [10, 10, 100, 100], "glyph_count": 8},
+                {"bubble_id": 2, "bbox_norm": [120, 10, 200, 100], "glyph_count": 4},
+                {"bubble_id": 5, "bbox_norm": [342, 545, 547, 745], "glyph_count": 11, "is_dark": True},
+            ],
+        ]
+        res_eq = [
+            ([{"bubble_id": 1, "translated_text": "ok"}], "s1"),
+            ([{"bubble_id": 1, "translated_text": "a"}, {"bubble_id": 2, "translated_text": "drifted"}], "s2"),
+        ]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_dk_eq):
+            out_eq, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p34.bin", "p34.jpg")],
+                    res_eq,
+                    cv_eq,
+                    "Thai",
+                    req_id="req-v41-dkeq",
+                    accounted_bids_per_page=[{1}, {1, 2, 5}],
+                )
+            )
+        self.assertEqual([b["bubble_id"] for b in out_eq[1][0]], [1, 5])
+
+        # 4) Large omitted classic white bubble (`area>=2.0%, gly>=22`) triggers `missing_dense_badge` even when in `empty_badge_ids` (Page 7)
+        async def _fake_rec_p7(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [{"bubble_id": i, "translated_text": f"t{i}"} for i in (1, 2, 3)],
+                "sum",
+                [{"bubble_id": i} for i in (1, 2, 3)],
+            )
+
+        cv_p7 = [
+            [{"bubble_id": 1, "bbox_norm": [10, 10, 100, 100], "glyph_count": 8}],
+            [
+                {"bubble_id": 1, "bbox_norm": [10, 10, 150, 150], "glyph_count": 12},
+                {"bubble_id": 2, "bbox_norm": [160, 10, 300, 150], "glyph_count": 12},
+                {"bubble_id": 3, "bbox_norm": [747, 289, 925, 430], "glyph_count": 28, "rect_fill": 0.92, "solidity": 0.99},  # area = 2.51%
+            ],
+        ]
+        res_p7 = [
+            ([{"bubble_id": 1, "translated_text": "ok"}], "s1"),
+            ([{"bubble_id": 1, "translated_text": "t1"}, {"bubble_id": 2, "translated_text": "t2"}], "s2"),
+        ]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_p7):
+            out_p7, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p7.bin", "p7.jpg")],
+                    res_p7,
+                    cv_p7,
+                    "Thai",
+                    req_id="req-v41-p7",
+                    accounted_bids_per_page=[{1}, {1, 2, 3}],
+                )
+            )
+        self.assertEqual(len(out_p7[1][0]), 3)
+
+        # 5) Thai `-ei -> -เย์` phonetic guidance present in Stage 1/2 prompts & `media_context.py`
+        import media_context as mc_mod
+        self.assertIn("-เย์", mt._build_english_preservation_prompt_rule("Thai"))
+        self.assertIn("เรย์", open(mc_mod.__file__, encoding="utf-8").read())
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

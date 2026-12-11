@@ -676,5 +676,22 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertGreater(xs[1][0], 490)
 
 
+    def test_v45_prunes_narrow_margin_sliver_beside_pass_a5_starburst_without_touching_normal_bubbles(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 45)
+        detected = [
+            # Large Pass A5 starburst on right side (width=102‰, height=278‰)
+            {"bubble_id": 1, "bbox_norm": [3, 842, 281, 944], "glyph_count": 24, "is_outlined_text": True, "is_flash_or_open_text": True},
+            # Narrow edge-hugging sliver right beside starburst (width=52‰, touching right edge x2=1000) -> MUST BE PRUNED!
+            {"bubble_id": 2, "bbox_norm": [90, 948, 220, 1000], "glyph_count": 4, "is_outlined_text": False, "is_flash_or_open_text": False},
+            # Normal wide speech bubble on left edge (width=120‰) -> MUST SURVIVE!
+            {"bubble_id": 3, "bbox_norm": [50, 10, 220, 130], "glyph_count": 14, "is_outlined_text": False, "is_flash_or_open_text": False},
+            # Narrow normal oval NOT beside any starburst -> MUST SURVIVE!
+            {"bubble_id": 4, "bbox_norm": [600, 12, 740, 68], "glyph_count": 8, "is_outlined_text": False, "is_flash_or_open_text": False},
+        ]
+        pruned = mcd._prune_nested_child_bubbles(detected, close_pil=False)
+        kept_ids = [d["bubble_id"] for d in pruned]
+        self.assertEqual(kept_ids, [1, 3, 4])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v44"
+MANGA_CV_RENDER_VERSION = "v45"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -123,6 +123,28 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
                 drop_indices.add(i)
                 break
             if a_tiny_speck and b.get("is_halo_whisper") and _contained_ratio(a["bbox_norm"], b["bbox_norm"]) >= 0.65:
+                drop_indices.add(i)
+                break
+
+    # v45: Prune narrow margin-edge slivers (`width < 68‰`, touching left/right border) sitting vertically
+    # alongside a much wider Pass A5 starburst (`>= 1.8x` wider, `height >= 140‰`) so they never steal badge #1!
+    for i, a in enumerate(detected):
+        if i in drop_indices or a.get("is_flash_or_open_text") or a.get("is_dark"):
+            continue
+        ay1, ax1, ay2, ax2 = a["bbox_norm"]
+        aw, ah = max(1, ax2 - ax1), max(1, ay2 - ay1)
+        if aw >= 68 or (ax1 > 20 and ax2 < 980):
+            continue
+        for j, b in enumerate(detected):
+            if i == j or j in drop_indices or not b.get("is_flash_or_open_text"):
+                continue
+            by1, bx1, by2, bx2 = b["bbox_norm"]
+            bw, bh = max(1, bx2 - bx1), max(1, by2 - by1)
+            if bw < aw * 1.8 or bh < 140:
+                continue
+            v_ov = max(0, min(ay2, by2) - max(ay1, by1)) / float(ah)
+            h_gap = max(0, max(ax1, bx1) - min(ax2, bx2))
+            if v_ov >= 0.55 and h_gap <= 45:
                 drop_indices.add(i)
                 break
 
