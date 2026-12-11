@@ -301,6 +301,121 @@ def _is_valid_entity_phrase(phrase: str) -> bool:
     return bool(meaningful_words)
 
 
+_TOPIC_TRAILING_MODIFIER_RE = re.compile(
+    r"(?:\s+(?:update|updates|patch|patches|event|events|news|meta|guide|guides|review|reviews|wiki|tier\s+list|build|builds|class|classes|weapon|weapons|banner|banners|changelog|roadmap|release\s+notes|notes|leak|leaks|price|specs|info))+$",
+    re.IGNORECASE,
+)
+_TOPIC_ONLY_MODIFIER_WORDS = frozenset({
+    "update", "updates", "patch", "patches", "event", "events", "news", "meta", "guide", "guides",
+    "review", "reviews", "tier", "tier list", "build", "builds", "class", "classes", "weapon", "weapons",
+    "banner", "banners", "dlc", "changelog", "roadmap", "release", "release notes", "notes", "leak", "leaks",
+    "price", "specs", "version", "info", "story", "plot", "lore", "episode", "episodes", "gameplay",
+    "skill", "skills", "boss", "quest", "quests", "raid", "raids", "gacha", "scratch",
+})
+_WIKI_NOISE_MODIFIER_RE = re.compile(
+    r"\b(?:update|updates|patch|patches|event|events|news|meta|tier|list|best|guide|guides|review|reviews|wiki|build|builds|banner|banners|changelog|roadmap|notes|202\d)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_NAMED_MONTH_RE = re.compile(
+    r"(?:มกราคม|กุมภาพันธ์|มีนาคม|เมษายน|พฤษภาคม|มิถุนายน|กรกฎาคม|สิงหาคม|กันยายน|ตุลาคม|พฤศจิกายน|ธันวาคม|"
+    r"ม\.ค\.|ก\.พ\.|มี\.ค\.|เม\.ย\.|พ\.ค\.|มิ\.ย\.|ก\.ค\.|ส\.ค\.|ก\.ย\.|ต\.ค\.|พ\.ย\.|ธ\.ค\.|"
+    r"\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b)",
+    re.IGNORECASE,
+)
+_NARROW_DAY_RE = re.compile(r"(?:วันนี้|เมื่อคืน|\b(?:today|tonight)\b)", re.IGNORECASE)
+_NARROW_WEEK_RE = re.compile(r"(?:สัปดาห์นี้|อาทิตย์นี้|\bthis\s+week\b)", re.IGNORECASE)
+_NARROW_MONTH_RE = re.compile(r"(?:เดือนนี้|\bthis\s+month\b)", re.IGNORECASE)
+_UPDATE_OR_EVENT_CUE_RE = re.compile(
+    r"(?:อัปเดต|อัพเดต|แพตช์|แพทช์|มีอะไรใหม่|กิจกรรม|อีเวนต์|ข่าว|ออกใหม่|เข้าใหม่|แจก|ลดราคา|โปรโมชัน|"
+    r"\b(?:update|updates|patch|patches|event|events|news|banner|banners|roadmap|changelog|what\x27?s\s+new|maintenance|release)\b)",
+    re.IGNORECASE,
+)
+_STATIC_WIKI_CUE_RE = re.compile(
+    r"(?:มีคลาสอะไรบ้าง|มีอาชีพอะไรบ้าง|มีอาวุธอะไรบ้าง|เนื้อเรื่อง|เรื่องย่อ|ประวัติ|ใครพัฒนา|พัฒนาโดย|ของค่ายไหน|สเปค|วิธีเล่น|"
+    r"\b(?:all\s+classes|weapons\s+list|story|plot|lore|developer|publisher|history)\b)",
+    re.IGNORECASE,
+)
+_META_OR_RECOMMEND_CUE_RE = re.compile(
+    r"(?:น่าเล่น|น่าดู|น่าซื้อ|น่าอ่าน|อะไรดี|ตัวไหนดี|อันไหนดี|รุ่นไหนดี|คลาสไหนดี|อาชีพไหนดี|อาวุธไหนดี|บิลด์ไหน|เก่งสุด|แรงสุด|โหดสุด|เมต้า|เทียร์|"
+    r"\b(?:best|meta|tier\s*list|strongest|recommended|worth\s+playing|top\s+\d+)\b)",
+    re.IGNORECASE,
+)
+_SOFT_RECENCY_CUE_RE = re.compile(
+    r"(?:ช่วงนี้|ตอนนี้|ปัจจุบัน|ล่าสุด|ปีนี้|ใหม่ล่าสุด|เวอร์ชันล่าสุด|รุ่นล่าสุด|"
+    r"\b(?:currently|nowadays|latest|this\s+year|up\s+to\s+date|newest|recent|meta)\b)",
+    re.IGNORECASE,
+)
+_EXPLICIT_YEAR_OR_LATEST_VER_RE = re.compile(
+    r"(?:ปีนี้|เวอร์ชันล่าสุด|รุ่นล่าสุด|\b(?:this\s+year|latest\s+version|newest\s+version)\b)",
+    re.IGNORECASE,
+)
+_NARROW_CALENDAR_PRESERVE_RE = re.compile(r"(?:วันนี้|สัปดาห์นี้|อาทิตย์นี้|เดือนนี้|\b(?:today|this\s+week|this\s+month)\b)", re.IGNORECASE)
+
+
+def _strip_topic_modifier_tail(entity: str) -> str:
+    """Strips trailing generic modifier nouns (Update, Patch, Event, Wiki...) from a topic entity when a valid core entity remains."""
+    s = (entity or "").strip()
+    if not s:
+        return ""
+    trimmed = _TOPIC_TRAILING_MODIFIER_RE.sub("", s).strip()
+    if trimmed and trimmed != s and len(trimmed) >= 3 and _is_valid_entity_phrase(trimmed):
+        return trimmed
+    return s
+
+
+def _infer_search_freshness_tier(
+    clean_q: str,
+    is_news: bool,
+    is_game: bool,
+    is_anime_manga: bool,
+    current_year_ce: str,
+) -> tuple[str, str | None, str | None, bool]:
+    """3-Tier Freshness Classifier: returns `(tier, tavily_time_range, ddgs_timelimit, append_year)`."""
+    q = (clean_q or "").strip()
+    if not q:
+        return ("evergreen", None, None, False)
+    try:
+        cur_ce_int = int(current_year_ce)
+    except Exception:
+        cur_ce_int = 2026
+    cur_be_str = str(cur_ce_int + 543)
+    years_found = re.findall(r"\b(?:19\d{2}|20\d{2}|25[4-9]\d)\b", q)
+    has_current_year = any(y in (str(cur_ce_int), cur_be_str) for y in years_found)
+    has_other_year = any(y not in (str(cur_ce_int), cur_be_str) for y in years_found)
+    if has_other_year or _EXPLICIT_NAMED_MONTH_RE.search(q):
+        return ("evergreen", None, None, False)
+
+    has_day = bool(_NARROW_DAY_RE.search(q))
+    has_week = bool(_NARROW_WEEK_RE.search(q))
+    has_month = bool(_NARROW_MONTH_RE.search(q))
+    is_static_wiki = bool(_STATIC_WIKI_CUE_RE.search(q))
+    has_upd_evt = bool(_UPDATE_OR_EVENT_CUE_RE.search(q))
+
+    # Tier 3: Explicit narrow calendar window across ALL domains (unless purely static wiki with no update/event cue)
+    if (has_day or has_week or has_month) and not (is_static_wiki and not has_upd_evt):
+        if has_day:
+            return ("narrow", "day", "d", not has_current_year)
+        if has_week:
+            return ("narrow", "week", "w", not has_current_year)
+        return ("narrow", "month", "m", not has_current_year)
+
+    if is_news and not is_game and not is_anime_manga:
+        return ("narrow", "month", "m", not has_current_year)
+
+    # Tier 2: Current meta / recommendations / latest software version / game-or-anime live news -> year scope, DDGS open
+    has_meta_rec = bool(_META_OR_RECOMMEND_CUE_RE.search(q))
+    has_soft_rec = bool(_SOFT_RECENCY_CUE_RE.search(q))
+    if (
+        (has_meta_rec and (has_soft_rec or has_current_year))
+        or (_EXPLICIT_YEAR_OR_LATEST_VER_RE.search(q) and not is_static_wiki)
+        or (is_news and (is_game or is_anime_manga))
+    ):
+        return ("meta", "year", None, not has_current_year)
+
+    # Tier 1: Evergreen wiki, lore, class lists, docs -> all-time search (never starves static sources)
+    return ("evergreen", None, None, False)
+
+
 def update_and_get_channel_topic(user_text: str, channel_id: int = None) -> str:
     if channel_id is None:
         return ""
@@ -343,8 +458,9 @@ def update_and_get_channel_topic(user_text: str, channel_id: int = None) -> str:
         if _is_valid_entity_phrase(m)
     ]
 
+    en_matches = [m for m in en_matches if _strip_topic_modifier_tail(m).lower() not in _TOPIC_ONLY_MODIFIER_WORDS]
     if en_matches and not is_corr and len(en_matches) <= 3:
-        candidate = en_matches[0]
+        candidate = _strip_topic_modifier_tail(en_matches[0])
         if existing:
             prev_topic = existing.get("topic", "")
             if candidate.lower() in prev_topic.lower() and len(prev_topic) > len(candidate):
@@ -379,8 +495,9 @@ def update_and_get_channel_topic(user_text: str, channel_id: int = None) -> str:
                 m.strip() for m in ENGLISH_ENTITY_REGEX.findall(hist_clean)
                 if _is_valid_entity_phrase(m)
             ]
+            first_ents = [m for m in first_ents if _strip_topic_modifier_tail(m).lower() not in _TOPIC_ONLY_MODIFIER_WORDS]
             if first_ents:
-                root_t = first_ents[0]
+                root_t = _strip_topic_modifier_tail(first_ents[0])
                 channel_active_topic[channel_id] = {"topic": root_t, "timestamp": now}
                 return root_t
     return ""
@@ -406,17 +523,25 @@ def build_contextual_search_query(user_text: str, channel_id: int = None, fallba
 
     subject_prefix = active_topic
     if not subject_prefix and en_in_msg:
-        subject_prefix = en_in_msg[0]
+        subject_prefix = _strip_topic_modifier_tail(en_in_msg[0])
 
     if subject_prefix and ENGLISH_ENTITY_REGEX.search(subject_prefix):
         base_subj = re.sub(r"[()]", " ", subject_prefix).strip()
+        _now_yr_q = str(datetime.now(ZoneInfo("Asia/Bangkok")).year)
+        _is_meta_rec_q = bool(_META_OR_RECOMMEND_CUE_RE.search(raw))
         facets = []
         if re.search(r"(เนื้อเรื่อง|สรุปเนื้อเรื่อง|ไปถึงไหนแล้ว|บทไหน|story|plot|lore|episode)", raw, re.IGNORECASE):
             facets.append("story plot episodes summary wiki")
         if re.search(r"(คลาส|อาชีพ|เล่นคลาสอะไร|classes|class)", raw, re.IGNORECASE):
-            facets.append("all classes weapons list wiki")
+            if _is_meta_rec_q:
+                facets.append(f"best classes tier list meta {_now_yr_q} wiki")
+            else:
+                facets.append("all classes weapons list wiki")
         if re.search(r"(อาวุธ|เวท|ธนู|ดาบ|ปืน|weapon|weapons)", raw, re.IGNORECASE):
-            facets.append("class weapons list wiki")
+            if _is_meta_rec_q:
+                facets.append(f"best weapons meta tier list {_now_yr_q} wiki")
+            else:
+                facets.append("class weapons list wiki")
         if re.search(r"(ของค่ายไหน|ใครพัฒนา|พัฒนาโดย|เกมเป็นของ|มาจากไหนก่อน|developer|publisher|sega)", raw, re.IGNORECASE):
             facets.append("developer publisher release date")
         if re.search(r"(เปิดมากี่ปี|เปิดมาจะ|เปิดเมื่อไหร่|โหมดทดลอง|release\s+date|year)", raw, re.IGNORECASE):
@@ -424,14 +549,30 @@ def build_contextual_search_query(user_text: str, channel_id: int = None, fallba
         if re.search(r"(น่าเล่นไหม|สนุกไหม|รีวิว|ระบบเกม|เป็นยังไง|review|gameplay|worth\s+playing)", raw, re.IGNORECASE):
             facets.append("steam gameplay review features")
 
-        extra_en = [
-            e for e in en_in_msg
-            if e.lower() not in base_subj.lower() and len(e) > 2
-        ][:3]
+        extra_en: list[str] = []
+        _base_low = base_subj.lower()
+        for e in en_in_msg:
+            el = e.lower()
+            if el in _base_low:
+                continue
+            if el.startswith(_base_low + " "):
+                rem_e = e[len(base_subj) :].strip()
+                if rem_e and len(rem_e) > 2 and rem_e.lower() not in STOPWORD_ENTITIES:
+                    extra_en.append(rem_e)
+            elif len(e) > 2:
+                extra_en.append(e)
+            if len(extra_en) >= 3:
+                break
 
         if facets or extra_en or USER_CORRECTION_PATTERN.search(raw):
             q_parts = [base_subj] + extra_en + facets
-            return re.sub(r"\s+", " ", " ".join(q_parts)).strip()[:140]
+            joined_q = " ".join(q_parts)
+            # Preserve narrow calendar cues (e.g. `เดือนนี้`, `สัปดาห์นี้`, `วันนี้`) so Tier 3 time filtering still triggers!
+            for _tc in _NARROW_CALENDAR_PRESERVE_RE.findall(raw):
+                if _tc.lower() not in joined_q.lower():
+                    q_parts.append(_tc)
+                    joined_q = " ".join(q_parts)
+            return re.sub(r"\s+", " ", joined_q).strip()[:140]
 
     stripped = re.sub(
         r"(นี่ก่อนตอบมา|เธอได้ลอง|ดูบ้างไหม|หรือ\s*wikipedia\s*ก็ยังดี|เพราะข้อมูลที่เธอตอบมา.*|"
@@ -1050,6 +1191,9 @@ async def _search_wikipedia_full_extract_async(query: str, is_thai: bool, max_re
             ]
             if en_parts:
                 q_for_wiki = " ".join(en_parts[:4])
+        _wiki_core = re.sub(r"\s+", " ", _WIKI_NOISE_MODIFIER_RE.sub(" ", q_for_wiki)).strip()
+        if len(_wiki_core) >= 3:
+            q_for_wiki = _wiki_core
 
         try:
             search_url = clean_url(
@@ -1187,12 +1331,17 @@ async def _search_steam_games_async(query: str, max_results: int = 2) -> list[di
     return hits
 
 
-async def _search_tavily_async(query: str, max_results: int = 5) -> list[dict]:
+async def _search_tavily_async(query: str, max_results: int = 5, time_range: str | None = None) -> list[dict]:
     if not TAVILY_API_KEY:
         return []
     t0 = time.monotonic()
-    hits = []
-    try:
+    hits: list[dict] = []
+    tr_norm = str(time_range).strip().lower() if time_range else None
+    if tr_norm not in ("day", "week", "month", "year"):
+        tr_norm = None
+    fallback_used = False
+
+    async def _do_tavily(tr_val: str | None) -> list[dict]:
         session = get_http_session()
         payload = {
             "api_key": TAVILY_API_KEY,
@@ -1202,6 +1351,9 @@ async def _search_tavily_async(query: str, max_results: int = 5) -> list[dict]:
             "chunks_per_source": 3,
             "include_answer": True,
         }
+        if tr_val:
+            payload["time_range"] = tr_val
+        out_h: list[dict] = []
         async with session.post(
             clean_url(f"{HTTPS}api.tavily.com/search"),
             json=payload,
@@ -1212,7 +1364,7 @@ async def _search_tavily_async(query: str, max_results: int = 5) -> list[dict]:
             t_data = await resp.json()
             ans_text = re.sub(r"\s+", " ", str(t_data.get("answer") or "")).strip()
             if len(ans_text) >= 40:
-                hits.append({
+                out_h.append({
                     "title": f"Tavily Synthesized Overview: {query[:60]}",
                     "href": "",
                     "body": ans_text[:1000],
@@ -1220,17 +1372,42 @@ async def _search_tavily_async(query: str, max_results: int = 5) -> list[dict]:
                     "is_tavily_answer": True,
                 })
             for r in t_data.get("results", []):
-                hits.append({
+                out_h.append({
                     "title": r.get("title", ""),
                     "href": r.get("url", ""),
                     "body": r.get("content", ""),
                     "is_tavily": True,
                 })
+        return out_h
+
+    try:
+        hits = await _do_tavily(tr_norm)
+        url_cnt = sum(1 for h in hits if not h.get("is_tavily_answer"))
+        if tr_norm and url_cnt < 2:
+            # Auto-retry unfiltered when narrow time_range yields <2 URLs so older/finished topics never starve!
+            extra = await _do_tavily(None)
+            if extra:
+                fallback_used = True
+                seen_u = {h.get("href") for h in hits if h.get("href")}
+                has_ans_already = any(h.get("is_tavily_answer") for h in hits)
+                for h in extra:
+                    if h.get("is_tavily_answer"):
+                        if not has_ans_already:
+                            hits.append(h)
+                            has_ans_already = True
+                        continue
+                    u = h.get("href") or ""
+                    if u and u in seen_u:
+                        continue
+                    if u:
+                        seen_u.add(u)
+                    hits.append(h)
         if hits:
             url_cnt = sum(1 for h in hits if not h.get("is_tavily_answer"))
             has_ans = any(h.get("is_tavily_answer") for h in hits)
+            tr_tag = f" tr={tr_norm}->all" if (tr_norm and fallback_used) else (f" tr={tr_norm}" if tr_norm else "")
             api_log(
-                f"Search (Tavily) -> {url_cnt} hits"
+                f"Search (Tavily{tr_tag}) -> {url_cnt} hits"
                 + (" + synthesized answer" if has_ans else "")
                 + f" ({time.monotonic() - t0:.2f}s)"
             )
@@ -1329,14 +1506,16 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
         is_game = bool(GAME_QUERY_REGEX.search(clean_q))
         skip_wiki_artist = bool(_ARTIST_SOCIAL_SKIP_WIKI_REGEX.search(clean_q))
 
-    dated_q = clean_q
-    if is_news and not re.search(r"\b202\d\b|\b256\d\b", clean_q):
-        dated_q = f"{clean_q} {current_year_ce}".strip()
+    freshness_tier, tavily_tr, preferred_tl, should_append_year = _infer_search_freshness_tier(
+        clean_q, is_news, is_game, is_anime_manga, current_year_ce
+    )
+    dated_q = f"{clean_q} {current_year_ce}".strip() if should_append_year else clean_q
+    web_search_q = dated_q if freshness_tier in ("narrow", "meta") else clean_q
 
     # Phase 1: Parallel fan-out across fast domain-matched async APIs + soft-capped DDGS
     fast_tasks = []
-    if ENABLE_GEMINI_GROUNDING and (is_news or is_recency):
-        fast_tasks.append(_search_google_ai_studio_grounded_async(dated_q))
+    if ENABLE_GEMINI_GROUNDING and (is_news or is_recency or freshness_tier != "evergreen"):
+        fast_tasks.append(_search_google_ai_studio_grounded_async(web_search_q))
     if is_news:
         fast_tasks.append(_search_google_news_rss_async(dated_q, is_thai=is_thai, max_results=3))
     if is_anime_manga:
@@ -1349,12 +1528,11 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
         fast_tasks.append(_search_wikipedia_full_extract_async(clean_q, is_thai=is_thai, max_results=2))
 
     if TAVILY_API_KEY:
-        fast_tasks.append(_search_tavily_async(dated_q if is_news else clean_q, max_results=max_results))
+        fast_tasks.append(_search_tavily_async(web_search_q, max_results=max_results, time_range=tavily_tr))
 
-    preferred_tl = "m" if (is_news and not is_game and not is_anime_manga) else None
     ddgs_start = time.monotonic()
     ddgs_task = asyncio.create_task(
-        asyncio.to_thread(_search_ddgs_sync, dated_q if is_news else clean_q, region_code, preferred_tl, max_results)
+        asyncio.to_thread(_search_ddgs_sync, web_search_q, region_code, preferred_tl, max_results)
     )
 
     hits: list[dict] = []
@@ -1434,7 +1612,10 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
             from llm import filter_search_snippets_with_decision_1, _has_any_decision_backend
             if _has_any_decision_backend(allow_cf=True):
                 selected_items = await filter_search_snippets_with_decision_1(
-                    clean_q, deduped_candidates, max_keep=max_results
+                    clean_q,
+                    deduped_candidates,
+                    max_keep=max_results,
+                    as_of_date=(current_date_iso if freshness_tier != "evergreen" else ""),
                 )
             else:
                 selected_items = deduped_candidates[:max_results]
@@ -1515,7 +1696,8 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
     output_block = (
         f'<untrusted_web_search_results query="{safe_q_attr}" as_of_date="{current_date_iso}">\n'
         f"[ข้อมูลหลักฐานจากการค้นหาเว็บ ณ วันที่ {current_date_iso} (ปี ค.ศ. {current_year_ce}): "
-        f"จงใช้เฉพาะข้อเท็จจริงที่มีอยู่ในข้อมูลนี้เท่านั้น ห้ามแต่งชื่ออาวุธ ชื่อคลาส ชื่อบริษัท หรือเนื้อเรื่องที่ไม่มีในข้อมูลนี้ขึ้นมาเองเด็ดขาด!]\n"
+        f"จงใช้เฉพาะข้อเท็จจริงที่มีอยู่ในข้อมูลนี้เท่านั้น ห้ามแต่งชื่ออาวุธ ชื่อคลาส ชื่อบริษัท หรือเนื้อเรื่องที่ไม่มีในข้อมูลนี้ขึ้นมาเองเด็ดขาด! "
+        f"ตรวจสอบวันที่ของแหล่งข้อมูลเทียบกับวันที่ปัจจุบัน ({current_date_iso}) เสมอ หากผู้ใช้ถามหาอัปเดตหรือกิจกรรมในช่วงเวลาปัจจุบันแต่ผลค้นหามีเฉพาะข้อมูลเก่า ให้ระบุวันที่จริงของข้อมูลที่พบและบอกอย่างตรงไปตรงมาว่ายังไม่พบข้อมูลอัปเดตของช่วงเวลาดังกล่าว]\n"
         f"{joined_results}\n"
         f"</untrusted_web_search_results>"
     )

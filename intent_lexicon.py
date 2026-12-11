@@ -89,7 +89,7 @@ LEXICON: dict[str, LexiconEntry] = {
     "recency_intent": LexiconEntry(
         "Asks for current / latest information",
         terms=(
-            "ล่าสุด", "ตอนนี้", "ปัจจุบัน", "วันนี้", "ปีนี้", "เดือนนี้", "ยุคนี้", "ใหม่ล่าสุด", "อัปเดต",
+            "ล่าสุด", "ตอนนี้", "ช่วงนี้", "ปัจจุบัน", "วันนี้", "ปีนี้", "เดือนนี้", "ยุคนี้", "ใหม่ล่าสุด", "อัปเดต",
             "เวอร์ชันล่าสุด", "รุ่นล่าสุด", "ไปถึงไหนแล้ว",
             "latest", "current", "currently", "right now", "nowadays", "this year", "up to date", "newest",
             "recent", "meta",

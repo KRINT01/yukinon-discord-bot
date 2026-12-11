@@ -227,7 +227,9 @@ def language_repair_system_prompt(target_language: str) -> str:
             "instead of Thai. Translate and rewrite the ENTIRE reply into natural, composed, articulate Thai "
             f"in Yukino's Service Club persona (use '{SELF_PRONOUN_TH}' for herself, keep the same way of addressing the user as the draft "
             f"(a member's name or '{OWNER_PRONOUN_TH}'), and polite female particles 'ค่ะ'/'นะคะ'/'{QUESTION_PARTICLE_TH}'; "
-            f"never use {banned}). Preserve all factual content, bullet structure, game/anime proper nouns, "
+            f"never use {banned}). Never leave Japanese chuckles, interjections, particles, or fullwidth commas "
+            "(such as 'ふふ、', 'まあ、', or '、') in Thai prose—rewrite everything into clean natural Thai. "
+            "Preserve all factual content, bullet structure, quoted official titles, game/anime proper nouns, "
             "and Markdown links accurately. Return ONLY the rewritten Thai reply with zero explanations."
         )
     return (

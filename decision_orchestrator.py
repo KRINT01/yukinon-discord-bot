@@ -1263,6 +1263,7 @@ async def filter_search_snippets_with_decision_1(
     items: list[dict],
     max_keep: int = 5,
     purpose: str = "SearchFilter",
+    as_of_date: str = "",
 ) -> list[dict]:
     """
     Phase 4 Search Snippet Relevance & Clickbait Denoiser (Single Forward Pass, ~200-350ms):
@@ -1276,7 +1277,10 @@ async def filter_search_snippets_with_decision_1(
         return list(items[:max_keep])
 
     candidates = list(items[:8])
-    lines = [f"Search Query: {query[:180]}", "", "Candidate Search Results:"]
+    lines = [f"Search Query: {query[:180]}"]
+    if as_of_date:
+        lines.append(f"Current Date (as_of_date): {as_of_date}")
+    lines.extend(["", "Candidate Search Results:"])
     questions: dict[str, dict] = {}
 
     for idx, item in enumerate(candidates, 1):
@@ -1289,6 +1293,7 @@ async def filter_search_snippets_with_decision_1(
             "type": "score",
             "instructions": (
                 f"Rate how relevant and useful Search Result [{idx}] is for answering the Search Query accurately."
+                + (" Prefer results matching the requested timeframe relative to Current Date; penalize clearly outdated articles when the query asks for current/this-month updates." if as_of_date else "")
             ),
             "criteria": [
                 "Completely off-topic, wrong entity/game/person, or empty/useless.",

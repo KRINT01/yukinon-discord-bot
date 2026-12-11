@@ -88,7 +88,7 @@ _TRUSTED_METADATA_LINE_REGEX = re.compile(
     re.IGNORECASE,
 )
 _QUOTED_OR_PAREN_SPAN_REGEX = re.compile(
-    r"「[^」]{1,160}」|『[^』]{1,160}』|\([^)\n]{1,120}\)|（[^）\n]{1,120}）|\"[^\"\n]{1,120}\""
+    r"「[^」]{1,160}」|『[^』]{1,160}』|【[^】\n]{1,120}】|\([^)\n]{1,120}\)|（[^）\n]{1,120}）|\"[^\"\n]{1,120}\""
 )
 _CJK_SPAN_REGEX = re.compile(r"[\u3400-\u4DBF\u4E00-\u9FFF\uF900-\uFAFF]+")
 
@@ -724,22 +724,61 @@ def _strip_stray_cjk_preserving_japanese(text: str) -> str:
     """
     Strips isolated Chinese-character leaks (e.g. 才行, 呢) from Thai/English prose
     while preserving genuine Japanese Kanji embedded next to Hiragana/Katakana
-    (e.g. 'お兄さん', '可愛い', '彼女') or inside Japanese corner quotes (「...」/『...』).
+    (e.g. 'お兄さん', '可愛い', '彼女') or inside Japanese corner quotes/brackets (「...」/『...』/【...】).
     """
     if not text or not CJK_LEAK_REGEX.search(text):
         return text
+    protected_spans = [pm.span() for pm in _QUOTED_OR_PAREN_SPAN_REGEX.finditer(text)]
 
     def _repl(m: re.Match) -> str:
         start, end = m.span()
+        for ps, pe in protected_spans:
+            if ps <= start and end <= pe:
+                return m.group(0)
         prev_window = text[max(0, start - 2) : start]
         next_window = text[end : min(len(text), end + 2)]
         if _JP_KANA_CHAR_REGEX.search(prev_window) or _JP_KANA_CHAR_REGEX.search(next_window):
             return m.group(0)
-        if prev_window.endswith(("「", "『")) or next_window.startswith(("」", "』")):
+        if prev_window.endswith(("「", "『", "【")) or next_window.startswith(("」", "』", "】")):
             return m.group(0)
         return ""
 
     return CJK_LEAK_REGEX.sub(_repl, text)
+
+
+_STRAY_KANA_SPAN_RE = re.compile(r"(?:(?:^|(?<=\n))\s*(?:\.{2,3}|…)\s*)?([\u3041-\u3096\u30A1-\u30FA\u30FC]+)(?:[、。…！!？?っッー]*)[\s]*")
+
+
+def _strip_ungrounded_stray_kana_fallback(
+    text: str,
+    allowed_scripts: set[str],
+    source_blob: str = "",
+    allow_foreign_output: bool = False,
+) -> str:
+    """Strips ungrounded stray Hiragana/Katakana interjections (e.g. `...ふふ、`) outside quotes when Japanese Kana is not allowed."""
+    if not text or allow_foreign_output or ("JAPANESE_KANA" in allowed_scripts) or not _JP_KANA_CHAR_REGEX.search(text):
+        return text
+    protected_spans = [pm.span() for pm in _QUOTED_OR_PAREN_SPAN_REGEX.finditer(text)]
+    protected_spans.extend(pm.span() for pm in _INLINE_CODE_OR_LINK_MASK_REGEX.finditer(text))
+    protected_spans.extend(pm.span() for pm in re.finditer(r'\x00\x01\d+\x01\x00', text))
+
+    def _repl_k(m: re.Match) -> str:
+        ks, ke = m.span(1)
+        for ps, pe in protected_spans:
+            if ps <= ks and ke <= pe:
+                return m.group(0)
+        kana_tok = m.group(1)
+        # Keep grounded Kana terms appearing verbatim in source_context/user_prompt or attached to Kanji
+        if source_blob and kana_tok in source_blob:
+            return m.group(0)
+        prev_ch = text[ks - 1] if ks > 0 else ''
+        next_ch = text[ke] if ke < len(text) else ''
+        if (prev_ch and _unicode_letter_script(prev_ch) == 'CJK') or (next_ch and _unicode_letter_script(next_ch) == 'CJK'):
+            return m.group(0)
+        return ""
+
+    cleaned = _STRAY_KANA_SPAN_RE.sub(_repl_k, text)
+    return re.sub(r"[ \t]{2,}", " ", cleaned)
 
 
 def is_owner_user(user) -> bool:
@@ -824,6 +863,7 @@ def _sanitize_prose_segment(
     allowed_scripts: set[str] | None = None,
     allow_foreign_output: bool = False,
     grounded_cjk_chars: set[str] | None = None,
+    source_context: str = "",
 ) -> str:
     """Applies Yukino persona cleanup strictly to non-code prose so code indentation & strings stay 100% untouched."""
     s = segment
@@ -862,6 +902,8 @@ def _sanitize_prose_segment(
         s = _strip_ungrounded_cjk_preserving_japanese(s, grounded_cjk_chars)
     eff_allowed_scripts = allowed_scripts if allowed_scripts is not None else ({"THAI", "LATIN"} | _extract_present_scripts(user_prompt))
     s = _strip_unexpected_foreign_scripts_fallback(s, eff_allowed_scripts, allow_foreign_output=allow_foreign_output)
+    _kana_src_blob = f"{user_prompt or ''}\n{source_context or ''}"
+    s = _strip_ungrounded_stray_kana_fallback(s, eff_allowed_scripts, source_blob=_kana_src_blob, allow_foreign_output=allow_foreign_output)
 
     def _replace_glued_katakana(m: re.Match) -> str:
         ch = m.group(1) or m.group(2) or ""
@@ -1018,6 +1060,7 @@ def sanitize_yukino_output(
             allowed_scripts=allowed_scripts,
             allow_foreign_output=allow_foreign_output,
             grounded_cjk_chars=grounded_cjk,
+            source_context=source_context,
         ).strip()
 
     rebuilt = []
@@ -1037,6 +1080,7 @@ def sanitize_yukino_output(
                     allowed_scripts=allowed_scripts,
                     allow_foreign_output=allow_foreign_output,
                     grounded_cjk_chars=grounded_cjk,
+                    source_context=source_context,
                 )
             )
     return "".join(rebuilt).strip()

@@ -258,5 +258,56 @@ class UniversalUnicodeScriptValidatorTests(unittest.TestCase):
         self.assertTrue(persona.detect_mixed_script_corruption(untouched, "สรุป", source_context=src_ctx))
 
 
+    def test_strips_ungrounded_stray_hiragana_chuckle_and_preserves_nested_japanese_brackets(self):
+        src_ctx = (
+            '<untrusted_web_search_results query="Game Update เดือนนี้" as_of_date="2026-12-11">\n'
+            '[1] Title: 【Game】4月8日のアプデ内容\n'
+            'Snippet: 常設高難度クエスト「顕現せし偽りの覇者【敗者】」 リファインドフォーム\n'
+            '</untrusted_web_search_results>'
+        )
+        raw_reply = (
+            "...ふふ、การหยิบยกเรื่องนี้ขึ้นมาพูดเนี่ย น่าสนใจดีนะคะ "
+            "มีเควสต์ 「顕現せし偽りの覇者【敗者】」 และตู้ リファインドフォーム เข้ามาค่ะ"
+        )
+        out = persona.sanitize_yukino_output(
+            raw_reply,
+            "Game Update เดือนนี้มีอะไรใหม่บ้าง",
+            OWNER,
+            allow_cjk_override=False,
+            source_context=src_ctx,
+            allow_foreign_output=False,
+        )
+        # 1) Ungrounded stray Hiragana chuckle `...ふふ、` is stripped cleanly
+        self.assertNotIn("ふふ", out)
+        self.assertNotIn("、", out)
+        self.assertTrue(out.startswith("การหยิบยกเรื่องนี้"))
+        # 2) Nested CJK inside 「...【敗者】」 is preserved (NEVER hollowed out to `【】`!)
+        self.assertIn("「顕現せし偽りの覇者【敗者】」", out)
+        # 3) Grounded Katakana term from search results stays intact
+        self.assertIn("リファインドフォーム", out)
+
+        # 4) Explicit Japanese prompt still keeps Hiragana untouched
+        jp_ok = persona.sanitize_yukino_output(
+            "ふふ、こんにちは แปลว่าสวัสดีค่ะ",
+            "こんにちは แปลว่าอะไร",
+            OWNER,
+            allow_cjk_override=False,
+            source_context="",
+            allow_foreign_output=False,
+        )
+        self.assertIn("こんにちは", jp_ok)
+
+        # 5) Standalone unquoted Chinese leak (`但是`) is still stripped cleanly!
+        cn_clean = persona.sanitize_yukino_output(
+            "เรื่องนี้ 但是 น่าสนใจมากค่ะ",
+            "เล่าให้ฟังหน่อย",
+            OWNER,
+            allow_cjk_override=False,
+            source_context="",
+            allow_foreign_output=False,
+        )
+        self.assertNotIn("但是", cn_clean)
+
+
 if __name__ == "__main__":
     unittest.main()
