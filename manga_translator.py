@@ -1,5 +1,6 @@
 import os
 import re
+import difflib
 import json
 import time
 import uuid
@@ -55,7 +56,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.39"
+MANGA_TRANSLATOR_VERSION = "v17.40"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -518,6 +519,10 @@ def _is_valid_target_script(tr_text: str, src_text: str, target_lang_name: str) 
         ]
         if len(_ungrounded_en) >= 6 or (len((src_text or "").strip()) <= 10 and len(_ungrounded_en) >= 4):
             return False
+        # v17.40: Reject Thai BPE gibberish spirals (single >=36c unspaced Thai token with >=2 stretched 3+-char bursts)
+        for _th_run in re.findall(r"[\u0E00-\u0E5B]{36,}", cleaned):
+            if len(re.findall(r"([\u0E01-\u0E3A])\1{2,}", _th_run)) >= 2:
+                return False
     elif target_lang_name.lower() == "english":
         if _SOURCE_EAST_ASIAN_REGEX.search(raw_tr):
             return False
@@ -850,6 +855,42 @@ def _detect_sequential_badge_shift(
     m = len(translated_bids)
     if m < 3 or m >= len(page_cv):
         return False, []
+    # v17.40: Mid-page tiny-badge overflow check (catches Page 9 where a tiny <0.8%-area gap badge
+    # received a long >=30c dialogue line while a huge >=2.2% white bubble was omitted mid-page!)
+    cv_by_id_all = {int(c["bubble_id"]): c for c in page_cv if c.get("bubble_id") is not None}
+    omitted_large_white = []
+    for _c_lw in page_cv:
+        _lw_id = int(_c_lw["bubble_id"])
+        if _lw_id in translated_bids:
+            continue
+        if _c_lw.get("is_dark") or _c_lw.get("is_pastel") or _c_lw.get("is_ui_banner") or _c_lw.get("is_pastel_label"):
+            continue
+        _lw_bb = _c_lw.get("bbox_norm")
+        _lw_area = (
+            (max(0, _lw_bb[2] - _lw_bb[0]) * max(0, _lw_bb[3] - _lw_bb[1])) / 1_000_000.0
+            if (isinstance(_lw_bb, (list, tuple)) and len(_lw_bb) == 4)
+            else 0.0
+        )
+        if _lw_area >= 0.022 and int(_c_lw.get("glyph_count") or 0) >= 14:
+            omitted_large_white.append(_lw_id)
+    if omitted_large_white:
+        for _b_ov in raw_bubbles_or_cleaned:
+            if not isinstance(_b_ov, dict) or _b_ov.get("bubble_id") is None:
+                continue
+            _c_ov = cv_by_id_all.get(int(_b_ov["bubble_id"]))
+            if not _c_ov or _c_ov.get("is_dark"):
+                continue
+            _ov_bb = _c_ov.get("bbox_norm")
+            _ov_area = (
+                (max(0, _ov_bb[2] - _ov_bb[0]) * max(0, _ov_bb[3] - _ov_bb[1])) / 1_000_000.0
+                if (isinstance(_ov_bb, (list, tuple)) and len(_ov_bb) == 4)
+                else 1.0
+            )
+            if _ov_area < 0.008:
+                _ov_src_l = len((_b_ov.get("source_text") or "").strip())
+                _ov_tr_l = len((_b_ov.get("translated_text") or "").strip())
+                if _ov_src_l >= 14 or _ov_tr_l >= 30:
+                    return True, omitted_large_white
     if translated_bids != list(range(1, m + 1)):
         return False, []
     acc = set(accounted_bids) if accounted_bids is not None else set(translated_bids)
@@ -966,15 +1007,11 @@ async def _recover_omitted_pages_async(
         # or skipped completely without even entering empty_badge_ids (Page 39)!
         cv_by_id_p = {int(c["bubble_id"]): c for c in page_cv if c.get("bubble_id") is not None}
         missing_speech_bubbles: list[int] = []
+        missing_dark_bubbles: list[int] = []
         merged_bubble_omissions: list[int] = []
         for c in page_cv:
             cid_i = int(c["bubble_id"])
             if cid_i in returned_bids:
-                continue
-            if (
-                c.get("is_dark") or c.get("is_pastel") or c.get("is_outlined_text")
-                or c.get("is_halo_whisper") or c.get("is_ui_banner") or c.get("is_pastel_label")
-            ):
                 continue
             gly_c = int(c.get("glyph_count") or 0)
             sol_c = float(c.get("solidity") or 0.0)
@@ -985,10 +1022,20 @@ async def _recover_omitted_pages_async(
                 if (isinstance(bb_c, (list, tuple)) and len(bb_c) == 4)
                 else 0.0
             )
+            if c.get("is_dark") and not c.get("is_ui_banner") and not c.get("is_pastel_label"):
+                # v17.40: Catch prominent omitted dark speech bubbles (e.g. Page 22 area=4.78%, gly=3)
+                if area_c >= 0.022 and gly_c >= 3:
+                    missing_dark_bubbles.append(cid_i)
+                continue
+            if (
+                c.get("is_pastel") or c.get("is_outlined_text")
+                or c.get("is_halo_whisper") or c.get("is_ui_banner") or c.get("is_pastel_label")
+            ):
+                continue
+            if cid_i not in acc_bids and gly_c >= 4 and sol_c >= 0.65 and rf_c >= 0.60 and area_c >= 0.0045:
+                missing_speech_bubbles.append(cid_i)
             if gly_c < 5 or sol_c < 0.85 or rf_c < 0.62 or area_c < 0.0035:
                 continue
-            if cid_i not in acc_bids and sol_c >= 0.86 and rf_c >= 0.65 and area_c >= 0.004:
-                missing_speech_bubbles.append(cid_i)
             if isinstance(bb_c, (list, tuple)) and len(bb_c) == 4:
                 cy1, cx1, cy2, cx2 = bb_c
                 ccx, ccy = (cx1 + cx2) / 2.0, (cy1 + cy2) / 2.0
@@ -1012,14 +1059,16 @@ async def _recover_omitted_pages_async(
 
         severe_drop = (len(page_cv) >= 2 and len(bubbles) < max(2, int(len(page_cv) * 0.55)))
         is_shifted, shift_missing = _detect_sequential_badge_shift(bubbles, page_cv, acc_bids)
-        if is_shifted or missing_rect_boxes or missing_dense_badges or severe_drop or merged_bubble_omissions or missing_speech_bubbles:
-            missing_all = shift_missing or merged_bubble_omissions or missing_speech_bubbles or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
+        if is_shifted or missing_rect_boxes or missing_dense_badges or missing_dark_bubbles or severe_drop or merged_bubble_omissions or missing_speech_bubbles:
+            missing_all = shift_missing or missing_dark_bubbles or merged_bubble_omissions or missing_speech_bubbles or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
             reason_tag = (
                 "sequential_shift" if is_shifted else (
                     "missing_rect" if missing_rect_boxes else (
                         "missing_dense_badge" if missing_dense_badges else (
-                            "merged_bubble_omission" if merged_bubble_omissions else (
-                                "missing_speech_bubble" if missing_speech_bubbles else "severe_drop"
+                            "missing_dark_bubble" if missing_dark_bubbles else (
+                                "merged_bubble_omission" if merged_bubble_omissions else (
+                                    "missing_speech_bubble" if missing_speech_bubbles else "severe_drop"
+                                )
                             )
                         )
                     )
@@ -1027,7 +1076,7 @@ async def _recover_omitted_pages_async(
             )
             partial_suspects.append((p_idx, missing_all, reason_tag))
 
-    _prio = {"sequential_shift": 0, "severe_drop": 1, "missing_rect": 2, "missing_dense_badge": 3, "merged_bubble_omission": 4, "missing_speech_bubble": 5}
+    _prio = {"sequential_shift": 0, "severe_drop": 1, "missing_rect": 2, "missing_dense_badge": 3, "missing_dark_bubble": 4, "merged_bubble_omission": 5, "missing_speech_bubble": 6}
     partial_suspects.sort(key=lambda t: (_prio.get(t[2], 9), t[0]))
     targets = zero_suspects + partial_suspects[:max_pages_to_recover]
     if not targets:
@@ -1520,6 +1569,10 @@ def _extract_thai_name_before_honorific(tr_text: str, th_hon: str) -> str:
     if not m:
         return ""
     cand = m.group(1).strip()
+    # v17.40: Never cross an earlier Thai honorific glued with no space (e.g. `<NameA>จัง<NameB>คุง` -> `<NameB>`)
+    _m_prev_hon = re.search(r"(?:จัง|คุง|ซัง|ซามะ)([\u0E00-\u0E7F]{2,14})$", cand)
+    if _m_prev_hon:
+        cand = _m_prev_hon.group(1).strip()
     stripped = _THAI_LEADING_PARTICLES_RE.sub("", cand)
     if len(stripped) >= 2:
         cand = stripped
@@ -2119,6 +2172,111 @@ def _detect_furigana_contradictions_for_thai(
             pol_gloss.pop(ks, None)
     return overrides
 
+_KATA_LOAN_TO_TH_MAP = {
+    "ア": "", "イ": "", "ウ": "ว", "エ": "", "オ": "", "ァ": "", "ィ": "", "ゥ": "ว", "ェ": "", "ォ": "",
+    "カ": "ก", "キ": "ก", "ク": "ก", "ケ": "ก", "コ": "ก", "ガ": "ก", "ギ": "ก", "グ": "ก", "ゲ": "ก", "ゴ": "ก",
+    "サ": "ซ", "シ": "ซ", "ス": "ซ", "セ": "ซ", "ソ": "ซ", "ザ": "ซ", "ジ": "จ", "ズ": "ซ", "ゼ": "ซ", "ゾ": "ซ",
+    "タ": "ท", "チ": "จ", "ツ": "ซ", "テ": "ท", "ト": "ท", "ダ": "ด", "ヂ": "จ", "ヅ": "ซ", "デ": "ด", "ド": "ด",
+    "ナ": "น", "ニ": "น", "ヌ": "น", "ネ": "น", "ノ": "น", "ン": "น",
+    "ハ": "ฮ", "ヒ": "ฮ", "フ": "ฟ", "ヘ": "ฮ", "ホ": "ฮ", "バ": "บ", "ビ": "บ", "ブ": "บ", "ベ": "บ", "ボ": "บ",
+    "パ": "พ", "ピ": "พ", "プ": "พ", "ペ": "พ", "ポ": "พ", "マ": "ม", "ミ": "ม", "ム": "ม", "メ": "ม", "モ": "ม",
+    "ヤ": "ย", "ユ": "ว", "ヨ": "ย", "ャ": "ย", "ュ": "ว", "ョ": "ย",
+    "ラ": "ล", "リ": "ล", "ル": "ล", "レ": "ล", "ロ": "ล", "ワ": "ว", "ヲ": "ว", "ヴ": "ว",
+}
+_TH_LOAN_NORM_TBL = str.maketrans({
+    "ป": "พ", "ผ": "พ", "ภ": "พ", "ฝ": "ฟ", "ส": "ซ", "ศ": "ซ", "ษ": "ซ", "ร": "ล", "ฬ": "ล",
+    "ค": "ก", "ข": "ก", "ฆ": "ก", "ต": "ท", "ถ": "ท", "ธ": "ท", "ฏ": "ท", "ฐ": "ท", "ฑ": "ท", "ฒ": "ท",
+    "ฎ": "ด", "ช": "จ", "ฉ": "จ", "ฌ": "จ", "ณ": "น", "ญ": "ย", "ห": "ฮ",
+})
+
+
+def _kata_loan_skels(kata: str) -> set[str]:
+    base: list[str] = []
+    for ch in kata:
+        if ch in "ッー・":
+            continue
+        m = _KATA_LOAN_TO_TH_MAP.get(ch, "")
+        if m and (not base or base[-1] != m):
+            base.append(m)
+    b_str = "".join(base)
+    if not b_str:
+        return set()
+    out = {b_str, b_str.replace("บ", "ว")}
+    for s in list(out):
+        if len(s) >= 4 and "ย" in s[1:]:
+            out.add(s[0] + s[1:].replace("ย", ""))
+    return {s for s in out if len(s) >= 4}
+
+
+def _th_loan_skel(th_s: str) -> str:
+    s2 = re.sub(r"[\u0E01-\u0E2E]\u0E4C", "", th_s)
+    s2 = re.sub(r"[\u0E30-\u0E3A\u0E40-\u0E4E]", "", s2)
+    s2 = s2.replace("อ", "")
+    norm = s2.translate(_TH_LOAN_NORM_TBL)
+    out: list[str] = []
+    for ch in norm:
+        if not out or out[-1] != ch:
+            out.append(ch)
+    return "".join(out)
+
+
+def _replace_thai_katakana_with_en_codename(text: str, kt: str, canon_en: str, min_sim: float = 0.82) -> tuple[str, str]:
+    """Deterministically replaces Thai phonetic variants of a locked English Katakana codename (0 hardcoded names)."""
+    if not text or not kt or not canon_en or canon_en in text or len(kt) < 4:
+        return text, ""
+    skels = _kata_loan_skels(kt)
+    if not skels:
+        return text, ""
+    first_cons = {sk[0] for sk in skels}
+    min_th_len = max(5, len(kt))
+    max_th_len = len(kt) + 12
+    best = None
+    best_key = (0.0, 0, -9999)
+    for m_run in re.finditer(r"[\u0E00-\u0E5B]+(?:(?:\s+|\.{2,3}\s*)[\u0E00-\u0E5B]+)?", text):
+        run_s = m_run.group(0)
+        r_start = m_run.start()
+        if len(run_s) < min_th_len:
+            continue
+        for wlen in range(min_th_len, min(len(run_s), max_th_len) + 1):
+            for pos in range(0, len(run_s) - wlen + 1):
+                cand = run_s[pos : pos + wlen]
+                c0 = cand[0]
+                if not (("\u0E01" <= c0 <= "\u0E2E") or c0 in _THAI_LEAD_VOWEL_SET):
+                    continue
+                if cand[-1].isspace() or cand[-1] == ".":
+                    continue
+                if (" " in cand or "." in cand) and pos > 0 and not run_s[pos - 1].isspace():
+                    continue
+                if pos > 0 and run_s[pos - 1] in _THAI_LEAD_VOWEL_SET:
+                    continue
+                end_idx = pos + wlen
+                if end_idx < len(run_s):
+                    nxt = run_s[end_idx:]
+                    if ("\u0E30" <= nxt[0] <= "\u0E3A" or "\u0E47" <= nxt[0] <= "\u0E4E"):
+                        continue
+                    if re.match(r"^(?:อ[\u0E01-\u0E2E]\u0E4C|[\u0E01-\u0E2E]\u0E4C)", nxt):
+                        continue
+                c_sk = _th_loan_skel(re.sub(r"[\s\.]+", "", cand))
+                if len(c_sk) < 4 or c_sk[0] not in first_cons:
+                    continue
+                c_sk_vars = {c_sk}
+                if "ย" in c_sk[1:]:
+                    c_sk_vars.add(c_sk[0] + c_sk[1:].replace("ย", ""))
+                sim = max(difflib.SequenceMatcher(None, cv, esk).ratio() for cv in c_sk_vars for esk in skels)
+                if sim >= min_sim:
+                    # Prefer highest phonetic match, then single-token over spaced, then SHORTEST exact span (never eats trailing mascot tics!)
+                    key = (round(sim, 4), 0 if (" " in cand or "." in cand) else 1, -len(cand))
+                    if key > best_key:
+                        best_key = key
+                        best = (r_start + pos, r_start + end_idx, cand)
+    if best:
+        s_i, e_i, old_seg = best
+        pre_sp = " " if (s_i > 0 and "\u0E01" <= text[s_i - 1] <= "\u0E5B") else ""
+        post_sp = " " if (e_i < len(text) and "\u0E01" <= text[e_i] <= "\u0E5B") else ""
+        return text[:s_i] + pre_sp + canon_en + post_sp + text[e_i:], old_seg
+    return text, ""
+
+
 def _unify_thai_character_names_across_batch(
     batch_results: list[tuple[list[dict], str]],
     target_lang_name: str,
@@ -2157,11 +2315,19 @@ def _unify_thai_character_names_across_batch(
         k: v for k, v in (external_glossary or {}).items()
         if _JP_KATA_PROPER_RE.fullmatch(k) and len(v) >= 4 and THAI_CHAR_REGEX.search(v)
     }
+    kata_jp_to_en = {
+        k: v for k, v in (external_glossary or {}).items()
+        if _JP_KATA_PROPER_RE.fullmatch(k) and len(k) >= 4 and re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", v or "")
+    }
     for kt, th_k in _build_katakana_proper_noun_glossary_for_thai(flat_bubbles).items():
-        if THAI_CHAR_REGEX.search(th_k) and not re.search(r"[A-Za-z]", th_k):
-            kata_jp_to_th.setdefault(kt, th_k)
-            canonical_jp_to_th.setdefault(kt, th_k)
-    if not canonical_jp_to_th and not kata_jp_to_th:
+        if len(kt) >= 4 and re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", th_k or ""):
+            kata_jp_to_en.setdefault(kt, th_k)
+            kata_jp_to_th.pop(kt, None)
+        elif THAI_CHAR_REGEX.search(th_k) and not re.search(r"[A-Za-z]", th_k):
+            if kt not in kata_jp_to_en:
+                kata_jp_to_th.setdefault(kt, th_k)
+                canonical_jp_to_th.setdefault(kt, th_k)
+    if not canonical_jp_to_th and not kata_jp_to_th and not kata_jp_to_en:
         return batch_results
 
     english_codename_tokens: set[str] = set()
@@ -2268,13 +2434,22 @@ def _unify_thai_character_names_across_batch(
                     new_tr = upd_k
                     if len(fixed_samples) < 4:
                         fixed_samples.append(f"{old_seg}->{canon_th}")
+        # 2c-en. Unify Thai phonetic drift of locked English Katakana codenames (`<ThaiTranslit>` -> `<EnglishCodename>`)
+        src_no_dots = re.sub(r"[\s…\.\-—―・]+", "", src_t)
+        for kt, canon_en in kata_jp_to_en.items():
+            if (kt in src_t or kt in src_no_dots) and canon_en not in new_tr:
+                upd_ke, old_ke = _replace_thai_katakana_with_en_codename(new_tr, kt, canon_en)
+                if old_ke and upd_ke != new_tr:
+                    new_tr = upd_ke
+                    if len(fixed_samples) < 4:
+                        fixed_samples.append(f"{old_ke}->{canon_en}")
 
         if new_tr != tr_t:
             b["translated_text"] = new_tr
             fixed_count += 1
 
     # 2d. Also unify Katakana proper-noun drift inside per-page summaries when that term appears on the page
-    if kata_jp_to_th:
+    if kata_jp_to_th or kata_jp_to_en:
         synced_pages: list[tuple[list[dict], str]] = []
         for p_bubs, p_sum in batch_results:
             new_sum = p_sum
@@ -2287,6 +2462,14 @@ def _unify_thai_character_names_across_batch(
                             fixed_count += 1
                             if len(fixed_samples) < 4:
                                 fixed_samples.append(f"sum:{old_s}->{canon_th}")
+                for kt, canon_en in kata_jp_to_en.items():
+                    if canon_en not in new_sum and any(kt in re.sub(r'[\s…\.\-—―・]+', '', (pb.get('source_text') or '')) for pb in p_bubs):
+                        upd_se, old_se = _replace_thai_katakana_with_en_codename(new_sum, kt, canon_en)
+                        if old_se and upd_se != new_sum:
+                            new_sum = upd_se
+                            fixed_count += 1
+                            if len(fixed_samples) < 4:
+                                fixed_samples.append(f"sum:{old_se}->{canon_en}")
             synced_pages.append((p_bubs, new_sum))
         batch_results = synced_pages
 
@@ -2565,6 +2748,17 @@ def _stage2_hallucinated_kinship_or_dropped_name(
             _p_words = set(re.findall(r"[\u0E00-\u0E5B]{3,}", p_clean))
             if _d_words and _d_words[-1] not in _p_words and not any(_d_words[-1] in pw for pw in _p_words):
                 return True
+    # 4) v17.40: Block overwriting a Thai abstract-noun translation (`จิตวิญญาณ`/`จิตใจ`/`หัวใจ`) with a character name
+    #    when `src` uses abstract attribute grammar (`のデカさ`/`の大きさ`/`の力`/etc.) and Stage 1 did not use the name!
+    if (
+        known_thai_names
+        and re.search(r"[\u4E00-\u9FFF](?:\s*[（(][\u3041-\u3096]{2,6}[）)])?[”\"』」]?\s*の\s*(?:デカさ|大きさ|強さ|力|中|奥|問題|話|こと|事)", s_src)
+        and re.search(r"(?:จิตวิญญาณ|จิตใจ|หัวใจ|วิญญาณ)", d_clean)
+        and not re.search(r"(?:จิตวิญญาณ|จิตใจ|หัวใจ|วิญญาณ)", p_clean)
+    ):
+        for _kn in known_thai_names:
+            if len(_kn) >= 3 and _kn not in d_clean and _kn in p_clean:
+                return True
     return False
 
 
@@ -2664,9 +2858,15 @@ def _strip_stray_post_ellipsis_artifact(src_txt: str, draft_txt: str, polished_t
     if target_lang_name.lower() != "thai" or not polished_txt:
         return polished_txt
     s_src = (src_txt or "").rstrip()
+    s_draft = _sanitize_text_for_manga_font(draft_txt or "").rstrip()
+    s_pol = polished_txt.rstrip()
+    # v17.40: Strip 1-2 stray Thai artifact letters glued right after trailing `!?`/`?!`/`!!`/`??` (e.g. `...!?ย`)!
+    if s_draft.endswith(("!", "?")):
+        m_pq = re.search(r"([!?]{2,4})([\u0E00-\u0E5B]{1,2})$", s_pol)
+        if m_pq and m_pq.group(2) not in _SAFE_THAI_POST_ELLIPSIS_PARTICLES:
+            return s_pol[: m_pq.start(2)]
     if not s_src.endswith(("…", "⋯", "...")):
         return polished_txt
-    s_draft = _sanitize_text_for_manga_font(draft_txt or "").rstrip()
     if not s_draft.endswith("..."):
         return polished_txt
     s_pol = polished_txt.rstrip()
@@ -4449,8 +4649,8 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                 gemini_payload,
                 timeout_sec=35,
                 purpose=f"MangaSingle[{req_id}]",
-                max_models=3,
-                preferred_models=["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-3-flash-preview"],
+                max_models=4,
+                preferred_models=["gemini-3.5-flash-lite", "gemini-3-flash-preview", "gemini-3.6-flash", "gemini-3.1-flash-lite"],
             )
             if data:
                 parts = (
@@ -4661,6 +4861,24 @@ def _extract_verified_visual_roster_from_cached_ocr(cached_ocr: str) -> str:
     return roster_txt[:820]
 
 
+_ROSTER_KATA_EN_PAIR_RE = re.compile(
+    r"([\u30A1-\u30FA\u30FC]{4,16})\s*/\s*([A-Z][A-Za-z0-9\s\-']{2,26})(?=[\s*:/|\n]|$)"
+)
+_ROSTER_EN_NON_CODENAME = frozenset({"unknown", "unconfirmed", "series", "title", "author", "artist", "character", "protagonist", "narration", "none"})
+
+
+def _extract_verified_en_codenames_from_roster(roster_txt: str) -> dict[str, str]:
+    """Extracts verified `Katakana / English` codename pairs from a Gemini Tier 1 character roster."""
+    if not roster_txt:
+        return {}
+    out: dict[str, str] = {}
+    for kt, en in _ROSTER_KATA_EN_PAIR_RE.findall(roster_txt):
+        en_c = en.strip(" *:-'\"").strip()
+        if len(en_c) >= 4 and en_c.lower() not in _ROSTER_EN_NON_CODENAME and not any(w.lower() in _ROSTER_EN_NON_CODENAME for w in en_c.split()):
+            out.setdefault(kt, en_c)
+    return out
+
+
 async def process_manga_translation_request(ctx_or_message, user_prompt: str):
     """
     Translates 1 to 48 manga pages (up to 12-part X threads; 6-page Vision batches at
@@ -4777,6 +4995,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
         release_unused_memory()
 
         context_hints = []
+        _roster_en_codename_seed: dict[str, str] = {}
         if embed_meta_sections:
             _clean_meta_h = _strip_raw_social_captions_from_hint("\n".join(embed_meta_sections))
             if _clean_meta_h:
@@ -4795,6 +5014,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                 and not _verified_vis_roster
             )
             if _verified_vis_roster:
+                _roster_en_codename_seed = _extract_verified_en_codenames_from_roster(_verified_vis_roster)
                 context_hints.append(
                     _verified_vis_roster
                     + "\n[Visual Character Reference — match speaker_or_note by hair/glasses/outfit; printed ruby furigana on full-res pages always overrides pre-OCR name guesses.]"
@@ -4900,6 +5120,11 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                             if target_lang_name.lower() == "thai"
                             else None
                         )
+                        if target_lang_name.lower() == "thai" and _roster_en_codename_seed:
+                            prior_glossary = dict(prior_glossary or {})
+                            for _rk_e, _rv_e in _roster_en_codename_seed.items():
+                                if _rk_e not in prior_glossary or not re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']+", prior_glossary[_rk_e] or ""):
+                                    prior_glossary[_rk_e] = _rv_e
                         _, prior_kana_readings = (
                             _extract_furigana_confirmed_names_for_thai(
                                 [b for idx_pr, (bubs_pr, _) in enumerate(prior_results) if not (idx_pr < len(prior_degraded) and prior_degraded[idx_pr]) for b in bubs_pr],

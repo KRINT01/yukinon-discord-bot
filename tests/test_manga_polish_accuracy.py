@@ -1213,6 +1213,155 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual(len(out_m[1][0]), 3)
 
 
+    def test_v17_40_katakana_en_sync_abstract_noun_guard_midpage_shift_dark_recovery_and_hygiene(self):
+        ver = tuple(int(p) for p in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split("."))
+        self.assertGreaterEqual(ver, (17, 40))
+
+        # 1) Verified roster extracts Katakana -> English codenames (`ピュアシルバー -> Pure Silver`)
+        roster_txt = (
+            "1. [Series / Franchise & Character Identification]:\n"
+            "- **魂(こころ) / Kokoro / โคโคโระ**: Protagonist.\n"
+            "- **ピュアシルバー / Pure Silver**: Legendary Magical Girl.\n"
+            "- **ジェンダレス / Genderless**: Villain priest.\n"
+        )
+        en_seed = mt._extract_verified_en_codenames_from_roster(roster_txt)
+        self.assertEqual(en_seed.get("ピュアシルバー"), "Pure Silver")
+        self.assertEqual(en_seed.get("ジェンダレス"), "Genderless")
+
+        # 2) Deterministic Katakana -> English codename unifier catches all Thai phonetic drifts without false positives!
+        ch_drift = [
+            (
+                [
+                    {"source_text": "ピュアシルバー魔物と接敵っ!!!", "translated_text": "พิอัวร์ซิลเวอร์ ปะทะกับปีศาจแล้ว...!!!"},
+                    {"source_text": "―ピュア…シルバー…が", "translated_text": "-พิอัวร์... ซิลเวอร์... ถูก..."},
+                    {"source_text": "ピュアシルバーを守る", "translated_text": "ปกป้องพิวอร์ซิลเวอร์ให้ได้"},
+                    {"source_text": "《限定魔法(リミテッドマジック)》発動キキ!!", "translated_text": "เปิดใช้งานลิมิเต็ดแมจิกคิกิ!!"},
+                    {"source_text": "魔物が現れた", "translated_text": "ปะทะกับปีศาจแล้ว...!!!"},
+                ],
+                "พิอัวร์ซิลเวอร์เข้าปะทะกับสัตว์ประหลาด",
+            )
+        ]
+        synced = mt._unify_thai_character_names_across_batch(
+            ch_drift,
+            "Thai",
+            req_id="req-v40-en",
+            external_glossary={"ピュアシルバー": "Pure Silver", "リミテッドマジック": "Limited Magic"},
+        )
+        sb, ss = synced[0]
+        self.assertEqual(sb[0]["translated_text"], "Pure Silver ปะทะกับปีศาจแล้ว...!!!")
+        self.assertEqual(sb[1]["translated_text"], "-Pure Silver... ถูก...")
+        self.assertEqual(sb[2]["translated_text"], "ปกป้อง Pure Silver ให้ได้")
+        # Must NOT eat trailing mascot tic `คิกิ`!
+        self.assertIn("Limited Magic", sb[3]["translated_text"])
+        self.assertIn("คิกิ", sb[3]["translated_text"])
+        # Unrelated bubble without `ピュアシルバー` in source must stay untouched!
+        self.assertEqual(sb[4]["translated_text"], "ปะทะกับปีศาจแล้ว...!!!")
+        self.assertEqual(ss, "Pure Silver เข้าปะทะกับสัตว์ประหลาด")
+
+        # 3) Protect abstract-noun translations from Stage 2 character-name overwrite (Page 26 `#3`)
+        self.assertTrue(
+            mt._stage2_hallucinated_kinship_or_dropped_name(
+                "“魂(こころ)”のデカさだ",
+                'แต่วัดกันที่ความยิ่งใหญ่ของ "จิตวิญญาณ" ต่างหาก!',
+                'แต่วัดกันที่ความยิ่งใหญ่ของ "โคโคโระ" ต่างหาก!',
+                "Thai",
+                known_thai_names={"โคโคโระ", "เซย์"},
+            )
+        )
+        # Normal person-name fix still allowed when `src` is NOT abstract-noun grammar
+        self.assertFalse(
+            mt._stage2_hallucinated_kinship_or_dropped_name(
+                "魂(こころ)が魔物に襲われた時",
+                "ตอนที่วิญญาณถูกปีศาจโจมตี",
+                "ตอนที่โคโคโระถูกปีศาจโจมตี",
+                "Thai",
+                known_thai_names={"โคโคโระ"},
+            )
+        )
+
+        # 4) Mid-page tiny-badge overflow shift detection (Page 9 `#2` crammed into tiny gap while huge `#3` omitted!)
+        cv_p9 = [
+            {"bubble_id": 1, "bbox_norm": [0, 591, 344, 1000], "glyph_count": 76, "is_dark": False},
+            {"bubble_id": 2, "bbox_norm": [220, 460, 290, 530], "glyph_count": 4, "is_dark": False},  # area = 0.49% (< 0.8%)
+            {"bubble_id": 3, "bbox_norm": [322, 60, 639, 340], "glyph_count": 65, "is_dark": False},  # area = 8.88% omitted!
+            {"bubble_id": 4, "bbox_norm": [661, 740, 842, 906], "glyph_count": 53, "is_dark": False},
+            {"bubble_id": 5, "bbox_norm": [719, 413, 925, 583], "glyph_count": 55, "is_dark": False},
+        ]
+        bubs_p9 = [
+            {"bubble_id": 1, "source_text": "守れるような！", "translated_text": "ปกป้องให้ได้!"},
+            {"bubble_id": 2, "source_text": "魔物と戦うカッケェ男の正義の味方になりてぇんだよ〜!!!!", "translated_text": 'ฉันอยากเป็น "ฝ่ายธรรมะ" สุดเท่ที่เป็นผู้ชาย คอยต่อสู้กับปีศาจ!!!!'},
+            {"bubble_id": 4, "source_text": "女の子だけでしょ？", "translated_text": "มีแค่ผู้หญิงไม่ใช่เหรอ?"},
+            {"bubble_id": 5, "source_text": "男の魔法戦士になる！", "translated_text": "จะเป็นนักรบเวทมนตร์ชาย!"},
+        ]
+        sh9, miss9 = mt._detect_sequential_badge_shift(bubs_p9, cv_p9, accounted_bids={1, 2, 3, 4, 5})
+        self.assertTrue(sh9)
+        self.assertIn(3, miss9)
+
+        # 5) `_recover_omitted_pages_async` recovers omitted prominent dark speech bubble (Page 22 `area=4.78%, gly=3`)
+        async def _fake_rec_p22(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [{"bubble_id": i, "translated_text": f"ok{i}"} for i in (1, 2, 3, 4)],
+                "sum",
+                [{"bubble_id": i} for i in (1, 2, 3, 4)],
+            )
+
+        cv_p22 = [
+            [{"bubble_id": 1, "bbox_norm": [10, 10, 100, 100], "glyph_count": 8}],
+            [
+                {"bubble_id": 1, "bbox_norm": [75, 837, 252, 923], "glyph_count": 10, "is_outlined_text": True},
+                {"bubble_id": 2, "bbox_norm": [217, 105, 465, 195], "glyph_count": 13, "is_outlined_text": True},
+                {"bubble_id": 3, "bbox_norm": [644, 647, 750, 736], "glyph_count": 12},
+                {"bubble_id": 4, "bbox_norm": [708, 0, 989, 170], "glyph_count": 3, "is_dark": True},  # area = 4.78%
+            ],
+        ]
+        res_p22 = [
+            ([{"bubble_id": 1, "translated_text": "ok"}], "s1"),
+            ([{"bubble_id": i, "translated_text": f"old{i}"} for i in (1, 2, 3)], "s2"),
+        ]
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_p22):
+            out_22, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p22.bin", "p22.jpg")],
+                    res_p22,
+                    cv_p22,
+                    "Thai",
+                    req_id="req-v40-dk",
+                    accounted_bids_per_page=[{1}, {1, 2, 3, 4}],
+                )
+            )
+        self.assertEqual(len(out_22[1][0]), 4)
+
+        # 6) Text hygiene: stray Thai char after `!?` (`...!?ย`), honorific boundary (`โคโคโระจังเซย์คุง`), & Thai BPE spiral
+        self.assertEqual(
+            mt._strip_stray_post_ellipsis_artifact(
+                "あ 有るうう ！！！?",
+                "อะ... มีด้วยเหรอเนี่ย...!??",
+                "อะ... มีด้วยเหรอเนี่ย...!?ย",
+                "Thai",
+            ),
+            "อะ... มีด้วยเหรอเนี่ย...!?",
+        )
+        self.assertEqual(
+            mt._extract_thai_name_before_honorific("โคโคโระจังเซย์คุงอรุณสวัสดิ์จ้า~", "คุง"),
+            "เซย์",
+        )
+        self.assertFalse(
+            mt._is_valid_target_script(
+                "ของโปรดที่สุดเลยเว้ยเฮ้ยยยยยั่บหายยยาศการ์ดเรกเก้!!!!",
+                "大好物なんだあああああ!!!!",
+                "Thai",
+            )
+        )
+        # Normal single stretched shout stays valid!
+        self.assertTrue(
+            mt._is_valid_target_script(
+                "ของโปรดที่สุดเลยโว้ยยยยย!!!!",
+                "大好物なんだあああああ!!!!",
+                "Thai",
+            )
+        )
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!
