@@ -56,7 +56,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.43"
+MANGA_TRANSLATOR_VERSION = "v17.44"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -684,9 +684,15 @@ def _dedupe_hallucinated_page_bubbles(
                 c_p = cv_by_id.get(int(bid)) if bid is not None else None
                 return bool(c_p and c_p.get("is_pastel"))
 
-            best_i = max(idxs, key=lambda ii: ((not _is_outlined_or_halo(bubbles[ii].get("bubble_id"))) and (not _is_pastel_cv(bubbles[ii].get("bubble_id"))), _cv_text_score(bubbles[ii]), -ii))
+            def _is_strong_classic_cv(bid) -> bool:
+                if bid is None or _is_outlined_or_halo(bid) or _is_pastel_cv(bid):
+                    return False
+                c_sc = cv_by_id.get(int(bid)) or {}
+                return (not _is_weak_cv_badge(bid)) and int(c_sc.get("glyph_count") or 0) >= 5
+
+            best_i = max(idxs, key=lambda ii: (_is_strong_classic_cv(bubbles[ii].get("bubble_id")), _cv_text_score(bubbles[ii]), -ii))
             best_bid = bubbles[best_i].get("bubble_id")
-            best_is_classic = (not _is_outlined_or_halo(best_bid)) and (not _is_pastel_cv(best_bid))
+            best_is_classic = _is_strong_classic_cv(best_bid)
             for ii in idxs:
                 if ii == best_i:
                     continue
@@ -698,11 +704,15 @@ def _dedupe_hallucinated_page_bubbles(
                 ):
                     drop_idx.add(ii)
 
-        # Drop outlined/halo false-positive badges duplicating a >=6-char substring of a classic enclosed bubble
+        # Drop outlined/halo false-positive badges duplicating a >=6-char substring of a strong classic enclosed bubble
         classic_keys = [
             (ii, re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[ii].get("source_text") or ""))
             for ii in range(len(bubbles))
-            if ii not in drop_idx and bubbles[ii].get("bubble_id") is not None and not _is_outlined_or_halo(bubbles[ii].get("bubble_id"))
+            if ii not in drop_idx
+            and bubbles[ii].get("bubble_id") is not None
+            and not _is_outlined_or_halo(bubbles[ii].get("bubble_id"))
+            and not _is_weak_cv_badge(bubbles[ii].get("bubble_id"))
+            and int((cv_by_id.get(int(bubbles[ii].get("bubble_id"))) or {}).get("glyph_count") or 0) >= 5
         ]
         for ii in range(len(bubbles)):
             if ii in drop_idx or not _is_outlined_or_halo(bubbles[ii].get("bubble_id")):
@@ -1077,7 +1087,7 @@ async def _recover_omitted_pages_async(
         severe_drop = (len(page_cv) >= 2 and len(bubbles) < max(2, int(len(page_cv) * 0.55)))
         is_shifted, shift_missing = _detect_sequential_badge_shift(bubbles, page_cv, acc_bids)
         if is_shifted or missing_rect_boxes or missing_dense_badges or missing_dark_bubbles or severe_drop or merged_bubble_omissions or missing_speech_bubbles:
-            missing_all = shift_missing or missing_dark_bubbles or merged_bubble_omissions or missing_speech_bubbles or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
+            missing_all = shift_missing or missing_rect_boxes or missing_dense_badges or missing_dark_bubbles or merged_bubble_omissions or missing_speech_bubbles or [int(c["bubble_id"]) for c in page_cv if int(c["bubble_id"]) not in acc_bids]
             reason_tag = (
                 "sequential_shift" if is_shifted else (
                     "missing_rect" if missing_rect_boxes else (
@@ -1116,6 +1126,10 @@ async def _recover_omitted_pages_async(
                 series_context_hint=series_context_hint,
                 req_id=f"{req_id}-p{p_idx + 1}",
             )
+            if new_bubbles and new_cv:
+                _ded_rec = _dedupe_hallucinated_page_bubbles([(new_bubbles, new_summary)], [new_cv], req_id=f"{req_id}-p{p_idx + 1}")
+                if _ded_rec:
+                    new_bubbles, new_summary = _ded_rec[0]
             _rec_sub_id = f"{req_id}-p{p_idx + 1}"
             _rec_is_degraded = bool(_LAST_SINGLE_DEGRADED.pop(_rec_sub_id, False))
             _old_is_degraded = bool(degraded_flags and p_idx < len(degraded_flags) and degraded_flags[p_idx])
@@ -2716,23 +2730,8 @@ async def _polish_single_chunk_gemma_async(
 
     min_accept = max(1, int(chunk_bubble_cnt * 0.5))
 
-    # Tier 1: Google AI Studio `gemma-4-26b-a4b-it` (4B-active MoE — fast when healthy, saves Gemini/CF quota,
-    # fails in ~0.27s on HTTP 503).
-    async with ai_sem:
-        raw_out, el = await _call_gemma_ai_studio_polish_json(
-            "gemma-4-26b-a4b-it", combined_prompt, req_id=chunk_tag, timeout_sec=15.0
-        )
-    if raw_out:
-        s_m, b_m = _parse_polish_json_response(raw_out)
-        if len(b_m) >= min_accept:
-            return s_m, b_m, "gemma-4-26b-a4b-it", el
-        api_log(
-            f"MangaPolish [req={chunk_tag}] -> gemma-4-26b-a4b-it incomplete "
-            f"({len(b_m)}/{chunk_bubble_cnt}); trying Gemini Flash-Lite fallback"
-        )
-
-    # Tier 2: Text-only Gemini Flash-Lite (LOW thinking) — faster and far stronger on Japanese Kanji
-    # nuance & Thai verb mood than quantized anti-thinking Cloudflare Gemma when AI Studio Gemma 503s.
+    # Tier 1 (v17.44): Text-only Gemini Flash-Lite (LOW thinking) — highest TPM, ~1-2s per chunk,
+    # and strongest Japanese Kanji nuance & Thai verb mood (avoids 15s AI Studio Gemma 503/timeout stalls).
     if GEMINI_API_KEY:
         async with cf_sem:
             t_fb = time.monotonic()
@@ -2766,10 +2765,24 @@ async def _polish_single_chunk_gemma_async(
                         return s_m, b_m, "gemini-flash-lite-polish", time.monotonic() - t_fb
                     api_log(
                         f"MangaPolish [req={chunk_tag}] -> gemini-flash-lite-polish incomplete "
-                        f"({len(b_m)}/{chunk_bubble_cnt}); trying Cloudflare Gemma fallback"
+                        f"({len(b_m)}/{chunk_bubble_cnt}); trying AI Studio Gemma fallback"
                     )
             except Exception as e:
-                api_log(f"MangaPolish [req={chunk_tag}] Flash-Lite fallback note ({type(e).__name__})")
+                api_log(f"MangaPolish [req={chunk_tag}] Flash-Lite note ({type(e).__name__})")
+
+    # Tier 2: Google AI Studio `gemma-4-26b-a4b-it` (4B-active MoE fallback when Flash-Lite is unavailable).
+    async with ai_sem:
+        raw_out, el = await _call_gemma_ai_studio_polish_json(
+            "gemma-4-26b-a4b-it", combined_prompt, req_id=chunk_tag, timeout_sec=12.0
+        )
+    if raw_out:
+        s_m, b_m = _parse_polish_json_response(raw_out)
+        if len(b_m) >= min_accept:
+            return s_m, b_m, "gemma-4-26b-a4b-it", el
+        api_log(
+            f"MangaPolish [req={chunk_tag}] -> gemma-4-26b-a4b-it incomplete "
+            f"({len(b_m)}/{chunk_bubble_cnt}); trying Cloudflare Gemma fallback"
+        )
 
     # Tier 3: Cloudflare Workers AI Gemma 4 (`@cf/google/gemma-4-26b-a4b-it`, independent provider failover)
     # Passing an explicit `system` role activates `llm.py`'s anti-thinking directive.
@@ -3272,7 +3285,7 @@ async def _polish_manga_translations_gemma_async(
         )
     api_log(
         f"MangaPolish [req={req_id}] START -> polishing {len(flat_bubbles)} bubble(s) "
-        f"across {num_pages} page(s) in {total_chunks} parallel chunk(s) via AI Studio Gemma 4 ({target_lang_name})"
+        f"across {num_pages} page(s) in {total_chunks} parallel chunk(s) via Gemini Flash-Lite ({target_lang_name})"
     )
     if progress_cb is not None:
         try:

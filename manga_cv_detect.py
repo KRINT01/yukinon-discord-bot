@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v47"
+MANGA_CV_RENDER_VERSION = "v48"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -165,6 +165,29 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
             ov_y = max(0, min(ay2, by2) - max(ay1, by1))
             ov_x = max(0, min(ax2, bx2) - max(ax1, bx1))
             if ((ov_x * ov_y) / float(a_area)) >= 0.20:
+                drop_indices.add(i)
+                break
+
+    # v48: Prune tiny classic white specks (`area < 0.15%, gly <= 3`) sitting directly under/beside
+    # a much larger `is_halo_whisper` dark cloud (e.g. Page 39 `!!!` white-halo speck below `一時撤退よっ!!!`).
+    for i, a in enumerate(detected):
+        if i in drop_indices or a.get("is_dark") or a.get("is_pastel") or a.get("is_halo_whisper") or a.get("is_flash_or_open_text"):
+            continue
+        ay1, ax1, ay2, ax2 = a["bbox_norm"]
+        a_area = max(1, (ay2 - ay1) * (ax2 - ax1))
+        if a_area >= 1500 or int(a.get("glyph_count") or 0) > 3:
+            continue
+        aw = max(1, ax2 - ax1)
+        for j, b in enumerate(detected):
+            if i == j or j in drop_indices or not b.get("is_halo_whisper"):
+                continue
+            by1, bx1, by2, bx2 = b["bbox_norm"]
+            b_area = max(1, (by2 - by1) * (bx2 - bx1))
+            if b_area < a_area * 5 or int(b.get("glyph_count") or 0) < 10:
+                continue
+            ov_x = max(0, min(ax2, bx2) - max(ax1, bx1))
+            v_gap = max(0, max(ay1, by1) - min(ay2, by2))
+            if (ov_x / float(aw)) >= 0.50 and v_gap <= 15:
                 drop_indices.add(i)
                 break
 
@@ -685,6 +708,45 @@ def _extract_and_filter_white_components_cv2(
 
         # Seal concave rim-kanji bays ONLY AFTER passing all validation guards (keeps Page 3 調子乗/思 inside mask!)
         final_mask = _close_rim_bays_cv2(filled_crop, gentle=(not is_pastel_pass))
+        # v48: When a compact scalloped bubble-dot cloud was split by thin kanji strokes (e.g. Page 26 `強い…`),
+        # union any immediately adjacent companion white lobe inside the same cloud so the top kanji erases cleanly!
+        if is_scalloped_dot_cloud:
+            pad_y = max(12, int(round(ch * 0.65)))
+            sy1, sy2 = max(0, cy1 - pad_y), min(sh, cy2 + pad_y)
+            sx1, sx2 = max(0, cx1 - 3), min(sw, cx2 + 3)
+            sib_lbls = np.unique(labels[sy1:sy2, sx1:sx2])
+            sib_boxes = [(cx1, cy1, cx2, cy2, final_mask)]
+            for sl in sib_lbls:
+                sl_i = int(sl)
+                if sl_i <= 0 or sl_i == lbl or sl_i in margin_lbls:
+                    continue
+                scx1 = int(stats[sl_i, cv2.CC_STAT_LEFT])
+                scy1 = int(stats[sl_i, cv2.CC_STAT_TOP])
+                scw = int(stats[sl_i, cv2.CC_STAT_WIDTH])
+                sch = int(stats[sl_i, cv2.CC_STAT_HEIGHT])
+                sca = int(stats[sl_i, cv2.CC_STAT_AREA])
+                scx2, scy2 = scx1 + scw, scy1 + sch
+                if sca < 25 or sca > filled_area or scw > cw + 6 or sch > ch:
+                    continue
+                ov_sx = max(0, min(cx2, scx2) - max(cx1, scx1))
+                gap_sy = max(0, max(cy1, scy1) - min(cy2, scy2))
+                if (ov_sx / float(max(1, min(cw, scw)))) < 0.60 or gap_sy > 4:
+                    continue
+                sm_crop = np.where(labels[scy1:scy2, scx1:scx2] == sl_i, np.uint8(255), np.uint8(0))
+                if int(np.count_nonzero(sm_crop & already_covered[scy1:scy2, scx1:scx2])) > sca * 0.25:
+                    continue
+                sm_filled = _close_rim_bays_cv2(_fill_mask_holes_cv2(sm_crop), gentle=True)
+                sib_boxes.append((scx1, scy1, scx2, scy2, sm_filled))
+            if len(sib_boxes) > 1:
+                nx1 = min(b[0] for b in sib_boxes)
+                ny1 = min(b[1] for b in sib_boxes)
+                nx2 = max(b[2] for b in sib_boxes)
+                ny2 = max(b[3] for b in sib_boxes)
+                merged_m = np.zeros((ny2 - ny1, nx2 - nx1), dtype=np.uint8)
+                for bx1, by1, bx2, by2, bm in sib_boxes:
+                    merged_m[by1 - ny1 : by2 - ny1, bx1 - nx1 : bx2 - nx1] |= bm
+                final_mask = _close_rim_bays_cv2(_fill_mask_holes_cv2(merged_m), gentle=True)
+                cx1, cy1, cx2, cy2 = nx1, ny1, nx2, ny2
         already_covered[cy1:cy2, cx1:cx2] |= final_mask
         bbox_norm = [
             int(round((cy1 / float(sh)) * 1000.0)),
@@ -1313,7 +1375,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
         dk_pur = dk65_cnt / float(max(1, dk135_cnt))
         if dk_pur < 0.45 or (mid_art > 0.20 and dk_pur < 0.55):
             continue
-        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58 and (mid_art <= 0.18 or dk_pur >= 0.60))
+        is_dense_sparkle = (mid_art <= 0.25 and dk_pur >= 0.68 and n_gly >= 14 and w_box >= 0.50 and gly_fill >= 0.058 and th >= int(tw * 1.65))
+        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58 and (mid_art <= 0.18 or is_dense_sparkle))
         if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
             continue
 

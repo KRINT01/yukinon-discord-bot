@@ -82,7 +82,7 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
             )
 
         # Tier 1 AI Studio Gemma 26B -> Tier 2 Gemini Flash-Lite (Cloudflare NOT called!)
-        self.assertEqual(call_order, ["ai:gemma-4-26b-a4b-it", "gemini:flash-lite"])
+        self.assertEqual(call_order, ["gemini:flash-lite"])
         self.assertEqual(model_used, "gemini-flash-lite-polish")
         self.assertEqual(b_m[0], "โอ๊ะ ก้มแล้ว ก้มแล้ว")
         self.assertEqual(b_m[1], "เห็นหน่อย เห็นหน่อย!!")
@@ -136,7 +136,7 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
                 )
             )
 
-        self.assertEqual(call_order, ["ai:gemma-4-26b-a4b-it", "gemini:flash-lite", "cf:gemma-4-26b"])
+        self.assertEqual(call_order, ["gemini:flash-lite", "ai:gemma-4-26b-a4b-it", "cf:gemma-4-26b"])
         self.assertEqual(model_used, "cf-gemma-4-26b")
         self.assertEqual(b_m[0], "แปลแล้ว")
 
@@ -1707,6 +1707,77 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
                 )
             )
         self.assertEqual(len(out_p33[1][0]), 2)
+
+
+    def test_v17_44_recovery_missing_dense_badge_dedupe_weak_speck_and_flash_lite_tier1(self):
+        self.assertGreaterEqual(
+            tuple(int(x) for x in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split(".")),
+            (17, 44),
+        )
+
+        # 1) `PageRecovery` includes `missing_dense_badges` in `omitted` so same-count recoveries (Page 8) are ACCEPTED
+        #    AND deduplicates recovered single pages (Page 36 `#3`/`#4` suffix duplicate trimmed)!
+        cv_p8 = [
+            [{"bubble_id": 1, "bbox_norm": [10, 10, 100, 100], "glyph_count": 8}],
+            [
+                {"bubble_id": 1, "bbox_norm": [25, 804, 242, 940], "glyph_count": 11, "rect_fill": 0.86, "solidity": 0.98},
+                {"bubble_id": 2, "bbox_norm": [442, 30, 717, 213], "glyph_count": 33, "rect_fill": 0.71, "solidity": 0.86},  # dense >=22, area=5.03%
+                {"bubble_id": 3, "bbox_norm": [792, 55, 961, 264], "glyph_count": 44, "rect_fill": 0.76, "solidity": 0.95},
+            ],
+        ]
+        res_p8 = [
+            ([{"bubble_id": 1, "source_text": "A", "translated_text": "เอ"}], "p1"),
+            (
+                [
+                    {"bubble_id": 1, "source_text": "死んじまった", "translated_text": "ไม่รอดแล้ว"},
+                    {"bubble_id": 3, "source_text": "ピュアシルバーの背中が現われたんだ", "translated_text": "แผ่นหลังของ Pure Silver ปรากฏขึ้น"},
+                ],
+                "p8",
+            ),
+        ]
+
+        async def _fake_rec_p8(src, fn, lang, series_context_hint="", req_id=""):
+            # Same count (2 -> 2) or improved, covering omitted dense badge #2 (`_covers_omitted=True`)!
+            return (
+                [
+                    {"bubble_id": 1, "source_text": "死んじまった", "translated_text": "ไม่รอดแล้ว"},
+                    {"bubble_id": 2, "source_text": "ピュアシルバーの背中が現われたんだ", "translated_text": "แผ่นหลังของ Pure Silver ปรากฏขึ้น"},
+                ],
+                "p8",
+                cv_p8[1],
+            )
+
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_p8):
+            out_p8, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p8.bin", "p8.jpg")],
+                    res_p8,
+                    cv_p8,
+                    "Thai",
+                    req_id="req-v44-p8",
+                    accounted_bids_per_page=[{1}, {1, 2, 3}],  # badge #2 was marked empty_badge_ids -> still dense omitted!
+                )
+            )
+        self.assertEqual([b["bubble_id"] for b in out_p8[1][0]], [1, 2])
+
+        # 2) `MangaDedupe` keeps a high-glyph `is_halo_whisper` dark cloud (`gly=22`) over an adjacent tiny classic speck (`gly=2`) (Page 39)!
+        cv_p39 = [
+            [
+                {"bubble_id": 1, "bbox_norm": [94, 490, 209, 550], "glyph_count": 22, "rect_fill": 0.92, "solidity": 0.96, "is_outlined_text": True, "is_halo_whisper": True},
+                {"bubble_id": 2, "bbox_norm": [208, 498, 227, 532], "glyph_count": 2, "rect_fill": 0.93, "solidity": 0.94, "is_outlined_text": False},
+            ]
+        ]
+        res_p39 = [
+            (
+                [
+                    {"bubble_id": 1, "source_text": "一時撤退よっ!!!", "translated_text": "ถอยทัพชั่วคราวกันก่อน!!!"},
+                    {"bubble_id": 2, "source_text": "一時撤退よっ!!!", "translated_text": "ถอยทัพชั่วคราวกันก่อน!!!"},
+                ],
+                "p39",
+            )
+        ]
+        deduped_p39 = mt._dedupe_hallucinated_page_bubbles(res_p39, cv_p39, req_id="req-v44-p39")
+        self.assertEqual([b["bubble_id"] for b in deduped_p39[0][0]], [1])
 
 
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):

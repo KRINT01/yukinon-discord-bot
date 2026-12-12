@@ -767,5 +767,19 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertFalse(any(b["bbox_norm"][3] < 360 for b in res), f"Shaded artwork leaked into Pass A5: {res}")
 
 
+    def test_v48_dense_sparkle_guard_and_tiny_speck_beside_halo_whisper_prune(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 48)
+
+        # 1) `_prune_nested_child_bubbles` prunes tiny classic speck (`area < 0.15%, gly <= 3`) sitting directly
+        #    adjacent to a much larger `is_halo_whisper` dark cloud (Page 39 `!!!` speck below `一時撤退よっ!!!`)
+        detected = [
+            {"bubble_id": 1, "bbox_norm": [94, 490, 209, 550], "glyph_count": 22, "is_outlined_text": True, "is_halo_whisper": True},
+            {"bubble_id": 2, "bbox_norm": [208, 498, 227, 532], "glyph_count": 2, "is_outlined_text": False, "is_dark": False, "is_pastel": False},
+            {"bubble_id": 3, "bbox_norm": [261, 855, 378, 923], "glyph_count": 5, "is_outlined_text": False, "is_dark": False, "is_pastel": False},
+        ]
+        pruned = mcd._prune_nested_child_bubbles(detected, close_pil=False)
+        self.assertEqual([d["bubble_id"] for d in pruned], [1, 3])
+
+
 if __name__ == "__main__":
     unittest.main()
