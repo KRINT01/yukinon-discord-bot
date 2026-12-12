@@ -1254,7 +1254,7 @@ _CF1015_IP_RE = re.compile(r'id=["\']cf-footer-ip["\'][^>]*>\s*([0-9a-fA-F.:]+)\
 
 
 def is_discord_cloudflare_1015(exc: BaseException | None) -> bool:
-    """Returns True when `exc` is a Discord HTTP 429 HTML block from Cloudflare (Error 1015 shared-IP ban)."""
+    """Returns True when `exc` is a Discord shared-IP HTTP 429 ban (Cloudflare Error 1015 HTML OR Discord plain-text global IP block)."""
     if exc is None:
         return False
     status = getattr(exc, "status", None)
@@ -1263,10 +1263,21 @@ def is_discord_cloudflare_1015(exc: BaseException | None) -> bool:
     if status != 429:
         return False
     code = getattr(exc, "code", None)
+    if code not in (None, 0):
+        return False
     _et = getattr(exc, "text", "") or ""
     raw_txt = f"{_et} {exc}".lower()
-    has_html_cf = any(sig in raw_txt for sig in ("cloudflare", "error 1015", "<!doctype html", "<html"))
-    return bool(has_html_cf and (code in (None, 0)))
+    return any(
+        sig in raw_txt
+        for sig in (
+            "cloudflare",
+            "error 1015",
+            "<!doctype html",
+            "<html",
+            "blocked from accessing our api",
+            "exceeding global rate limits",
+        )
+    )
 
 
 def format_discord_http_error_brief(exc: BaseException) -> str:
@@ -1274,6 +1285,9 @@ def format_discord_http_error_brief(exc: BaseException) -> str:
     if is_discord_cloudflare_1015(exc):
         _et = getattr(exc, "text", "") or ""
         raw_s = f"{_et} {exc}"
+        raw_l = raw_s.lower()
+        if "blocked from accessing our api" in raw_l or "exceeding global rate limits" in raw_l:
+            return "Discord shared-IP global 429 API block (temporary)"
         m_ip = _CF1015_IP_RE.search(raw_s)
         m_ray = _CF1015_RAY_RE.search(raw_s)
         parts: list[str] = []

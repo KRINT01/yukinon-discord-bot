@@ -38,6 +38,15 @@ class Cloudflare1015HardeningTests(unittest.TestCase):
         self.assertNotIn("<html", brief.lower())
         self.assertNotIn("\n", brief)
 
+        # Discord plain-text shared-IP global 429 block (e.g. Render Singapore) MUST also be detected
+        global_429 = _FakeHttpExc(
+            429,
+            0,
+            "You are being blocked from accessing our API temporarily due to exceeding global rate limits. Refer to https://discord.com/developers/docs/topics/rate-limits for more information.",
+        )
+        self.assertTrue(config.is_discord_cloudflare_1015(global_429))
+        self.assertIn("global 429", config.format_discord_http_error_brief(global_429).lower())
+
         # Normal JSON Discord 429 or 403/500 must NOT be misclassified as Cloudflare 1015
         json_429 = _FakeHttpExc(429, 20028, '{"message": "You are being rate limited.", "retry_after": 1.2}')
         self.assertFalse(config.is_discord_cloudflare_1015(json_429))
