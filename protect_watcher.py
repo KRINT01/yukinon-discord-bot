@@ -28,6 +28,7 @@ from config import (
     api_log,
     begin_turn_trace,
     debug_log,
+    format_discord_http_error_brief,
 )
 from persona import is_owner_user, sanitize_yukino_output
 from unifi_protect import (
@@ -2086,7 +2087,7 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
                     f"model={res.get('used_model')} ch={alert_channel.id}"
                 )
             except Exception as e:
-                api_log(f"ProtectWatch -> failed to post alert for '{cam['name']}': {type(e).__name__}: {str(e)[:100]}")
+                api_log(f"ProtectWatch -> failed to post alert for '{cam['name']}': {format_discord_http_error_brief(e)}")
 
     return {"armed": len(armed_cams), "polled": len(due_cams), "alerts": alerts_sent}
 

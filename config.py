@@ -1248,3 +1248,41 @@ STACK_TRACE_SIGNATURE_REGEX = re.compile(
 )
 
 WEATHER_INTENT_PATTERN = get_pattern("weather_intent")
+
+_CF1015_RAY_RE = re.compile(r"Ray\s+ID:\s*(?:<[^>]+>\s*)*([0-9a-fA-F]{8,32})")
+_CF1015_IP_RE = re.compile(r'id=["\']cf-footer-ip["\'][^>]*>\s*([0-9a-fA-F.:]+)\s*<')
+
+
+def is_discord_cloudflare_1015(exc: BaseException | None) -> bool:
+    """Returns True when `exc` is a Discord HTTP 429 HTML block from Cloudflare (Error 1015 shared-IP ban)."""
+    if exc is None:
+        return False
+    status = getattr(exc, "status", None)
+    if status is None:
+        status = getattr(getattr(exc, "response", None), "status", None)
+    if status != 429:
+        return False
+    code = getattr(exc, "code", None)
+    _et = getattr(exc, "text", "") or ""
+    raw_txt = f"{_et} {exc}".lower()
+    has_html_cf = any(sig in raw_txt for sig in ("cloudflare", "error 1015", "<!doctype html", "<html"))
+    return bool(has_html_cf and (code in (None, 0)))
+
+
+def format_discord_http_error_brief(exc: BaseException) -> str:
+    """Formats Discord HTTP errors into a clean single line (never dumps 150-line Cloudflare 1015 HTML)."""
+    if is_discord_cloudflare_1015(exc):
+        _et = getattr(exc, "text", "") or ""
+        raw_s = f"{_et} {exc}"
+        m_ip = _CF1015_IP_RE.search(raw_s)
+        m_ray = _CF1015_RAY_RE.search(raw_s)
+        parts: list[str] = []
+        if m_ip:
+            parts.append(f"IP={m_ip.group(1)}")
+        if m_ray:
+            parts.append(f"ray={m_ray.group(1)}")
+        meta_joined = ", ".join(parts)
+        meta = f" ({meta_joined})" if meta_joined else ""
+        return f"Discord Cloudflare 1015 shared-IP rate limit{meta}"
+    first_line = str(exc).splitlines()[0].strip() if str(exc) else ""
+    return f"{type(exc).__name__}: {first_line[:180]}"

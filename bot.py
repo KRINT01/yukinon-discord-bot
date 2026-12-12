@@ -1,6 +1,8 @@
 import io
 import os
 import re
+import sys
+import traceback
 import math
 import time
 import signal
@@ -84,6 +86,8 @@ from config import (
     save_temp_image_cache,
     prune_stale_attachments,
     close_http_session,
+    is_discord_cloudflare_1015,
+    format_discord_http_error_brief,
 )
 from persona import (
     is_owner_user,
@@ -483,6 +487,7 @@ def _collect_health_metrics() -> dict:
             "active_voice_sessions": len(bot.voice_clients),
             "active_scribe_sessions": active_scribe_count,
             "dave_e2ee_ready": bool(davey is not None and HAS_VOICE_RECV),
+            "cf1015_backoff": getattr(bot, "_cf1015_backoff_note", "") or None,
         },
         "memory": {
             "bot_ram_mb": rss_mb,
@@ -558,7 +563,7 @@ async def handle_root(request: web.Request) -> web.Response:
     gw_status = (
         f"🟢 Connected as <b>{d['user']}</b> ({d['guilds_count']} guilds | Ping: {ping_str})"
         if d["connected"]
-        else "🟡 Connecting to Discord Gateway..."
+        else (f'🟠 {d["cf1015_backoff"]}' if d.get("cf1015_backoff") else "🟡 Connecting to Discord Gateway...")
     )
     gemini_cd_note = f" (Grounding Cooldown: {ai['gemini_grounding_cooldown_sec']}s)" if ai["gemini_grounding_cooldown_sec"] else ""
     if ai["tts_primary_engine"] == "paradee":
@@ -764,6 +769,9 @@ class YukinonBot(commands.Bot):
         super().__init__(*args, **kwargs)
         self.web_runner = None
         self._shutdown_flushed = False
+        self._cf1015_backoff_note = ""
+        self._shutdown_event = None
+        self._sigterm_registered = False
 
     async def _flush_state_before_shutdown(self, reason: str = "Shutdown") -> None:
         """
@@ -804,32 +812,71 @@ class YukinonBot(commands.Bot):
             except Exception as e:
                 api_log(f"Graceful Shutdown profile flush note: {type(e).__name__}")
 
+    async def _ensure_health_server_started(self):
+        """Binds the Render health-check HTTP port and SIGTERM handler once (idempotent)."""
+        if self._shutdown_event is None:
+            self._shutdown_event = asyncio.Event()
+        if self.web_runner is None:
+            app = web.Application()
+            app.router.add_get("/", handle_root)
+            app.router.add_get("/healthz", handle_healthz)
+            self.web_runner = web.AppRunner(app, access_log=None)
+            await self.web_runner.setup()
+            site = web.TCPSite(self.web_runner, "0.0.0.0", PORT)
+            await site.start()
+            print(f"[Render Web Service Health Server] Listening on 0.0.0.0:{PORT}", flush=True)
+        if not self._sigterm_registered:
+            self._sigterm_registered = True
+            # Register POSIX SIGTERM handler for clean Render redeploy / restart flushes
+            try:
+                loop = asyncio.get_running_loop()
+
+                def _on_sigterm():
+                    if self._shutdown_event is not None:
+                        self._shutdown_event.set()
+                    if getattr(self, "_sigterm_close_task", None) is not None:
+                        return
+                    api_log("Received SIGTERM from host — initiating graceful flush & shutdown...")
+                    # Keep a strong reference so the shutdown task cannot be garbage-collected mid-flush
+                    self._sigterm_close_task = loop.create_task(self.close())
+
+                loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+
+    async def login(self, token: str):
+        # Bind Render health server BEFORE Discord REST login so a shared-IP Cloudflare 1015
+        # cooldown never fails deploy port checks or triggers a tight Render crash loop.
+        await self._ensure_health_server_started()
+        backoff_schedule = (120, 300, 600)
+        attempt = 0
+        while True:
+            try:
+                await super().login(token)
+                self._cf1015_backoff_note = ""
+                return
+            except Exception as e:
+                if not is_discord_cloudflare_1015(e):
+                    raise
+                delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
+                attempt += 1
+                summary = format_discord_http_error_brief(e)
+                self._cf1015_backoff_note = f"{summary} (retrying in {delay}s, attempt #{attempt})"
+                api_log(
+                    f"Discord Startup Login blocked -> {summary}; "
+                    f"holding health server on :{PORT} and retrying in {delay}s (attempt #{attempt})..."
+                )
+                try:
+                    await asyncio.wait_for(self._shutdown_event.wait(), timeout=delay)
+                    raise SystemExit(0)
+                except asyncio.TimeoutError:
+                    if self.is_closed():
+                        raise SystemExit(0)
+
     async def setup_hook(self):
         register_app_commands(self)
         get_http_session()
-        app = web.Application()
-        app.router.add_get("/", handle_root)
-        app.router.add_get("/healthz", handle_healthz)
-        self.web_runner = web.AppRunner(app, access_log=None)
-        await self.web_runner.setup()
-        site = web.TCPSite(self.web_runner, "0.0.0.0", PORT)
-        await site.start()
-        print(f"[Render Web Service Health Server] Listening on 0.0.0.0:{PORT}", flush=True)
-
-        # Register POSIX SIGTERM handler for clean Render redeploy / restart flushes
-        try:
-            loop = asyncio.get_running_loop()
-
-            def _on_sigterm():
-                if getattr(self, "_sigterm_close_task", None) is not None:
-                    return
-                api_log("Received SIGTERM from host — initiating graceful flush & shutdown...")
-                # Keep a strong reference so the shutdown task cannot be garbage-collected mid-flush
-                self._sigterm_close_task = loop.create_task(self.close())
-
-            loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
-        except (NotImplementedError, RuntimeError, ValueError):
-            pass
+        await self._ensure_health_server_started()
 
     async def close(self):
         try:
@@ -882,11 +929,22 @@ async def on_command_error(ctx, error):
         return
     orig = getattr(error, "original", error)
     cmd_name = getattr(getattr(ctx, "command", None), "name", "unknown")
-    api_log(f"PrefixCommand Error (!{cmd_name}) -> {type(orig).__name__}: {str(orig)[:180]}")
+    api_log(f"PrefixCommand Error (!{cmd_name}) -> {format_discord_http_error_brief(orig)}")
+    if is_discord_cloudflare_1015(orig):
+        return
     try:
         await ctx.send(f"คำสั่ง `!{cmd_name}` ติดขัดนิดหน่อยค่ะ (`{type(orig).__name__}`) ลองใหม่อีกทีนะคะ")
     except Exception:
         pass
+
+
+@bot.event
+async def on_error(event_method, *args, **kwargs):
+    _, exc, _ = sys.exc_info()
+    if exc is not None and is_discord_cloudflare_1015(exc):
+        api_log(f"Discord Event Error ({event_method}) -> {format_discord_http_error_brief(exc)}")
+        return
+    traceback.print_exc()
 
 
 @bot.event
