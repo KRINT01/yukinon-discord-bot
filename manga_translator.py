@@ -56,7 +56,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.44"
+MANGA_TRANSLATOR_VERSION = "v17.45"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -684,8 +684,12 @@ def _dedupe_hallucinated_page_bubbles(
                 c_p = cv_by_id.get(int(bid)) if bid is not None else None
                 return bool(c_p and c_p.get("is_pastel"))
 
+            def _is_dark_cv(bid) -> bool:
+                c_dk = cv_by_id.get(int(bid)) if bid is not None else None
+                return bool(c_dk and c_dk.get("is_dark"))
+
             def _is_strong_classic_cv(bid) -> bool:
-                if bid is None or _is_outlined_or_halo(bid) or _is_pastel_cv(bid):
+                if bid is None or _is_outlined_or_halo(bid) or _is_pastel_cv(bid) or _is_dark_cv(bid):
                     return False
                 c_sc = cv_by_id.get(int(bid)) or {}
                 return (not _is_weak_cv_badge(bid)) and int(c_sc.get("glyph_count") or 0) >= 5
@@ -693,6 +697,8 @@ def _dedupe_hallucinated_page_bubbles(
             best_i = max(idxs, key=lambda ii: (_is_strong_classic_cv(bubbles[ii].get("bubble_id")), _cv_text_score(bubbles[ii]), -ii))
             best_bid = bubbles[best_i].get("bubble_id")
             best_is_classic = _is_strong_classic_cv(best_bid)
+            best_cv_obj = (cv_by_id.get(int(best_bid)) or {}) if best_bid is not None else {}
+            best_is_strong_flash = bool(best_cv_obj.get("is_flash_or_open_text") and int(best_cv_obj.get("glyph_count") or 0) >= 12)
             for ii in idxs:
                 if ii == best_i:
                     continue
@@ -701,16 +707,18 @@ def _dedupe_hallucinated_page_bubbles(
                     _is_weak_cv_badge(cand_bid)
                     or _are_cv_bubbles_adjacent(best_bid, cand_bid)
                     or (best_is_classic and (_is_outlined_or_halo(cand_bid) or _is_pastel_cv(cand_bid)))
+                    or (best_is_strong_flash and _is_dark_cv(cand_bid))
                 ):
                     drop_idx.add(ii)
 
-        # Drop outlined/halo false-positive badges duplicating a >=6-char substring of a strong classic enclosed bubble
+        # Drop outlined/halo false-positive badges duplicating a >=6-char substring of a strong white classic enclosed bubble
         classic_keys = [
             (ii, re.sub(r"[\s\.…!！?？~〜～、。,，・\-―—\x27\x22「」『』()（）]+", "", bubbles[ii].get("source_text") or ""))
             for ii in range(len(bubbles))
             if ii not in drop_idx
             and bubbles[ii].get("bubble_id") is not None
             and not _is_outlined_or_halo(bubbles[ii].get("bubble_id"))
+            and not (cv_by_id.get(int(bubbles[ii].get("bubble_id"))) or {}).get("is_dark")
             and not _is_weak_cv_badge(bubbles[ii].get("bubble_id"))
             and int((cv_by_id.get(int(bubbles[ii].get("bubble_id"))) or {}).get("glyph_count") or 0) >= 5
         ]

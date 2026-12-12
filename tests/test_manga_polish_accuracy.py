@@ -1780,6 +1780,33 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertEqual([b["bubble_id"] for b in deduped_p39[0][0]], [1])
 
 
+    def test_v17_45_dedupe_strong_flash_spiky_bubble_beats_dark_hair_false_positive(self):
+        self.assertGreaterEqual(
+            tuple(int(x) for x in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split(".")),
+            (17, 45),
+        )
+
+        # Page 12 regression guard: a 33-glyph Pass A5 spiky shout bubble (`is_flash_or_open_text=True`) MUST beat
+        # a low-glyph `is_dark=True` hair false positive (even when non-adjacent) and drop the hair duplicate!
+        cv_p12 = [
+            [
+                {"bubble_id": 5, "bbox_norm": [720, 410, 845, 560], "glyph_count": 5, "rect_fill": 0.72, "solidity": 0.86, "is_dark": True, "is_outlined_text": False},
+                {"bubble_id": 6, "bbox_norm": [796, 65, 967, 205], "glyph_count": 33, "rect_fill": 0.92, "solidity": 0.96, "is_dark": False, "is_outlined_text": True, "is_flash_or_open_text": True},
+            ]
+        ]
+        res_p12 = [
+            (
+                [
+                    {"bubble_id": 5, "source_text": "“ド饅頭”と“クソ眼鏡”っ！！！", "translated_text": '"ซาลาเปาทู่" กับ "ไอ้แว่นเฮงซวย"!!!'},
+                    {"bubble_id": 6, "source_text": "“ド饅頭”と“クソ眼鏡”っ！！！", "translated_text": '"ซาลาเปาทู่" กับ "ไอ้แว่นเฮงซวย"!!!'},
+                ],
+                "p12",
+            )
+        ]
+        deduped = mt._dedupe_hallucinated_page_bubbles(res_p12, cv_p12, req_id="req-v45-p12")
+        self.assertEqual([b["bubble_id"] for b in deduped[0][0]], [6])
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

@@ -781,5 +781,30 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertEqual([d["bubble_id"] for d in pruned], [1, 3])
 
 
+    def test_v49_thin_small_oval_tall_airbrush_col_and_pass_b2_hair_guard(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 49)
+
+        if not _HAS_REAL_CV2:
+            return
+        # 1) Pass A1 thin-stroke small enclosed oval (`こっ` on Page 27: high enclosure >= 0.92, compact 2-3 glyphs)
+        #    MUST be detected while a blank enclosed white shape with 0 glyphs is still rejected!
+        h, w = 1024, 669
+        img = np.full((h, w, 3), 24, dtype=np.uint8)
+        # Draw enclosed white oval (~50x80 at 1024px) with crisp black border and 2 thin hiragana-like strokes
+        cv2.ellipse(img, (445, 70), (26, 40), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(img, (445, 70), (26, 40), 0, 0, 360, (12, 12, 12), 2)
+        cv2.line(img, (438, 52), (452, 52), (18, 18, 18), 2)
+        cv2.line(img, (438, 62), (452, 62), (18, 18, 18), 2)
+        cv2.ellipse(img, (445, 82), (7, 5), 0, 180, 360, (18, 18, 18), 2)
+        # Draw a second identical blank white oval (no text) -> MUST be rejected
+        cv2.ellipse(img, (180, 70), (26, 40), 0, 0, 360, (255, 255, 255), -1)
+        cv2.ellipse(img, (180, 70), (26, 40), 0, 0, 360, (12, 12, 12), 2)
+        ok, enc = cv2.imencode(".png", img)
+        self.assertTrue(ok)
+        _, det = mcd._detect_page_bubbles_and_build_som_b64_cv2_sync(enc.tobytes(), vision_max_dim=1024)
+        self.assertTrue(any(d["bbox_norm"][1] > 550 and d["bbox_norm"][0] < 150 for d in det), f"Thin small oval missed: {det}")
+        self.assertFalse(any(d["bbox_norm"][3] < 400 for d in det), f"Blank oval leaked: {det}")
+
+
 if __name__ == "__main__":
     unittest.main()

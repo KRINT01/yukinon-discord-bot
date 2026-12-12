@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v48"
+MANGA_CV_RENDER_VERSION = "v49"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -557,8 +557,17 @@ def _extract_and_filter_white_components_cv2(
         ink_density = black_ink_px / float(inner_area)
         # v23: solidity >= 0.85 preserves small speech ovals with pointing tails (e.g. sol=0.88, rf=0.74)
         is_small_clean_oval = (filled_area < 550 and solidity >= 0.85 and rect_fill >= 0.72)
-        min_blk_px = 6 if (is_small_clean_oval or is_scalloped_dot_cloud) else 12
-        min_ink_dens = 0.025 if is_small_clean_oval else 0.012
+        is_thin_small_oval = (
+            (not is_pastel_pass)
+            and (not is_secondary_pass)
+            and (vis_gray is not None and vis_chroma is not None)
+            and is_small_clean_oval
+            and (black_ink_px < 6 or ink_density < 0.025)
+            and black_ink_px >= 2
+            and ink_density >= 0.012
+        )
+        min_blk_px = 2 if is_thin_small_oval else (6 if (is_small_clean_oval or is_scalloped_dot_cloud) else 12)
+        min_ink_dens = 0.012 if is_thin_small_oval else (0.025 if is_small_clean_oval else 0.012)
         if black_ink_px < min_blk_px or ink_density < min_ink_dens or ink_density > 0.45:
             continue
         # Anti-Anime-Face Guard: irregular low-rect_fill/low-solidity white character faces have
@@ -570,7 +579,7 @@ def _extract_and_filter_white_components_cv2(
 
         ink_bin = np.where((inner_core > 0) & (g_sub < 145) & (c_sub < (45 if is_pastel_pass else 35)), np.uint8(255), np.uint8(0))
         num_ink_cc, _ = cv2.connectedComponents(ink_bin, connectivity=8)
-        min_ink_cc = (1 if ((not is_pastel_pass) and (vis_gray is not None) and filled_area < 750 and rect_fill >= 0.68 and solidity >= 0.88 and ink_density >= 0.065) else (2 if ((not is_pastel_pass) and rect_fill >= 0.68 and solidity >= 0.82 and ink_density >= 0.045) else 3))
+        min_ink_cc = (1 if (is_thin_small_oval or ((not is_pastel_pass) and (vis_gray is not None) and filled_area < 750 and rect_fill >= 0.68 and solidity >= 0.88 and ink_density >= 0.065)) else (2 if ((not is_pastel_pass) and rect_fill >= 0.68 and solidity >= 0.82 and ink_density >= 0.045) else 3))
         if (num_ink_cc - 1) < min_ink_cc:
             continue
 
@@ -665,10 +674,14 @@ def _extract_and_filter_white_components_cv2(
                     enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
                     if not (enc_ratio >= 0.88 and glyph_count >= 4 and max_ink_span_v <= 32 and gly_per_k >= 5.5):
                         continue
+                elif is_thin_small_oval:
+                    enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
+                    if not (enc_ratio >= 0.92 and glyph_count >= 2 and max_ink_span_v <= 36):
+                        continue
                 if is_secondary_pass and not is_pastel_pass:
                     if rect_fill < 0.70 or glyph_count < 8 or max_ink_span_v > 40:
                         continue
-                min_glyphs = 1 if is_compact_excl_oval else (2 if is_bold_display_oval else (6 if (rect_fill < 0.62 or solidity < 0.86) else 3))
+                min_glyphs = 1 if is_compact_excl_oval else (2 if (is_bold_display_oval or is_thin_small_oval) else (6 if (rect_fill < 0.62 or solidity < 0.86) else 3))
                 if glyph_count < min_glyphs:
                     continue
                 # Anti-Face / Anti-Hair-Gap Guard for irregular low-rect_fill (< 0.65) white shapes:
@@ -1375,7 +1388,8 @@ def _detect_uncovered_flash_and_open_text_cv2(
         dk_pur = dk65_cnt / float(max(1, dk135_cnt))
         if dk_pur < 0.45 or (mid_art > 0.20 and dk_pur < 0.55):
             continue
-        is_dense_sparkle = (mid_art <= 0.25 and dk_pur >= 0.68 and n_gly >= 14 and w_box >= 0.50 and gly_fill >= 0.058 and th >= int(tw * 1.65))
+        is_tall_clean_col = (mid_art <= 0.28 and dk_pur >= 0.62 and n_gly >= 9 and w_box >= 0.53 and w_bg >= 0.65 and gly_fill >= 0.055 and th >= int(tw * 2.00))
+        is_dense_sparkle = ((mid_art <= 0.25 and dk_pur >= 0.68 and n_gly >= 14 and w_box >= 0.50 and gly_fill >= 0.058 and th >= int(tw * 1.65)) or is_tall_clean_col)
         is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58 and (mid_art <= 0.18 or is_dense_sparkle))
         if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
             continue
@@ -1590,7 +1604,8 @@ def _detect_uncovered_white_halo_whispers_cv2(
         n_sg, _, st_sg, _ = cv2.connectedComponentsWithStats(sub_g, connectivity=8)
         ng = n_sg - 1
         is_vert_col = (gh >= int(gw * 1.8) and gw <= int(vw * 0.08))
-        min_ng_req = 3 if is_color else (4 if is_vert_col else 8)
+        is_tall_vert_col = (gh >= int(gw * 2.1) and gw <= int(vw * 0.075))
+        min_ng_req = 3 if (is_color or is_tall_vert_col) else (4 if is_vert_col else 8)
         if ng < min_ng_req:
             continue
         big_g = sum(1 for j in range(1, n_sg) if int(st_sg[j, cv2.CC_STAT_AREA]) >= 10)
@@ -1624,6 +1639,9 @@ def _detect_uncovered_white_halo_whispers_cv2(
             if avg_w < (0.50 if is_color else 0.52) or avg_c > 0.28:
                 continue
         if not is_color:
+            # v49: Reject flat top-edge black-corner decorative art/highlights (e.g. Page 35 top-left wavy corner)
+            if ty1 <= int(vh * 0.015) and th < int(tw * 1.15) and ng < 12:
+                continue
             p25_g = float(np.percentile(vis_gray[ty1:ty2, tx1:tx2], 25))
             mean_loc_bg = float(np.mean(loc_bg[ty1:ty2, tx1:tx2]))
             is_solid_cloud = avg_w >= 0.56 and ((p25_g <= 35.0 and mean_loc_bg <= 112.0) or (p25_g <= 25.0 and mean_loc_bg <= 132.0 and avg_w >= 0.62))
@@ -1631,7 +1649,7 @@ def _detect_uncovered_white_halo_whispers_cv2(
             is_midgray_halo_col = (
                 th >= int(tw * 1.90)
                 and tw <= int(vw * 0.075)
-                and ng >= 4
+                and (ng >= 4 or (ng >= 3 and th >= int(tw * 2.10) and avg_w >= 0.56 and gfill >= 0.055))
                 and big_g >= 2
                 and avg_w >= 0.52
                 and gfill >= 0.052
@@ -2740,7 +2758,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                     elif max(gwh, ghh) > 42 and gah > 180:
                         wb_h += 1
                 br_rat_h = float(np.count_nonzero(v_br_h)) / float(max(1, int(np.count_nonzero(vin_h))))
-                if wg_h >= 2 and wb_h == 0 and ws_h == 0 and 0.06 <= br_rat_h <= 0.48:
+                if wg_h >= 3 and wb_h == 0 and ws_h == 0 and 0.08 <= br_rat_h <= 0.48:
                     already_covered[oy_h : oy_h + oh_h, ox_h : ox_h + ow_h] |= sf_h
                     detected.append({
                         "bbox_norm": [
