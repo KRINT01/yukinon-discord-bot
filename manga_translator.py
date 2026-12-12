@@ -56,7 +56,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.42"
+MANGA_TRANSLATOR_VERSION = "v17.43"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -1031,20 +1031,28 @@ async def _recover_omitted_pages_async(
                 if (isinstance(bb_c, (list, tuple)) and len(bb_c) == 4)
                 else 0.0
             )
-            if (c.get("is_dark") or c.get("is_halo_whisper")) and not c.get("is_ui_banner") and not c.get("is_pastel_label"):
-                # v17.40 / v17.42: Catch prominent omitted dark speech bubbles & dark-aura whispers (Pages 15, 22, 23, 34)
-                if (c.get("is_dark") and area_c >= 0.022 and gly_c >= 3) or (c.get("is_halo_whisper") and area_c >= 0.020 and gly_c >= 5):
+            is_dark_or_halo = bool((c.get("is_dark") or c.get("is_halo_whisper")) and not c.get("is_ui_banner") and not c.get("is_pastel_label"))
+            if is_dark_or_halo:
+                # v17.40 / v17.42 / v17.43: Catch prominent omitted dark speech bubbles & dark-aura whispers (Pages 15, 22, 23, 31, 34)
+                if (
+                    (c.get("is_dark") and area_c >= 0.022 and gly_c >= 3)
+                    or (c.get("is_halo_whisper") and ((area_c >= 0.020 and gly_c >= 5) or (area_c >= 0.008 and gly_c >= 12)))
+                ):
                     missing_dark_bubbles.append(cid_i)
-                continue
-            if (
-                c.get("is_pastel") or c.get("is_outlined_text")
-                or c.get("is_halo_whisper") or c.get("is_ui_banner") or c.get("is_pastel_label")
-            ):
-                continue
-            if cid_i not in acc_bids and gly_c >= 4 and sol_c >= 0.65 and rf_c >= 0.60 and area_c >= 0.0045:
-                missing_speech_bubbles.append(cid_i)
-            if gly_c < 5 or sol_c < 0.85 or rf_c < 0.62 or area_c < 0.0035:
-                continue
+                    continue
+                # v17.43: Allow medium omitted dark/halo bubbles (`area >= 1.2%, gly >= 3`, e.g. Page 33 `アンタも!`) into merged-bubble proximity check
+                if area_c < 0.012 or gly_c < 3:
+                    continue
+            else:
+                if (
+                    c.get("is_pastel") or c.get("is_outlined_text")
+                    or c.get("is_halo_whisper") or c.get("is_ui_banner") or c.get("is_pastel_label")
+                ):
+                    continue
+                if cid_i not in acc_bids and gly_c >= 4 and sol_c >= 0.65 and rf_c >= 0.60 and area_c >= 0.0045:
+                    missing_speech_bubbles.append(cid_i)
+                if gly_c < 5 or sol_c < 0.85 or rf_c < 0.62 or area_c < 0.0035:
+                    continue
             if isinstance(bb_c, (list, tuple)) and len(bb_c) == 4:
                 cy1, cx1, cy2, cx2 = bb_c
                 ccx, ccy = (cx1 + cx2) / 2.0, (cy1 + cy2) / 2.0
@@ -3134,12 +3142,14 @@ async def _polish_manga_translations_gemma_async(
         elif (
             _KATAKANA_REGEX.search(s_t)
             and not _HIRAGANA_OR_KANJI_REGEX.search(s_t)
-            and re.search(r"[A-Za-z]", d_t)
+            and not re.fullmatch(r"([\u30A1-\u30FA]{1,2})\1{2,}[ッー]*", re.sub(r'[\s『』「」“”"\'・!！?？…—–\-]+', "", s_t))
+            and re.fullmatch(r"[A-Za-z][A-Za-z0-9\s\-']{2,27}", d_t.strip(" \"'!?.,…-"))
         ):
             tk = s_t.lower()
+            d_en_clean = d_t.strip(" \"'!?.,…-")
             if tk not in seen_terms and len(term_pairs) < 12:
                 seen_terms.add(tk)
-                term_pairs.append(f"{s_t}={d_t}")
+                term_pairs.append(f"{s_t}={d_en_clean}")
 
     # v17.21: Also extract Japanese dialogue honorific names across ALL pages so parallel Stage 2
     # chunks (even on different fallback models) keep every name in consistent Thai script!

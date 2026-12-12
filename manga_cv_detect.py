@@ -20,7 +20,7 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v46"
+MANGA_CV_RENDER_VERSION = "v47"
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -156,7 +156,7 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
         ay1, ax1, ay2, ax2 = a["bbox_norm"]
         a_area = max(1, (ay2 - ay1) * (ax2 - ax1))
         for j, b in enumerate(detected):
-            if i == j or j in drop_indices or not b.get("is_dark"):
+            if i == j or j in drop_indices or not (b.get("is_dark") or b.get("is_halo_whisper")):
                 continue
             by1, bx1, by2, bx2 = b["bbox_norm"]
             b_area = max(1, (by2 - by1) * (bx2 - bx1))
@@ -423,9 +423,31 @@ def _extract_and_filter_white_components_cv2(
         rect_fill = filled_area / float(max(1, cw * ch))
         aspect = max(cw, ch) / float(max(1, min(cw, ch)))
 
-        if filled_area < min_area_px or filled_area > max_area_px:
+        # v47: Compact scalloped bubble-dot cloud rescue (e.g. Page 26 `強い…`) — when thin kanji strokes
+        # notch the scalloped rim of a small enclosed cloud, gently close rim bays before rf/sol checks.
+        is_scalloped_dot_cloud = False
+        if (
+            (not is_pastel_pass)
+            and (not is_secondary_pass)
+            and (vis_gray is not None and vis_chroma is not None)
+            and 130 <= filled_area <= 500
+            and holes_area >= 12
+            and 0.36 <= rect_fill < 0.58
+            and aspect <= 2.4
+        ):
+            _closed_try = _close_rim_bays_cv2(filled_crop, gentle=True)
+            _closed_fa = max(1, int(np.count_nonzero(_closed_try)))
+            _closed_rf = _closed_fa / float(max(1, cw * ch))
+            if _closed_fa >= 165 and _closed_rf >= 0.45:
+                filled_crop = _closed_try
+                filled_area = _closed_fa
+                holes_area = int(np.count_nonzero((filled_crop > 0) & (comp_crop == 0)))
+                rect_fill = _closed_rf
+                is_scalloped_dot_cloud = True
+
+        if (filled_area < (165 if is_scalloped_dot_cloud else min_area_px)) or filled_area > max_area_px:
             continue
-        min_rf = 0.56 if is_pastel_pass else 0.50
+        min_rf = 0.56 if is_pastel_pass else (0.45 if is_scalloped_dot_cloud else 0.50)
         if rect_fill < min_rf or (cw > sw * 0.42 and rect_fill < 0.62):
             continue
         if (aspect > 4.2 and rect_fill < 0.65) or (min(cw, ch) < 14 and rect_fill < 0.62):
@@ -446,12 +468,13 @@ def _extract_and_filter_white_components_cv2(
             main_cnt = max(cnts, key=cv2.contourArea)
             hull_area = cv2.contourArea(cv2.convexHull(main_cnt))
             solidity = cv2.contourArea(main_cnt) / max(1.0, hull_area)
-        # v33: Permit scalloped thought clouds (`0.73 <= sol < 0.79`) into full-res rim + glyph verification
+        # v33/v47: Permit scalloped thought clouds (`0.70 <= sol < 0.79`) and compact scalloped bubble-dot clouds
+        # into strict full-res rim enclosure + compact glyph density verification.
         is_thought_cloud_cand = (
             (not is_pastel_pass)
             and (vis_gray is not None and vis_chroma is not None)
             and (0.70 <= solidity < 0.79)
-            and rect_fill >= 0.58
+            and (rect_fill >= 0.58 or (is_scalloped_dot_cloud and rect_fill >= 0.45))
             and filled_area <= int(sw * sh * 0.04)
         )
         if solidity < 0.79 and not is_thought_cloud_cand:
@@ -511,7 +534,7 @@ def _extract_and_filter_white_components_cv2(
         ink_density = black_ink_px / float(inner_area)
         # v23: solidity >= 0.85 preserves small speech ovals with pointing tails (e.g. sol=0.88, rf=0.74)
         is_small_clean_oval = (filled_area < 550 and solidity >= 0.85 and rect_fill >= 0.72)
-        min_blk_px = 6 if is_small_clean_oval else 12
+        min_blk_px = 6 if (is_small_clean_oval or is_scalloped_dot_cloud) else 12
         min_ink_dens = 0.025 if is_small_clean_oval else 0.012
         if black_ink_px < min_blk_px or ink_density < min_ink_dens or ink_density > 0.45:
             continue
@@ -611,7 +634,11 @@ def _extract_and_filter_white_components_cv2(
                         is_compact_excl_oval = True
                 gly_per_k = glyph_count / float(max(1, filled_area)) * 1000.0
                 # v33: Scalloped thought-cloud verification (`(すいちゃん…)`) — requires >=88% dark outline + crisp compact glyphs
-                if is_thought_cloud_cand:
+                if is_scalloped_dot_cloud:
+                    enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
+                    if not (enc_ratio >= 0.94 and glyph_count >= 6 and max_ink_span_v <= 28 and gly_per_k >= 22.0 and ink_density >= 0.08):
+                        continue
+                elif is_thought_cloud_cand:
                     enc_ratio = _compute_vis_boundary_enclosure_cv2(filled_crop, cx1, cy1, cx2, cy2, sw, sh, vis_gray, vis_chroma)
                     if not (enc_ratio >= 0.88 and glyph_count >= 4 and max_ink_span_v <= 32 and gly_per_k >= 5.5):
                         continue
@@ -1278,15 +1305,16 @@ def _detect_uncovered_flash_and_open_text_cv2(
         c_box = float(np.count_nonzero(sc_ >= 28)) / float(max(1, sc_.size))
         gly_fill = float(np.count_nonzero(sub_g)) / float(max(1, tw * th))
         mid_art = float(np.count_nonzero((sg >= 120) & (sg <= 215))) / float(max(1, sg.size))
-        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58 and mid_art <= 0.18)
-        if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
-            continue
-        # v30/v35/v46: Solid black printed-ink purity & screentone-art guard (rejects light-gray hollow SFX
-        # and shaded anime/manga skin/wing artwork [mid_art > 0.20, dk_pur < 0.55] while keeping crisp flash/sparkle text!)
+        # v30/v35/v46/v47: Solid black printed-ink purity & screentone-art guard (rejects light-gray hollow SFX
+        # and shaded anime/manga skin/wing artwork [mid_art > 0.20, dk_pur < 0.55] while preserving crisp jet-black
+        # sparkle/speedline dialogue columns [dk_pur >= 0.60] on Pages 6, 8, 22, and 31!)
         dk135_cnt = int(np.count_nonzero((sg <= 135) & (sc_ <= 26)))
         dk65_cnt = int(np.count_nonzero((sg <= 65) & (sc_ <= 26)))
         dk_pur = dk65_cnt / float(max(1, dk135_cnt))
         if dk_pur < 0.45 or (mid_art > 0.20 and dk_pur < 0.55):
+            continue
+        is_sparkle_col = (n_gly >= 8 and th >= int(tw * 1.15) and w_box >= 0.42 and w_bg >= 0.58 and (mid_art <= 0.18 or dk_pur >= 0.60))
+        if c_box > 0.08 or gly_fill < 0.038 or not ((w_box >= 0.55 and w_bg >= 0.78) or is_sparkle_col):
             continue
 
         ms_w = max(8, min(96, tw // 2))

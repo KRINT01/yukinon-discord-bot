@@ -1586,6 +1586,129 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
         self.assertIn("min(45.0, float(timeout_sec))", mc_src)
 
 
+    def test_v17_43_katakana_bpe_glossary_guard_and_dark_halo_merged_recovery(self):
+        self.assertGreaterEqual(
+            tuple(int(x) for x in mt.MANGA_TRANSLATOR_VERSION.lstrip("v").split(".")),
+            (17, 43),
+        )
+
+        # 1) Stage2Context must NEVER lock a Thai+Latin BPE glitch (`シシシ…ッ=ฮ C_...!`) into Katakana->English terms,
+        #    while still locking clean English codenames (`ピュアシルバー=Pure Silver`)!
+        seen_ov = []
+
+        async def _fake_chunk_v43(chunk_idx, total_chunks, chunk_pages, story_overview, target_lang_name, series_context_hint, req_id, ai_sem, cf_sem):
+            seen_ov.append(story_overview)
+            b_map = {item["i"]: item["draft"] for pg in chunk_pages for item in pg.get("b", [])}
+            return {pg["p"]: pg.get("sum", "") for pg in chunk_pages}, b_map, "gemma-4-26b-a4b-it", 0.01
+
+        res_p11 = [
+            (
+                [
+                    {"bubble_id": 1, "source_text": "シシシ…ッ", "translated_text": "ฮ C_...!", "_raw_translated_text": "ฮ C_...!", "speaker_or_note": "Jun"},
+                    {"bubble_id": 2, "source_text": "ピュアシルバー", "translated_text": "Pure Silver", "_raw_translated_text": "Pure Silver", "speaker_or_note": "Narration"},
+                ],
+                "s1",
+            ),
+            (
+                [{"bubble_id": 1, "source_text": "テスト", "translated_text": "ทดสอบ"}],
+                "s2",
+            ),
+        ]
+        with patch.object(mt, "_polish_single_chunk_gemma_async", side_effect=_fake_chunk_v43):
+            asyncio.run(
+                mt._polish_manga_translations_gemma_async(
+                    res_p11,
+                    "Thai",
+                    req_id="req-v43-bpe",
+                )
+            )
+        self.assertTrue(seen_ov)
+        self.assertIn("ピュアシルバー=Pure Silver", seen_ov[0])
+        self.assertNotIn("ฮ C_...!", seen_ov[0])
+        self.assertNotIn("シシシ…ッ=", seen_ov[0])
+
+        # 2) `PageRecovery` catches compact high-glyph omitted `is_halo_whisper` cloud (Page 31 `そんなの有りぃ!?`, area=0.88%, gly=18)
+        cv_p31 = [
+            [{"bubble_id": 1, "bbox_norm": [100, 100, 300, 300], "glyph_count": 12, "solidity": 0.92, "rect_fill": 0.85}],
+            [
+                {"bubble_id": 1, "bbox_norm": [556, 472, 706, 553], "glyph_count": 20, "solidity": 0.96, "rect_fill": 0.82},
+                {"bubble_id": 2, "bbox_norm": [677, 367, 783, 450], "glyph_count": 18, "solidity": 0.96, "rect_fill": 0.92, "is_outlined_text": True, "is_halo_whisper": True},
+            ],
+        ]
+        res_p31 = [
+            ([{"bubble_id": 1, "source_text": "A", "translated_text": "เอ"}], "p1"),
+            ([{"bubble_id": 1, "source_text": "そんなの有りぃ!?", "translated_text": "แบบนั้นก็ได้ด้วยเรอะ!?"}], "p31"),
+        ]
+
+        async def _fake_rec_p31(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [
+                    {"bubble_id": 1, "source_text": "敵も驚き…?", "translated_text": "ศัตรูก็ตกใจ...?"},
+                    {"bubble_id": 2, "source_text": "そんなの有りぃ!?", "translated_text": "แบบนั้นก็ได้ด้วยเรอะ!?"},
+                ],
+                "p31",
+                cv_p31[1],
+            )
+
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_p31):
+            out_p31, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p31.bin", "p31.jpg")],
+                    res_p31,
+                    cv_p31,
+                    "Thai",
+                    req_id="req-v43-p31",
+                    accounted_bids_per_page=[{1}, {1}],
+                )
+            )
+        self.assertEqual(len(out_p31[1][0]), 2)
+
+        # 3) `PageRecovery` catches omitted `is_dark` bubble (`area=1.76%, gly=3`) merged into adjacent multi-clause dark box (Page 33 `アンタも!`)
+        cv_p33 = [
+            [{"bubble_id": 1, "bbox_norm": [100, 100, 300, 300], "glyph_count": 12, "solidity": 0.92, "rect_fill": 0.85}],
+            [
+                {"bubble_id": 1, "bbox_norm": [569, 417, 711, 706], "glyph_count": 30, "solidity": 0.80, "rect_fill": 0.66, "is_dark": True},
+                {"bubble_id": 2, "bbox_norm": [569, 285, 711, 409], "glyph_count": 3, "solidity": 0.91, "rect_fill": 0.76, "is_dark": True},
+            ],
+        ]
+        res_p33 = [
+            ([{"bubble_id": 1, "source_text": "A", "translated_text": "เอ"}], "p1"),
+            (
+                [
+                    {
+                        "bubble_id": 1,
+                        "source_text": "アタシは悪魔具神官の「ジェンダーレス」アンタも!",
+                        "translated_text": "ฉันคือ Genderless บาทหลวงแห่งเครื่องมือปีศาจ แกเองก็ด้วย!",
+                    }
+                ],
+                "p33",
+            ),
+        ]
+
+        async def _fake_rec_p33(src, fn, lang, series_context_hint="", req_id=""):
+            return (
+                [
+                    {"bubble_id": 1, "source_text": "アタシは悪魔具神官の「ジェンダーレス」", "translated_text": "ฉันคือ Genderless บาทหลวงแห่งเครื่องมือปีศาจ"},
+                    {"bubble_id": 2, "source_text": "アンタも!", "translated_text": "แกเองก็ด้วย!"},
+                ],
+                "p33",
+                cv_p33[1],
+            )
+
+        with patch.object(mt, "extract_and_translate_manga_bubbles", side_effect=_fake_rec_p33):
+            out_p33, _ = asyncio.run(
+                mt._recover_omitted_pages_async(
+                    [("/tmp/p1.bin", "p1.jpg"), ("/tmp/p33.bin", "p33.jpg")],
+                    res_p33,
+                    cv_p33,
+                    "Thai",
+                    req_id="req-v43-p33",
+                    accounted_bids_per_page=[{1}, {1}],
+                )
+            )
+        self.assertEqual(len(out_p33[1][0]), 2)
+
+
 class ThaiSyllableWrapAndArtifactGuardTests(unittest.TestCase):
     def test_strip_stray_post_ellipsis_artifact_fixes_prompt_bleed_and_keeps_valid_particles(self):
         # Stray non-particle glued after trailing ellipsis (when src & draft end with ellipsis) -> stripped!

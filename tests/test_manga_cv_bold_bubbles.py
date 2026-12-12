@@ -729,5 +729,43 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertFalse(any(b["bbox_norm"][3] < 380 for b in res), f"Shaded screentone artwork leaked into Pass A5: {res}")
 
 
+    def test_v47_pass_a5_crisp_sparkle_recovery_and_halo_whisper_rim_prune(self):
+        self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 47)
+
+        # 1) `_prune_nested_child_bubbles` prunes Pass A5 false positive overlapping a larger `is_halo_whisper` cloud by >=20%
+        detected = [
+            {"bubble_id": 1, "bbox_norm": [555, 317, 638, 430], "glyph_count": 12, "is_outlined_text": True, "is_flash_or_open_text": True},
+            {"bubble_id": 2, "bbox_norm": [603, 196, 800, 404], "glyph_count": 28, "is_outlined_text": True, "is_halo_whisper": True},
+            {"bubble_id": 3, "bbox_norm": [806, 552, 1000, 762], "glyph_count": 26, "is_outlined_text": True, "is_flash_or_open_text": True},
+        ]
+        pruned = mcd._prune_nested_child_bubbles(detected, close_pil=False)
+        self.assertEqual([d["bubble_id"] for d in pruned], [2, 3])
+
+        if not _HAS_REAL_CV2:
+            return
+        # 2) Pass A5 keeps crisp jet-black sparkle/speedline column (`mid_art ~ 0.22`, `dk_pur >= 0.70`)
+        #    while still rejecting gray-shaded artwork (`mid_art > 0.20`, `dk_pur < 0.55`)!
+        h, w = 800, 600
+        img = np.full((h, w, 3), 255, dtype=np.uint8)
+        # Left panel: gray-shaded artwork (`dk_pur < 0.50`, `mid_art > 0.22`) -> REJECTED
+        img[120:420, 50:170] = 175
+        for ry in range(140, 400, 28):
+            cv2.rectangle(img, (70, ry), (145, ry + 14), (255, 255, 255), -1)
+            cv2.rectangle(img, (82, ry + 2), (98, ry + 12), (95, 95, 95), -1)
+            cv2.rectangle(img, (110, ry + 2), (128, ry + 12), (95, 95, 95), -1)
+        # Right panel: crisp jet-black dialogue column over light gray sparkle border (`mid_art ~ 0.23`, `dk_pur > 0.85`) -> KEPT
+        img[100:390, 400:510] = 185
+        img[115:375, 420:490] = 255
+        for ry in range(130, 360, 26):
+            cv2.rectangle(img, (430, ry), (448, ry + 16), (10, 10, 10), -1)
+            cv2.rectangle(img, (458, ry), (476, ry + 16), (10, 10, 10), -1)
+        vg = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+        vc = np.zeros((h, w), dtype=np.uint8)
+        cov = np.zeros((h, w), dtype=np.uint8)
+        res = mcd._detect_uncovered_flash_and_open_text_cv2(vg, vc, cov)
+        self.assertTrue(any(b["bbox_norm"][1] > 600 for b in res), f"Crisp jet-black sparkle column missed: {res}")
+        self.assertFalse(any(b["bbox_norm"][3] < 360 for b in res), f"Shaded artwork leaked into Pass A5: {res}")
+
+
 if __name__ == "__main__":
     unittest.main()
