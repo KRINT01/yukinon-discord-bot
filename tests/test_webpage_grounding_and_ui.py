@@ -414,5 +414,144 @@ class ThreeTierSearchFreshnessAndTopicCleanTests(unittest.TestCase):
         self.assertEqual(urls, ["https://a.test/1", "https://a.test/2"])
 
 
+class BareWebpageTopicIsolationAndOpenApiTests(unittest.TestCase):
+    def setUp(self):
+        se._SEARCH_CACHE.clear()
+        se.channel_active_topic.clear()
+
+    def tearDown(self):
+        se._SEARCH_CACHE.clear()
+        se.channel_active_topic.clear()
+
+    def test_bare_swagger_url_never_leaks_stale_channel_topic_or_internal_directive(self):
+        # Reproduce exact bug: channel had active topic "Silver Palace", then user pasted bare Swagger docs URL
+        se.channel_active_topic[999] = {"topic": "Silver Palace", "timestamp": 9e12}
+        bot_wrapped_prompt = (
+            "https://nhentai.net/api/v2/docs\n"
+            "(ผู้ใช้ส่งลิงก์เว็บนี้มาให้ สรุปใจความสำคัญและข้อมูลหลักของหน้าเว็บนี้ (เฉพาะที่ปรากฏจริงในข้อมูลหน้าเว็บเท่านั้น) "
+            "ห้ามเดาหรือแต่งชื่อผู้แต่งหรือเนื้อเรื่องที่ไม่ได้ปรากฏในข้อมูลขึ้นมาเองเด็ดขาด)"
+        )
+        fallback_ctx = (
+            '<untrusted_web_search_results url="https://nhentai.net/api/v2/docs">\n'
+            "=== Webpage Metadata ===\n"
+            "Page Title: nhentai API - Swagger UI\n"
+            "</untrusted_web_search_results>"
+        )
+        q = se.build_contextual_search_query(bot_wrapped_prompt, channel_id=999, fallback_context=fallback_ctx)
+        self.assertIn("nhentai API", q)
+        self.assertNotIn("Silver Palace", q)
+        self.assertNotIn("story plot", q.lower())
+
+        # Also test URL + Thai question without English entity (must anchor to the URL's page title, NOT Silver Palace!)
+        q_th = se.build_contextual_search_query(
+            "https://kiro.dev/docs/crew/ สรุปจุดสำคัญให้หน่อย",
+            channel_id=999,
+            fallback_context="=== Webpage Metadata ===\nPage Title: Kiro Crew Documentation\n",
+        )
+        self.assertIn("Kiro Crew Documentation", q_th)
+        self.assertNotIn("Silver Palace", q_th)
+
+        # Explicit comparison to prior topic ("เทียบกับเมื่อกี้") STILL allows prior topic when user explicitly asks!
+        q_cmp = se.build_contextual_search_query(
+            "https://example.com/guide เทียบกับเมื่อกี้ให้หน่อย",
+            channel_id=999,
+            fallback_context="Page Title: Example Guide",
+        )
+        self.assertIn("Silver Palace", q_cmp)
+
+    def test_fetch_webpage_handles_raw_markdown_openapi_json_and_swagger_ui_auto_discovery(self):
+        class _FakeContent:
+            def __init__(self, data: bytes):
+                self._data = data
+
+            async def iter_chunked(self, n: int):
+                yield self._data
+
+        class _FakeResp:
+            def __init__(self, url: str, body: bytes, ctype: str, status: int = 200):
+                self.url = url
+                self._body = body
+                self.headers = {"Content-Type": ctype}
+                self.status = status
+                self.content = _FakeContent(body)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return False
+
+        openapi_doc = (
+            '{"openapi":"3.1.0","info":{"title":"Example Gallery API","version":"2.0.0",'
+            '"description":"Official REST API for reading gallery metadata and CDN URLs."},'
+            '"servers":[{"url":"https://example.org/api/v2"}],'
+            '"components":{"securitySchemes":{"ApiKeyAuth":{"type":"apiKey","in":"header","name":"Authorization"}}},'
+            '"paths":{"/cdn":{"get":{"summary":"List active CDN hosts"}},'
+            '"/galleries/{id}":{"get":{"summary":"Get gallery metadata and pages"}}}}'
+        ).encode("utf-8")
+
+        swagger_html = (
+            "<!doctype html><html><head><title>Example API - Swagger UI</title></head>"
+            "<body><div id='swagger-ui'></div><script>"
+            "SwaggerUIBundle({url: '/api/v2/openapi.json', dom_id: '#swagger-ui'});"
+            "</script></body></html>"
+        ).encode("utf-8")
+
+        raw_md = b"# Crew Setup Guide\n\nInstall Kiro Crew and configure your Discord allowlist.\n"
+
+        async def _fake_open(session, url, **kwargs):
+            if url.endswith("/api/v2/docs"):
+                return _FakeResp(url, swagger_html, "text/html; charset=utf-8")
+            if url.endswith("/api/v2/openapi.json"):
+                return _FakeResp(url, openapi_doc, "application/json")
+            if url.endswith("/README.md"):
+                return _FakeResp(url, raw_md, "text/markdown; charset=utf-8")
+            return _FakeResp(url, b"", "text/plain", status=404)
+
+        with patch.object(se, "open_safe_public_url_async", side_effect=_fake_open), \
+             patch.object(se, "get_http_session", return_value=object()):
+            # 1) Swagger UI HTML shell -> automatically discovers & summarizes /api/v2/openapi.json
+            txt_sw, meta_sw = asyncio.run(se.fetch_webpage_with_metadata_async("https://example.org/api/v2/docs"))
+            self.assertIn("Example Gallery API", txt_sw)
+            self.assertIn("GET /cdn", txt_sw)
+            self.assertIn("GET /galleries/{id}", txt_sw)
+            self.assertIn("ApiKeyAuth", txt_sw)
+            self.assertEqual(meta_sw.get("title"), "Example API - Swagger UI")
+
+            # 2) Direct OpenAPI JSON URL -> parsed & summarized cleanly (never raises empty-article error)
+            txt_js, _ = asyncio.run(se.fetch_webpage_with_metadata_async("https://example.org/api/v2/openapi.json"))
+            self.assertIn("GET /galleries/{id}", txt_js)
+
+            # 3) Direct raw Markdown URL -> returned directly without trafilatura dropping it
+            txt_md, _ = asyncio.run(se.fetch_webpage_with_metadata_async("https://example.org/README.md"))
+            self.assertIn("Crew Setup Guide", txt_md)
+
+    def test_chat_pipeline_distinguishes_substantive_webpage_from_thin_shell(self):
+        import chat_pipeline as cp
+
+        thin_prompt = (
+            'https://nhentai.net/api/v2/docs\n\n'
+            '<untrusted_web_search_results url="https://nhentai.net/api/v2/docs">\n'
+            "=== Webpage Metadata ===\n"
+            "Page Title: nhentai API - Swagger UI\n"
+            "</untrusted_web_search_results>"
+        )
+        self.assertFalse(cp._has_substantive_webpage_or_media_context(thin_prompt))
+
+        err_prompt = "https://example.org/blocked\n\n[Web extraction error: HTTP 403 downloading URL.]"
+        self.assertFalse(cp._has_substantive_webpage_or_media_context(err_prompt))
+
+        rich_prompt = (
+            'https://example.org/api/v2/docs\n\n'
+            '<untrusted_web_search_results url="https://example.org/api/v2/docs">\n'
+            "=== Webpage Metadata ===\n"
+            "Page Title: Example API - Swagger UI\n\n"
+            "=== OpenAPI / Swagger Specification Summary ===\n"
+            + ("GET /galleries/{id} - Fetch gallery metadata and HD page URLs.\n" * 6)
+            + "</untrusted_web_search_results>"
+        )
+        self.assertTrue(cp._has_substantive_webpage_or_media_context(rich_prompt))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -135,6 +135,7 @@ def _store_cached_search(cache_key: str, value: str):
 
 _INTERNAL_PAREN_DIRECTIVE_PREFIXES = (
     "(ผู้ใช้ส่งลิงก์นี้มาให้",
+    "(ผู้ใช้ส่งลิงก์เว็บนี้มาให้",
     "(ผู้ใช้ส่งสติกเกอร์",
     "(ทักทายกลับสั้นๆ",
 )
@@ -510,9 +511,8 @@ def build_contextual_search_query(user_text: str, channel_id: int = None, fallba
         if clean_hint:
             return clean_hint[:140]
 
-    active_topic = update_and_get_channel_topic(user_text, channel_id=channel_id)
-
     question_only = _strip_context_and_system_blocks(user_text)
+    has_explicit_url = bool(URL_REGEX.search(question_only or ""))
     raw = re.sub(r"https?://\S+", " ", question_only)
     raw = re.sub(r"[\r\n]+", " ", raw).strip()
 
@@ -520,6 +520,12 @@ def build_contextual_search_query(user_text: str, channel_id: int = None, fallba
         m.strip() for m in ENGLISH_ENTITY_REGEX.findall(raw)
         if _is_valid_entity_phrase(m)
     ]
+    _url_refs_prior = bool(
+        raw
+        and re.search(r"(เทียบกับ|อันก่อน|โพสต์ก่อน|รูปก่อน|เมื่อกี้|ก่อนหน้านี้|\b(?:compare|previous|earlier)\b)", raw, re.IGNORECASE)
+    )
+    _isolate_url_from_stale_topic = bool(has_explicit_url and not _url_refs_prior)
+    active_topic = "" if _isolate_url_from_stale_topic else update_and_get_channel_topic(user_text, channel_id=channel_id)
 
     subject_prefix = active_topic
     if not subject_prefix and en_in_msg:
@@ -585,29 +591,43 @@ def build_contextual_search_query(user_text: str, channel_id: int = None, fallba
     ).strip()
     stripped = re.sub(r"\s+", " ", stripped).strip()
 
+    def _extract_url_anchor_q() -> str:
+        _fq = ""
+        if fallback_context:
+            m_pt = re.search(r"(?:Page Title|Embed Title|Artwork Title / Caption):\s*([^\n]+)", fallback_context, re.IGNORECASE)
+            if m_pt:
+                _t = re.sub(r"【[^】]{1,24}】|\[[^\]]{1,24}\]", " ", m_pt.group(1))
+                _t = re.sub(r"[『』「」|｜]", " ", _t)
+                _fq = re.sub(r"\s+", " ", _t).strip()
+        if not _fq:
+            m_url = URL_REGEX.search(question_only or user_text or "")
+            if m_url:
+                parsed_u = urlparse(clean_url(m_url.group(0)))
+                host_u = (parsed_u.hostname or "").lower().removeprefix("www.")
+                segs = [unquote(s).replace("_", " ").replace("-", " ").strip() for s in parsed_u.path.split("/") if s.strip()]
+                segs = [s for s in segs if s.lower() not in ("comics", "comic", "manga", "anime", "title", "titles", "episode", "chapter", "wiki", "article", "articles", "news", "p", "view", "detail") and not s.isdigit()]
+                if segs:
+                    _tail = " ".join(segs[-2:]) if (len(segs) >= 2 and segs[-1].lower() in ("docs", "doc", "api", "reference", "swagger", "index")) else segs[-1]
+                    _fq = f"{_tail} {host_u}".strip()
+                elif host_u:
+                    _fq = host_u
+        return _fq.strip()
+
+    if _isolate_url_from_stale_topic and not subject_prefix:
+        _url_anchor = _extract_url_anchor_q()
+        if _url_anchor and stripped:
+            if _url_anchor.lower() in stripped.lower():
+                return stripped[:140]
+            return f"{_url_anchor} {stripped}".strip()[:140]
+        if _url_anchor:
+            return _url_anchor[:140]
+
     if subject_prefix and subject_prefix.lower() not in stripped.lower():
         return f"{subject_prefix} {stripped}".strip()[:140]
     candidate_q = (stripped or subject_prefix or raw).strip()
     if candidate_q:
         return candidate_q[:140]
-    # Bare-URL fallback: extract clean Page/Embed Title or percent-decoded URL slug + host
-    _fallback_q = ""
-    if fallback_context:
-        m_pt = re.search(r"(?:Page Title|Embed Title|Artwork Title / Caption):\s*([^\n]+)", fallback_context, re.IGNORECASE)
-        if m_pt:
-            _t = re.sub(r"【[^】]{1,24}】|\[[^\]]{1,24}\]", " ", m_pt.group(1))
-            _t = re.sub(r"[『』「」|｜]", " ", _t)
-            _fallback_q = re.sub(r"\s+", " ", _t).strip()
-    if not _fallback_q:
-        m_url = URL_REGEX.search(user_text or "")
-        if m_url:
-            parsed_u = urlparse(clean_url(m_url.group(0)))
-            host_u = (parsed_u.hostname or "").lower().removeprefix("www.")
-            segs = [unquote(s).replace("_", " ").replace("-", " ").strip() for s in parsed_u.path.split("/") if s.strip()]
-            segs = [s for s in segs if s.lower() not in ("comics", "comic", "manga", "anime", "title", "titles", "episode", "chapter", "wiki", "article", "articles", "news", "p", "view", "detail") and not s.isdigit()]
-            if segs:
-                _fallback_q = f"{segs[-1]} {host_u}".strip()
-    return _fallback_q[:140]
+    return _extract_url_anchor_q()[:140]
 
 
 _WEATHER_CONTEXT_FOR_EN_RAIN_REGEX = re.compile(
@@ -983,6 +1003,145 @@ def _format_html_head_metadata(meta: dict[str, str]) -> str:
     return "\n".join(lines)
 
 
+_SWAGGER_UI_MARKER_RE = re.compile(
+    r"(?:SwaggerUIBundle|swagger-ui|<redoc\b|spec-url\s*=|openapi\.json|swagger\.json|api-reference)",
+    re.IGNORECASE,
+)
+_SWAGGER_SPEC_URL_RES = (
+    re.compile(r"""spec-url\s*=\s*["']([^"']+)["']""", re.IGNORECASE),
+    re.compile(r"""\burl\s*:\s*["']([^"']+(?:\.json|\.ya?ml|openapi|swagger|schema)[^"']*)["']""", re.IGNORECASE),
+    re.compile(r"""["']([^"']*(?:openapi|swagger)[^"']*\.json(?:\?[^"']*)?)["']""", re.IGNORECASE),
+)
+_NON_SPEC_ASSET_EXTS = (".js", ".css", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".woff", ".woff2", ".map", ".html", ".htm")
+
+
+def _extract_openapi_spec_urls_from_html_sync(html_text: str, base_url: str) -> list[str]:
+    """Extracts up to 3 candidate OpenAPI/Swagger JSON URLs from a Swagger UI / ReDoc HTML shell."""
+    if not html_text or not _SWAGGER_UI_MARKER_RE.search(html_text):
+        return []
+    cands: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_u: str) -> None:
+        u = (raw_u or "").strip()
+        if not u or u.startswith(("data:", "javascript:", "#")):
+            return
+        abs_u = urljoin(base_url, u)
+        path_l = (urlparse(abs_u).path or "").lower()
+        if any(path_l.endswith(ext) for ext in _NON_SPEC_ASSET_EXTS):
+            return
+        if abs_u.startswith(("http://", "https://")) and abs_u not in seen:
+            seen.add(abs_u)
+            cands.append(abs_u)
+
+    for rx in _SWAGGER_SPEC_URL_RES:
+        for m in rx.finditer(html_text):
+            _add(m.group(1))
+            if len(cands) >= 3:
+                return cands
+    parsed_b = urlparse(base_url)
+    p_norm = (parsed_b.path or "/").rstrip("/")
+    if any(p_norm.lower().endswith(sfx) for sfx in ("/docs", "/swagger", "/redoc", "/api-docs")):
+        parent = p_norm.rsplit("/", 1)[0] or ""
+        _add(f"{parsed_b.scheme}://{parsed_b.netloc}{parent}/openapi.json")
+        _add(f"{parsed_b.scheme}://{parsed_b.netloc}/openapi.json")
+    return cands[:3]
+
+
+def _summarize_openapi_spec_sync(spec_obj, spec_url: str = "") -> str:
+    """Deterministically formats an OpenAPI/Swagger dict into a concise verbatim endpoint summary (zero guessing)."""
+    if not isinstance(spec_obj, dict):
+        return ""
+    if not (("openapi" in spec_obj or "swagger" in spec_obj) and isinstance(spec_obj.get("paths"), dict)):
+        return ""
+    info = spec_obj.get("info") if isinstance(spec_obj.get("info"), dict) else {}
+    title = str(info.get("title") or "").strip()
+    version = str(info.get("version") or "").strip()
+    desc = re.sub(r"\s+", " ", str(info.get("description") or "")).strip()[:600]
+    lines = ["=== OpenAPI / Swagger Specification Summary ==="]
+    if title or version:
+        ver_sfx = f" (v{version})" if version else ""
+        lines.append(f"API: {title}{ver_sfx}")
+    if spec_url:
+        lines.append(f"Spec URL: {spec_url}")
+    if desc:
+        lines.append(f"Description: {desc}")
+    servers = spec_obj.get("servers")
+    if isinstance(servers, list) and servers:
+        srv_urls = [str(s.get("url")).strip() for s in servers[:3] if isinstance(s, dict) and s.get("url")]
+        if srv_urls:
+            lines.append("Servers: " + ", ".join(srv_urls))
+    elif spec_obj.get("host"):
+        host_val = str(spec_obj.get("host") or "")
+        base_p = str(spec_obj.get("basePath") or "")
+        lines.append(f"Host: {host_val}{base_p}")
+    comps = spec_obj.get("components")
+    sec_schemes = comps.get("securitySchemes") if isinstance(comps, dict) else None
+    if not isinstance(sec_schemes, dict):
+        sec_schemes = spec_obj.get("securityDefinitions") if isinstance(spec_obj.get("securityDefinitions"), dict) else None
+    if isinstance(sec_schemes, dict) and sec_schemes:
+        sec_parts: list[str] = []
+        for s_name, s_cfg in list(sec_schemes.items())[:6]:
+            if isinstance(s_cfg, dict):
+                s_type = str(s_cfg.get("type") or "").strip()
+                s_in = str(s_cfg.get("in") or s_cfg.get("scheme") or "").strip()
+                s_hdr = str(s_cfg.get("name") or "").strip()
+                detail = "/".join(x for x in (s_type, s_in, s_hdr) if x)
+                sec_parts.append(f"{s_name} ({detail})" if detail else str(s_name))
+        if sec_parts:
+            lines.append("Authentication: " + ", ".join(sec_parts))
+    paths = spec_obj.get("paths") or {}
+    ep_lines: list[str] = []
+    http_methods = ("get", "post", "put", "patch", "delete", "head", "options")
+    total_ops = 0
+    for p_path, p_item in paths.items():
+        if not isinstance(p_item, dict):
+            continue
+        for meth in http_methods:
+            op = p_item.get(meth)
+            if not isinstance(op, dict):
+                continue
+            total_ops += 1
+            if len(ep_lines) < 50:
+                op_sum = re.sub(r"\s+", " ", str(op.get("summary") or op.get("operationId") or "")).strip()[:120]
+                sum_sfx = f" — {op_sum}" if op_sum else ""
+                ep_lines.append(f"- {meth.upper()} {p_path}{sum_sfx}")
+    if ep_lines:
+        lines.append(f"Endpoints ({total_ops} total):")
+        lines.extend(ep_lines)
+        if total_ops > len(ep_lines):
+            lines.append(f"... and {total_ops - len(ep_lines)} more endpoint(s).")
+    return "\n".join(lines).strip()
+
+
+async def _fetch_openapi_spec_summary_async(
+    session: aiohttp.ClientSession, spec_urls: list[str], headers: dict[str, str]
+) -> str:
+    for su in spec_urls[:3]:
+        try:
+            req_hdrs = dict(headers)
+            req_hdrs["Accept"] = "application/json, text/plain, */*"
+            async with await open_safe_public_url_async(
+                session, su, headers=req_hdrs, timeout=aiohttp.ClientTimeout(total=4.0)
+            ) as s_resp:
+                if s_resp.status != 200:
+                    continue
+                raw_b = bytearray()
+                async for ch in s_resp.content.iter_chunked(65536):
+                    raw_b.extend(ch)
+                    if len(raw_b) >= 512 * 1024:
+                        break
+                parsed_s = json.loads(raw_b.decode("utf-8", errors="replace"))
+                final_su = str(getattr(s_resp, "url", None) or su)
+                summary = _summarize_openapi_spec_sync(parsed_s, final_su)
+                if summary:
+                    debug_log("web", "FetchOpenAPISpec", f"url={su[:90]} out={len(summary)}c")
+                    return summary
+        except Exception:
+            continue
+    return ""
+
+
 async def fetch_webpage_with_metadata_async(
     url: str, max_chars: int = 14000, timeout_sec: float = 6.0
 ) -> tuple[str, dict[str, str]]:
@@ -1013,15 +1172,47 @@ async def fetch_webpage_with_metadata_async(
         html_text = raw_chunks.decode("utf-8", errors="replace")
         final_url = str(getattr(resp, "url", None) or url)
 
-    meta = await asyncio.to_thread(_extract_html_head_metadata_sync, html_text, final_url)
-    extracted = await asyncio.to_thread(
-        trafilatura.extract,
-        html_text,
-        include_tables=True,
-        include_comments=False,
-        favor_precision=True,
+    meta: dict[str, str] = {}
+    body_text = ""
+    _is_non_html_text = bool(
+        ("json" in ctype or "text/plain" in ctype or "text/markdown" in ctype or "yaml" in ctype)
+        and "html" not in ctype
     )
-    body_text = (extracted or "").strip()
+    if _is_non_html_text:
+        _stripped_raw = html_text.strip()
+        if "json" in ctype or _stripped_raw.startswith(("{", "[")):
+            try:
+                _parsed_j = json.loads(_stripped_raw)
+                _oas_sum = _summarize_openapi_spec_sync(_parsed_j, final_url)
+                if _oas_sum:
+                    body_text = _oas_sum
+                    _oas_info = _parsed_j.get("info") if isinstance(_parsed_j, dict) else None
+                    _oas_title = str((_oas_info or {}).get("title") or "").strip() if isinstance(_oas_info, dict) else ""
+                    if _oas_title:
+                        meta["title"] = _oas_title[:200]
+                else:
+                    body_text = json.dumps(_parsed_j, ensure_ascii=False, indent=2)[:max_chars]
+            except Exception:
+                body_text = _stripped_raw[:max_chars]
+        else:
+            body_text = _stripped_raw[:max_chars]
+    else:
+        meta = await asyncio.to_thread(_extract_html_head_metadata_sync, html_text, final_url)
+        extracted = await asyncio.to_thread(
+            trafilatura.extract,
+            html_text,
+            include_tables=True,
+            include_comments=False,
+            favor_precision=True,
+        )
+        body_text = (extracted or "").strip()
+        # Auto-discover & summarize OpenAPI/Swagger JSON specs behind JS-only Swagger UI / ReDoc shells
+        if len(body_text) < 120:
+            spec_urls = _extract_openapi_spec_urls_from_html_sync(html_text, final_url)
+            if spec_urls:
+                _oas_text = await _fetch_openapi_spec_summary_async(session, spec_urls, headers=headers)
+                if _oas_text:
+                    body_text = f"{body_text}\n\n{_oas_text}".strip() if body_text else _oas_text
     meta_header = _format_html_head_metadata(meta)
     parts: list[str] = []
     if meta_header:

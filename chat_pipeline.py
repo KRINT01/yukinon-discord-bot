@@ -305,6 +305,28 @@ async def _extract_and_save_durable_fact_bg(
 # ==============================================================================
 # UNIFIED MULTI-CLOUD CHAT & NATIVE FUNCTION-CALLING ENGINE
 # ==============================================================================
+def _has_substantive_webpage_or_media_context(prompt_text: str) -> bool:
+    """Returns True when `prompt_text` contains real scraped article/API body, attached docs, or OCR/social media (NOT just a thin title-only JS shell or fetch error)."""
+    if not prompt_text:
+        return False
+    if re.search(
+        r"=== (?:Embedded (?:X \(Twitter\)|Pixiv|Bluesky)|YouTube Video Information|Attached (?:PDF|Scanned PDF|Word|Excel)|Image (?:#\d+ )?Inspection|Unified Multi-Image|Vision Analysis & OCR)",
+        prompt_text,
+    ):
+        return True
+    for m in re.finditer(r'<untrusted_web_search_results\s+url="[^"]+">([\s\S]*?)</untrusted_web_search_results>', prompt_text):
+        inner = m.group(1) or ""
+        inner_no_hdr = re.sub(
+            r"===\s*Webpage Metadata\s*===\s*(?:(?:Page Title|Site|Author / Artist|Genre / Tags):[^\n]*\n?)*",
+            "",
+            inner,
+            flags=re.IGNORECASE,
+        ).strip()
+        if len(inner_no_hdr) >= 220:
+            return True
+    return False
+
+
 async def query_ai_chat(
     prompt: str,
     system_prompt: str,
@@ -394,7 +416,14 @@ async def query_ai_chat(
     # Strip internal bot prompt directives & URLs before regex intent checks so bare X/Pixiv links
     # (whose auto-directive contains words like `ตัวละคร`) never falsely trigger web search or native tools!
     clean_user_intent_text = URL_REGEX.sub(" ", _strip_context_and_system_blocks(raw_user_query)).strip()
-    is_bare_scraped_media = bool(has_fresh_attachment and not clean_user_intent_text)
+    has_substantive_scraped_ctx = _has_substantive_webpage_or_media_context(prompt)
+    is_bare_scraped_media = bool(has_fresh_attachment and not clean_user_intent_text and has_substantive_scraped_ctx)
+    is_thin_or_failed_bare_url = bool(
+        has_fresh_attachment
+        and not clean_user_intent_text
+        and not has_substantive_scraped_ctx
+        and URL_REGEX.search(raw_user_query or "")
+    )
 
     is_user_correction = bool(
         (clean_user_intent_text and USER_CORRECTION_PATTERN.search(clean_user_intent_text))
@@ -433,7 +462,16 @@ async def query_ai_chat(
         and re.search(r"=== Embedded (?:X \(Twitter\)|Pixiv|Bluesky)", prompt)
         and not references_prior
     )
-    isolate_context = bool(plan.get("isolate_context") or is_fresh_social_embed)
+    is_fresh_webpage_link = bool(
+        has_fresh_attachment
+        and (
+            "<untrusted_web_search_results url=" in prompt
+            or "[Web extraction error:" in prompt
+            or "=== Discord Link Embed Metadata" in prompt
+        )
+        and not references_prior
+    )
+    isolate_context = bool(plan.get("isolate_context") or is_fresh_social_embed or is_fresh_webpage_link)
     active_topic = "" if isolate_context else update_and_get_channel_topic(raw_user_query, channel_id=channel_id)
     live_clock_str = get_current_thai_datetime_str()
 
@@ -684,6 +722,8 @@ async def query_ai_chat(
         should_run_web_search = bool(dec_needs_search is True and dec_search_conf >= 0.85)
     elif is_bare_scraped_media and not is_user_correction:
         should_run_web_search = bool(dec_needs_search is True and dec_search_conf >= 0.75)
+    elif is_thin_or_failed_bare_url and not is_user_correction:
+        should_run_web_search = not (dec_needs_search is False and dec_search_conf >= 0.75)
     elif dec_needs_search is not None and dec_search_conf >= 0.65:
         should_run_web_search = bool(dec_needs_search or is_user_correction)
     else:
@@ -714,6 +754,19 @@ async def query_ai_chat(
             if search_block:
                 working_prompt = f"{working_prompt}\n\n{search_block}"
                 did_search = True
+    if is_thin_or_failed_bare_url:
+        if did_search:
+            working_prompt = (
+                f"{working_prompt}\n\n"
+                "[ข้อจำกัดความถูกต้องของลิงก์: หน้าเว็บนี้ดึงเนื้อหาหลักโดยตรงได้ไม่ครบ (อาจเป็นหน้าเว็บ JavaScript หรือติดการป้องกัน) "
+                "ให้ใช้เฉพาะข้อมูลจากผลการค้นหาที่ตรงกับโดเมน/ชื่อหน้าของลิงก์นี้จริงๆ เท่านั้น หากผลการค้นหาไม่ตรงกับลิงก์ให้บอกตามตรงว่าดึงรายละเอียดไม่ได้ ห้ามเดาหรือแต่งข้อมูลเองเด็ดขาด]"
+            )
+        else:
+            working_prompt = (
+                f"{working_prompt}\n\n"
+                "[ข้อจำกัดความถูกต้องของลิงก์: ระบบดึงเนื้อหาหลักของหน้าเว็บนี้ไม่ได้ (มีเพียงชื่อหน้า/ลิงก์หรือเกิดข้อผิดพลาด) "
+                "ให้แจ้งเฉพาะชื่อหน้า/ข้อมูลที่ปรากฏจริงและบอกตามตรงว่าไม่สามารถดึงรายละเอียดภายในหน้านี้ได้ ห้ามเดารายละเอียด Endpoint พารามิเตอร์ ชื่อผู้แต่ง หรือเนื้อเรื่องขึ้นมาเองเด็ดขาด]"
+            )
 
     if is_user_correction and not is_image_recheck and not is_artifact_recheck:
         arbitrator_verdict_note = ""

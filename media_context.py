@@ -3497,6 +3497,7 @@ async def extract_all_context(
                 embed_meta_sections
                 and has_embed_imgs
                 and any("Author / Artist:" in s for s in embed_meta_sections)
+                and (any(s.startswith("=== Embedded ") for s in embed_meta_sections) or any(len(s) >= 600 for s in embed_meta_sections))
                 and not any(s.rstrip().endswith(("...", "…")) for s in embed_meta_sections)
             )
             if embed_already_complete:
