@@ -368,6 +368,8 @@ class ToolExecutionContext:
     # Accumulated side effects & telemetry
     did_search: bool = False
     did_weather: bool = False
+    search_found: bool = False
+    search_no_results: bool = False
     generated_images: list[str] = field(default_factory=list)
     reactions: list[str] = field(default_factory=list)
     ot_reply_text: str = ""
@@ -465,6 +467,10 @@ async def execute_tool_call(
             res = await run_safe_web_search_async(query, max_results=max_res)
             if res:
                 ctx.did_search = True
+            if res and 'status="no_results"' not in res:
+                ctx.search_found = True
+            else:
+                ctx.search_no_results = True
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> web_search('{query[:45]}') ({time.monotonic() - t0:.2f}s)")
             if not res:

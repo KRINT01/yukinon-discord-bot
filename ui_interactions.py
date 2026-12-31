@@ -88,7 +88,7 @@ _FAILURE_OR_REFUSAL_REPLY_REGEX = re.compile(
 )
 
 _SUBJECT_NOT_FOUND_REGEX = re.compile(
-    r"(ไม่พบเกม|ไม่เจอเกม|หาเกม\S{0,30}ไม่เจอ|ไม่เจอข้อมูล|หาข้อมูล\S{0,30}ไม่(?:เจอ|พบ)|ไม่ใช่เกมที่|"
+    r"(ไม่พบเกม|ไม่เจอเกม|หาเกม\S{0,30}ไม่เจอ|ไม่เจอข้อมูล|หาข้อมูล\S{0,30}ไม่(?:เจอ|พบ)|หาไม่(?:เจอ|พบ)ว่ามี|ไม่ใช่เกมที่|"
     r"ไม่มีเกม(?:ชื่อ|ที่ชื่อ)|จำชื่อ\S{0,20}สลับ|couldn't find|could not find|can't find|cannot find|no such game)",
     re.IGNORECASE,
 )
@@ -474,6 +474,8 @@ def should_attach_interactive_view(
         return False
 
     valid_ctx = has_valid_extracted_context(extracted_ctx)
+    if not valid_ctx and not use_coder and (decision_plan or {}).get("search_no_results"):
+        return False
     # Nothing to follow up on when the reply says the subject could not be found
     # A bare "ไม่พบ" counts only near the opening, where it describes the subject itself
     if not valid_ctx and not use_coder and (
