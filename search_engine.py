@@ -1946,40 +1946,11 @@ _RELEVANCE_GENERIC_WORDS = frozenset(STOPWORD_ENTITIES) | _TOPIC_ONLY_MODIFIER_W
 ).split())
 
 
-# One or two pages that skip a name prove little
-_MIN_PAGES_TO_JUDGE_NAME = 3
-
-
-def _distinctive_latin_words(query: str) -> set[str]:
-    return {w for w in re.findall(r"[a-z][a-z0-9]{2,}", query.lower()) if w not in _RELEVANCE_GENERIC_WORDS}
-
-
-def _is_unmentioned_name(query: str, hits: list[dict]) -> bool:
-    """True when the query hangs on one capitalized name and no real page mentions it at all."""
-    terms = _distinctive_latin_words(query)
-    # Japanese pages may spell a name only in kana, so those queries are left alone
-    if len(terms) != 1 or re.search(r"[\u3040-\u30FF]", query):
-        return False
-    name = terms.pop()
-    written = re.search(re.escape(name), query, re.IGNORECASE)
-    # Lowercase words (ramen) are ordinary words that Thai pages translate, not names
-    if not written or not any(c.isupper() for c in written.group(0)):
-        return False
-    # Written-by-model summaries echo the query back, so they prove nothing
-    pages = [
-        h for h in hits
-        if not h.get("is_tavily_answer") and h.get("title") != "[Google Search Grounded Summary]"
-    ]
-    return len(pages) >= _MIN_PAGES_TO_JUDGE_NAME and not any(
-        name in "".join(str(h.get(k) or "") for k in ("title", "body", "href", "url")).lower().replace(" ", "") for h in pages
-    )
-
-
 def _is_relevant_hit(query: str, item: dict) -> bool:
     """For a multi-word name, a hit must mention most of its distinctive Latin words (both, when there are two)."""
-    terms = _distinctive_latin_words(query)
+    terms = {w for w in re.findall(r"[a-z][a-z0-9]{2,}", query.lower()) if w not in _RELEVANCE_GENERIC_WORDS}
     if len(terms) < 2:
-        return True  # shortcut: one-word names are only checked across all hits (`_is_unmentioned_name`)
+        return True  # shortcut: one-word and Thai/Japanese-only queries are not checked; needs a word tokenizer
     hay = " ".join(str(item.get(k) or "") for k in ("title", "body", "href", "url")).lower()
     needed = 2 if len(terms) == 2 else (len(terms) * 3 + 4) // 5
     return sum(t in hay for t in terms) >= needed
@@ -2128,7 +2099,7 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
             if isinstance(batch, list):
                 hits.extend(batch)
 
-    if not hits or _is_unmentioned_name(clean_q, hits):
+    if not hits:
         return _no_results_block(clean_q, current_date_iso)
 
     # Separate Tavily's synthesized answer so it never displaces a real URL slot in SearchFilter
