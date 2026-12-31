@@ -14,6 +14,13 @@ class ForeignWeather(unittest.TestCase):
         for q in ("พรุ่งนี้ฝนจะตกไหม", "วันนี้อากาศดีจัง"):
             self.assertEqual(se._find_unsupported_weather_place(q), "", q)
 
+    def test_country_words_in_ordinary_chat_are_not_a_place(self):
+        for q in ("วันนี้ฝนตกไหม อยากกินอเมริกาโน่", "พรุ่งนี้ฝนตกไหม มีสอบอังกฤษ", "อากาศร้อนจัง ขออเมริกาโน่สักแก้ว",
+                  "วันนี้อากาศดีไหม จะพาหมาเยอรมันไปเดิน", "ฝนตกไหม จะไปกินอาหารอินเดีย",
+                  "อากาศวันนี้เป็นไง จะทำสลัดรัสเซีย", "ฝนจะตกไหม ดูบอลสเปนคืนนี้", "ดูบอลสเปน ฝนจะตกไหม",
+                  "ฝนตก อเมริกาโน่สักแก้วดีไหม"):
+            self.assertEqual(se._find_unsupported_weather_place(q), "", q)
+
 
 if __name__ == "__main__":
     unittest.main()

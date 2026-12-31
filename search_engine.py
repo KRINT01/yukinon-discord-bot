@@ -811,10 +811,19 @@ _WEATHER_TH_NOT_A_NAME_RE = re.compile(
 _WEATHER_TH_FOREIGN_PLACE_RE = re.compile(
     r"โตเกียว|โอซาก้า|โอซากา|เกียวโต|ฮอกไกโด|ซัปโปโร|ญี่ปุ่น|เกาหลี|โซล(?!า)|ปูซาน|ปักกิ่ง|เซี่ยงไฮ้|ฮ่องกง|ไต้หวัน|ไทเป|"
     r"สิงคโปร์|ฮานอย|โฮจิมินห์|เวียดนาม|เวียงจันทน์|พนมเปญ|ย่างกุ้ง|กัวลาลัมเปอร์|มาเลเซีย|จาการ์ตา|บาหลี|มะนิลา|ลอนดอน|ปารีส|"
-    r"เบอร์ลิน|มอสโก|นิวยอร์ก|นิวยอร์ค|ลอสแอนเจลิส|ซานฟรานซิสโก|ซิดนีย์|เมลเบิร์น|ดูไบ|"
-    r"สเปน|อิตาลี|แคนาดา|บราซิล|เม็กซิโก|อาร์เจนตินา|สวิตเซอร์แลนด์|เนเธอร์แลนด์|โปรตุเกส|กรีซ|ตุรกี|อียิปต์|"
+    r"เบอร์ลิน|มอสโก|นิวยอร์ก|นิวยอร์ค|ลอสแอนเจลิส|ซานฟรานซิสโก|ซิดนีย์|เมลเบิร์น|ดูไบ"
+)
+# These names are common inside ordinary words (อเมริกาโน่, สอบอังกฤษ, อาหารอินเดีย), so they count only
+# when written against the weather word
+_WEATHER_TH_COUNTRY = (
+    r"(สเปน|อิตาลี|แคนาดา|บราซิล|เม็กซิโก|อาร์เจนตินา|สวิตเซอร์แลนด์|เนเธอร์แลนด์|โปรตุเกส|กรีซ|ตุรกี|อียิปต์|"
     r"นิวซีแลนด์|ไอซ์แลนด์|นอร์เวย์|สวีเดน|ฟินแลนด์|เดนมาร์ก|ออสเตรีย|เบลเยียม|มาดริด|"
-    r"ออสเตรเลีย|เยอรมนี|เยอรมัน|ฝรั่งเศส|อังกฤษ|อเมริกา|อินเดีย|รัสเซีย"
+    r"ออสเตรเลีย|เยอรมนี|เยอรมัน|ฝรั่งเศส|อังกฤษ|อเมริกา(?!โน)|อินเดีย|รัสเซีย)"
+)
+_WEATHER_TH_WORD = r"(?:อากาศ|ฝนจะตก|ฝนตก|อุณหภูมิ)"
+_WEATHER_TH_COUNTRY_RE = re.compile(
+    rf"{_WEATHER_TH_WORD}\s*(?:ของ|ประเทศ|เมือง)?{_WEATHER_TH_COUNTRY}"
+    rf"|(?:^|ประเทศ|พรุ่งนี้|วันนี้|คืนนี้|ตอนนี้){_WEATHER_TH_COUNTRY}{_WEATHER_TH_WORD}"
 )
 _WEATHER_DEFAULT_PLACE_NOTE = (
     "(ข้อความนี้ไม่ได้ระบุเมืองที่รองรับ จึงเป็นข้อมูลของพื้นที่เริ่มต้นเท่านั้น "
@@ -856,6 +865,9 @@ def _find_unsupported_weather_place(text: str) -> str:
     m = _WEATHER_TH_FOREIGN_PLACE_RE.search(q)
     if m:
         return m.group(0)
+    m = _WEATHER_TH_COUNTRY_RE.search(q)
+    if m:
+        return m.group(1) or m.group(2)
     # "Tokyo weather today" / "weather Tokyo": the name sits next to the word with no preposition
     for pattern in (_WEATHER_EN_NAME_FIRST_RE, _WEATHER_EN_NAME_LAST_RE):
         m = pattern.fullmatch(q)
