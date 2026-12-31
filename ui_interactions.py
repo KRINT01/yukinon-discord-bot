@@ -480,6 +480,8 @@ def should_attach_interactive_view(
     # A bare "ไม่พบ" counts only near the opening, where it describes the subject itself
     if not valid_ctx and not use_coder and (
         _SUBJECT_NOT_FOUND_REGEX.search(answer[:1200]) or re.search(r"ไม่พบ(?!ปัญหา|ข้อผิดพลาด)", answer[:300])
+        # Only a short reply that opens this way is a miss; a long one has other content
+        or (len(answer) < 600 and re.search(r"ผลการค้นหา\S{0,20}ไม่ปรากฏข้อมูล", answer[:120]))
     ):
         return False
     if extracted_ctx and extracted_ctx.strip() and not valid_ctx and not did_search:
