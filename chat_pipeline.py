@@ -85,7 +85,7 @@ _EXPLICIT_JP_REQ_REGEX = EXPLICIT_JAPANESE_REQUEST_REGEX  # shared lexicon patte
 _REPLY_IN_JAPANESE_REGEX = re.compile(
     r"(?:ตอบ|เขียน|พูด|คุย)(?:เป็น|ด้วย)?(?:ภาษา)?ญี่ปุ่น(?!นี้|นั้น)"
     r"|(?:ตอบ|เขียน|พูด|คุย|พิมพ์|บอกรัก)(?!ถึง)[^\n]{0,20}?(?:เป็น|ด้วย)ภาษาญี่ปุ่น"
-    r"|แปล[^\n]{0,40}?เป็น(?:ภาษา)?ญี่ปุ่น|แปลญี่ปุ่น|(?:ขอ|เอา)(?:เป็น)?ภาษาญี่ปุ่น|日本語で|"
+    r"|แปล[^\n]{0,40}?เป็น(?:ภาษา)?ญี่ปุ่น|แปลญี่ปุ่น(?!\s*(?:อันนี้|อันนั้น|ประโยคนี้|ข้อความนี้|นี้|นั้น|เป็นไทย|ให้เป็นไทย))|(?:ขอ|เอา)(?:เป็น)?ภาษาญี่ปุ่น|日本語で|"
     r"\b(?:in|into|to)\s+japanese\b|\bjapanese\s+(?:version|translation|reply)\b",
     re.IGNORECASE,
 )
@@ -125,9 +125,10 @@ def _infer_target_output_language(raw_query: str, plan: dict) -> str:
     if not q:
         return "th"
     has_th = bool(THAI_CHAR_REGEX.search(q))
-    if _REPLY_IN_JAPANESE_REGEX.search(q):
-        return "ja"
     has_kana = bool(re.search(r"[\u3040-\u30FF]", q))
+    # 'แปลญี่ปุ่น' next to Japanese text means translate FROM Japanese
+    if _REPLY_IN_JAPANESE_REGEX.search(q.replace("แปลญี่ปุ่น", " ") if has_kana else q):
+        return "ja"
     if has_kana and not has_th:
         return "ja"
     if has_th:
