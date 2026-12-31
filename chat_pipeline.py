@@ -85,10 +85,27 @@ _EXPLICIT_JP_REQ_REGEX = EXPLICIT_JAPANESE_REQUEST_REGEX  # shared lexicon patte
 _REPLY_IN_JAPANESE_REGEX = re.compile(
     r"(?:ตอบ|เขียน|พูด|คุย)(?:เป็น|ด้วย)?(?:ภาษา)?ญี่ปุ่น(?!นี้|นั้น)"
     r"|(?:ตอบ|เขียน|พูด|คุย|พิมพ์|บอกรัก)(?!ถึง)[^\n]{0,20}?(?:เป็น|ด้วย)ภาษาญี่ปุ่น"
-    r"|แปล[^\n]{0,40}?เป็น(?:ภาษา)?ญี่ปุ่น|แปลญี่ปุ่น(?!\s*(?:อันนี้|อันนั้น|ประโยคนี้|ข้อความนี้|นี้|นั้น|เป็นไทย|ให้เป็นไทย))|(?:ขอ|เอา)(?:เป็น)?ภาษาญี่ปุ่น|日本語で|"
+    r"|แปล[^\n]{0,40}?เป็น(?:ภาษา)?ญี่ปุ่น|แปลญี่ปุ่น|(?:ขอ|เอา)(?:เป็น)?ภาษาญี่ปุ่น|日本語で|"
     r"\b(?:in|into|to)\s+japanese\b|\bjapanese\s+(?:version|translation|reply)\b",
     re.IGNORECASE,
 )
+# Words around 'แปลญี่ปุ่น' that are part of the request, not the text to translate
+_TRANSLATE_REQUEST_FILLER_REGEX = re.compile(
+    r"แปลญี่ปุ่น|อันนี้|อันนั้น|ประโยคนี้|ข้อความนี้|นี้|นั้น|ให้|หน่อย|ด้วย|ได้ไหม|ได้มั้ย|คะ|ครับ|ค่ะ|นะ|ช่วย|ยูกิโนะ|พี่|ที"
+)
+
+
+def _translates_from_japanese(q: str, has_kana: bool) -> bool:
+    """'แปลญี่ปุ่น' means INTO Japanese unless the text to translate is Japanese."""
+    if "แปลญี่ปุ่น" not in q:
+        return False
+    if "แปลญี่ปุ่นเป็นไทย" in q or "แปลญี่ปุ่นให้เป็นไทย" in q:
+        return True
+    if THAI_CHAR_REGEX.search(_TRANSLATE_REQUEST_FILLER_REGEX.sub("", q)):
+        return False
+    return has_kana or any(w in q for w in ("อันนี้", "อันนั้น", "นี้", "นั้น"))
+
+
 # The speaker talking about their own day or mood
 _SELF_CHATTER_REGEX = re.compile(
     r"เหนื่อย|ง่วง|เบื่อ|ขี้เกียจ|หิว|เครียด|เศร้า|ดีใจ|สนุก|ฉัน|ผม|เรา|หนู|555|"
@@ -126,8 +143,7 @@ def _infer_target_output_language(raw_query: str, plan: dict) -> str:
         return "th"
     has_th = bool(THAI_CHAR_REGEX.search(q))
     has_kana = bool(re.search(r"[\u3040-\u30FF]", q))
-    # 'แปลญี่ปุ่น' next to Japanese text means translate FROM Japanese
-    if _REPLY_IN_JAPANESE_REGEX.search(q.replace("แปลญี่ปุ่น", " ") if has_kana else q):
+    if _REPLY_IN_JAPANESE_REGEX.search(q.replace("แปลญี่ปุ่น", " ") if _translates_from_japanese(q, has_kana) else q):
         return "ja"
     if has_kana and not has_th:
         return "ja"
