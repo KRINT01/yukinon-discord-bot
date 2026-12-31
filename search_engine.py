@@ -823,7 +823,7 @@ _WEATHER_TH_COUNTRY = (
 _WEATHER_TH_WORD = r"(?:อากาศ|ฝนจะตก|ฝนตก|อุณหภูมิ)"
 _WEATHER_TH_COUNTRY_RE = re.compile(
     rf"{_WEATHER_TH_WORD}\s*(?:ของ|ประเทศ|เมือง)?{_WEATHER_TH_COUNTRY}"
-    rf"|(?:^|ประเทศ|พรุ่งนี้|วันนี้|คืนนี้|ตอนนี้){_WEATHER_TH_COUNTRY}{_WEATHER_TH_WORD}"
+    rf"|(?:^|ประเทศ|พรุ่งนี้|วันนี้|คืนนี้|ตอนนี้){_WEATHER_TH_COUNTRY}\s*{_WEATHER_TH_WORD}"
 )
 _WEATHER_DEFAULT_PLACE_NOTE = (
     "(ข้อความนี้ไม่ได้ระบุเมืองที่รองรับ จึงเป็นข้อมูลของพื้นที่เริ่มต้นเท่านั้น "

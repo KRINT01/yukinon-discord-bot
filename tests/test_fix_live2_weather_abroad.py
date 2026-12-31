@@ -7,7 +7,7 @@ import search_engine as se
 
 class ForeignWeather(unittest.TestCase):
     def test_country_before_the_weather_word(self):
-        for q, name in (("สเปนฝนตกไหม", "สเปน"), ("อิตาลีอากาศเป็นไง", "อิตาลี"), ("พรุ่งนี้แคนาดาฝนตกไหม", "แคนาดา")):
+        for q, name in (("สเปนฝนตกไหม", "สเปน"), ("อิตาลีอากาศเป็นไง", "อิตาลี"), ("พรุ่งนี้แคนาดาฝนตกไหม", "แคนาดา"), ("สเปน ฝนตกไหม", "สเปน")):
             self.assertEqual(se._find_unsupported_weather_place(q), name, q)
 
     def test_thai_questions_keep_the_default_place(self):
