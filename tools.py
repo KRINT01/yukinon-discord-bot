@@ -44,6 +44,13 @@ def _safe_power(base, exponent):
     return base ** exponent
 
 
+def eval_math(expr: str):
+    """One evaluator for the `!calc` command and the calculate tool."""
+    operators = dict(simpleeval.DEFAULT_OPERATORS)
+    operators[ast.Pow] = _safe_power
+    return SimpleEval(operators=operators).eval(expr)
+
+
 def _untrusted_page(url: str, text: str) -> str:
     """Marks fetched page or video text as untrusted data, the same way search results are marked."""
     body = re.sub(r"</?\s*untrusted_web_search_results", "[untrusted_web_search_results]", text, flags=re.IGNORECASE)
@@ -530,9 +537,7 @@ async def execute_tool_call(
             expr_clean = expr_norm.replace("^", "**").strip()
             if not expr_clean:
                 return "[Tool Error: Invalid or empty math expression.]"
-            operators = dict(simpleeval.DEFAULT_OPERATORS)
-            operators[ast.Pow] = _safe_power
-            val = SimpleEval(operators=operators).eval(expr_clean)
+            val = eval_math(expr_clean)
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> calculate('{expr_clean}') = {val}")
             return f"Calculation Result: {expr_clean} = {val}"

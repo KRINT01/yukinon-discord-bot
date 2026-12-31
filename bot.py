@@ -15,10 +15,6 @@ import psutil
 from aiohttp import web
 import discord
 from discord.ext import commands, tasks
-import simpleeval
-from simpleeval import SimpleEval
-
-simpleeval.MAX_POWER = 1000
 
 import config
 from config import (
@@ -174,7 +170,7 @@ from ui_interactions import (
     is_dm_user_allowed,
     defuse_ot_markers,
 )
-from tools import ToolExecutionContext, TOOL_SPECS
+from tools import ToolExecutionContext, TOOL_SPECS, eval_math
 from discord_tables import format_markdown_tables_for_discord
 from reminders import (
     ReminderActionView,
@@ -2387,7 +2383,7 @@ async def calc_exp(ctx, *, expr: str = ""):
         await ctx.send("โจทย์ยาวเกินไปค่ะ (ไม่เกิน 200 ตัวอักษรนะคะ)")
         return
     try:
-        res = SimpleEval().eval(clean_expr)
+        res = eval_math(clean_expr)
         res_str = str(res)
         if len(res_str) > 1500:
             res_str = res_str[:1500] + "... (truncated)"
