@@ -1954,6 +1954,8 @@ def _remove_matching(items: list[str], token: str) -> list[str] | None:
 
 _AMBIGUOUS_DELETE_NOTICE = "[Memory Notice: That search text is too short and matches several entries. Nothing deleted; use the number.]"
 _AMBIGUOUS_DELETE_HEADER = "คำค้นสั้นเกินไปและตรงหลายรายการ ยังไม่ได้ลบ ระบุเป็นหมายเลขแทนค่ะ"
+_NO_MATCH_DELETE_NOTICE = "[Memory Notice: No entry matches that search text. Nothing deleted.]"
+_NO_MATCH_DELETE_HEADER = "ไม่พบรายการที่ตรงกัน ยังไม่ได้ลบค่ะ"
 
 
 async def apply_tool_memory_action(speaker_user, action: str, value: str = "", force_cloud_backup: bool = True) -> tuple[str, str]:
@@ -2024,9 +2026,12 @@ async def apply_tool_memory_action(speaker_user, action: str, value: str = "", f
         elif cleaned_idx.isdigit() and 1 <= int(cleaned_idx) <= len(pinned):
             pinned.pop(int(cleaned_idx) - 1)
         else:
-            pinned = _remove_matching(pinned, val)
-            if pinned is None:
+            kept = _remove_matching(pinned, val)
+            if kept is None:
                 return _AMBIGUOUS_DELETE_NOTICE, ""
+            if len(kept) == len(pinned):
+                return _NO_MATCH_DELETE_NOTICE, ""
+            pinned = kept
         await update_user_memory_fields(uid_str, pinned_facts=pinned)
         return f"Updated pinned facts after deleting '{val}'.\n" + format_user_memory_card(uid_str), uid_str
 
@@ -2037,9 +2042,12 @@ async def apply_tool_memory_action(speaker_user, action: str, value: str = "", f
         elif val.isdigit() and 1 <= int(val) <= len(notes):
             notes.pop(int(val) - 1)
         else:
-            notes = _remove_matching(notes, val)
-            if notes is None:
+            kept = _remove_matching(notes, val)
+            if kept is None:
                 return _AMBIGUOUS_DELETE_NOTICE, ""
+            if len(kept) == len(notes):
+                return _NO_MATCH_DELETE_NOTICE, ""
+            notes = kept
         await update_user_memory_fields(uid_str, custom_notes=notes)
         return f"Updated rolling notes after deleting '{val}'.\n" + format_user_memory_card(uid_str), uid_str
 
@@ -2233,9 +2241,12 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
         elif cleaned_idx.isdigit() and 1 <= int(cleaned_idx) <= len(pinned):
             pinned.pop(int(cleaned_idx) - 1)
         else:
-            pinned = _remove_matching(pinned, target_tok)
-            if pinned is None:
+            kept = _remove_matching(pinned, target_tok)
+            if kept is None:
                 return format_user_memory_card(target_uid, header_title=_AMBIGUOUS_DELETE_HEADER), target_uid
+            if len(kept) == len(pinned):
+                return format_user_memory_card(target_uid, header_title=_NO_MATCH_DELETE_HEADER), target_uid
+            pinned = kept
         await update_user_memory_fields(target_uid, pinned_facts=pinned)
         return (
             format_user_memory_card(target_uid, header_title="ลบรายการข้อมูลถาวรเรียบร้อยแล้วค่ะ"),
@@ -2255,9 +2266,12 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
         elif target_tok.isdigit() and 1 <= int(target_tok) <= len(notes):
             notes.pop(int(target_tok) - 1)
         else:
-            notes = _remove_matching(notes, target_tok)
-            if notes is None:
+            kept = _remove_matching(notes, target_tok)
+            if kept is None:
                 return format_user_memory_card(target_uid, header_title=_AMBIGUOUS_DELETE_HEADER), target_uid
+            if len(kept) == len(notes):
+                return format_user_memory_card(target_uid, header_title=_NO_MATCH_DELETE_HEADER), target_uid
+            notes = kept
         await update_user_memory_fields(target_uid, custom_notes=notes)
         return (
             format_user_memory_card(target_uid, header_title="ลบรายการบันทึกความจำเรียบร้อยแล้วค่ะ"),
@@ -2277,9 +2291,12 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
         elif target_tok.isdigit() and 1 <= int(target_tok) <= len(favs):
             favs.pop(int(target_tok) - 1)
         else:
-            favs = _remove_matching(favs, target_tok)
-            if favs is None:
+            kept = _remove_matching(favs, target_tok)
+            if kept is None:
                 return format_user_memory_card(target_uid, header_title=_AMBIGUOUS_DELETE_HEADER), target_uid
+            if len(kept) == len(favs):
+                return format_user_memory_card(target_uid, header_title=_NO_MATCH_DELETE_HEADER), target_uid
+            favs = kept
         await update_user_memory_fields(target_uid, favorite_topics=favs)
         return (
             format_user_memory_card(target_uid, header_title="ลบหัวข้อที่ชอบเรียบร้อยแล้วค่ะ"),
