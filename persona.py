@@ -85,6 +85,15 @@ _DATETIME_ELSEWHERE_REGEX = re.compile(
     r"\b(?:in|at)\s+(?!thailand\b|bangkok\b)[a-z]+",
     re.IGNORECASE,
 )
+# Words that may surround a bare clock question without adding a second one
+_DATETIME_FILLER_REGEX = re.compile(
+    r"วันนี้|ตอนนี้|ขณะนี้|เมื่อกี้|แล้ว|กี่โมง|เวลา|วันอะไร|วันที่เท่าไหร่|วันที่|วันไหน|เท่าไหร่|เท่าไร|"
+    r"คะ|ครับ|ค่ะ|นะ|หรอ|เหรอ|อ่ะ|อะ|จ๊ะ|จ้ะ|จ้า|ยูกิโนะชิตะ|ยูกิโนะ|ยูกิน่อน|เธอ|ช่วย|บอก|หน่อย|ขอถาม|ถาม|"
+    r"รู้ไหม|ได้ไหม|ที่ไทย|ที่กรุงเทพฯ?|ประเทศไทย|ไทย|และ|กับ|"
+    r"\b(?:yukino(?:shita)?|yukinon|hey|hi|please|now|right|today|currently|and|the|date|time|is|it|"
+    r"in|at|bangkok|thailand)\b",
+    re.IGNORECASE,
+)
 PANDA_TOPIC_REGEX = re.compile(r"แพนซัง|แพนด้า|(?<![a-z])(?:pan-?san|panda)(?![a-z])", re.IGNORECASE)
 _INLINE_BACKTICK_SPAN_REGEX = re.compile(r"`[^`\n]+`")
 _PARTICLE_BOUNDARY = r"(?=$|[\s\n\r.,:;!?…)\]}\"'”’」』*_\-~—–|])"
@@ -1187,6 +1196,9 @@ def try_instant_datetime_reply(user_text: str) -> str | None:
     if len(cleaned) > 65 or not PURE_DATETIME_PATTERN.search(cleaned):
         return None
     if OTHER_TOPIC_BLOCKER_PATTERN.search(cleaned) or _DATETIME_ELSEWHERE_REGEX.search(cleaned):
+        return None
+    # Only a bare clock question is answered here; anything else in the message needs the model
+    if _DATETIME_FILLER_REGEX.sub("", PURE_DATETIME_PATTERN.sub("", cleaned)).strip(" \t\n?!.,~'’"):
         return None
 
     now_th = datetime.now(ZoneInfo("Asia/Bangkok"))
