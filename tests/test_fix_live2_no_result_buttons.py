@@ -30,6 +30,10 @@ class NoResultButtons(unittest.TestCase):
             ui.should_attach_interactive_view(QUESTION, text, did_search=did_search, decision_plan=plan)
         )
 
+    def test_code_reply_about_no_problem_keeps_buttons(self):
+        answer = "หาไม่เจอว่ามีปัญหาตรงไหนค่ะ โค้ดดูถูกต้องแล้ว ลองส่งข้อความ error ที่ได้มาให้ดูอีกทีนะคะ จะได้ไล่ต่อให้"
+        self.assertTrue(ui.should_attach_interactive_view("ช่วยดูโค้ดนี้หน่อย", answer, did_search=True))
+
     def test_found_search_keeps_buttons(self):
         self.assertTrue(ui.should_attach_interactive_view(QUESTION, NEUTRAL, did_search=True, decision_plan={}))
 
