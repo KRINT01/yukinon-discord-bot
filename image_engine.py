@@ -305,15 +305,17 @@ async def send_chunked_response(
 _PICTURE_COUNT = r"([0-9๐-๙]+|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|หลาย)"
 _EN_COUNT = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|several)"
 # How many PICTURES were asked for. Counts of the subject (แมว 3 ตัว) use other counting words and stay.
-# shortcut: only a count at the start or end of the request is read; one in mid-sentence stays in the prompt
+# shortcut: only a clearly marked request is read; an unsure count stays in the prompt, since cutting
+# a real subject is worse than keeping a number
 _PICTURE_COUNT_REGEXES = (
     re.compile(
-        rf"(?:\s*(?:ให้|มา|ขอ|เอา|สัก|อีก|จำนวน))*\s*{_PICTURE_COUNT}\s*(?:รูป|ภาพ)"
-        rf"(?=\s*(?:ให้|หน่อย|ดู|ที|นะ|คะ|ครับ|ค่ะ|ด้วย|เลย|$|[,.!?]))"
+        # 'ขอ', 'สัก' and the like need a space before them: รอยสัก 2 รูป is two tattoos
+        rf"\s*(?:ให้|(?<=\s)(?:ขอ|เอา|สัก|อีก|จำนวน))\s*{_PICTURE_COUNT}\s*(?:รูป|ภาพ)"
+        rf"(?=(?:\s*(?:ด้วย|เลย|ที(?!่)|นะ|คะ|ค่ะ|ครับ))*\s*[.!?]*$)"
     ),
     re.compile(rf"^(?:ให้\s*)?{_PICTURE_COUNT}\s*(?:รูป|ภาพ)(?=\s|ของ)\s*(?:ของ)?"),
     re.compile(rf"^{_EN_COUNT}\s+(?:pictures|images|drawings)\s+of\s+", re.IGNORECASE),
-    re.compile(rf",?\s*\b{_EN_COUNT}\s+(?:pictures|images|drawings)(?:\s+please)?\s*$", re.IGNORECASE),
+    re.compile(rf",\s*{_EN_COUNT}\s+(?:pictures|images|drawings)(?:\s+please)?\s*$", re.IGNORECASE),
 )
 _SEVERAL_PICTURES_NOTE = "-# ฉันวาดได้ทีละรูปนะคะ"
 
