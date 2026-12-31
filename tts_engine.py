@@ -10,6 +10,7 @@ import wave
 import threading
 import asyncio
 import subprocess
+from collections import defaultdict
 from urllib.parse import quote_plus
 
 try:
@@ -37,7 +38,6 @@ from config import (
     TTS_SILENCE_TRIM,
     THAI_CHAR_REGEX,
     URL_REGEX,
-    tts_lock,
     manga_semaphore,
     state,
     api_log,
@@ -85,6 +85,9 @@ _PARADEE_IDLE_TASK: asyncio.Task | None = None
 
 # Shared per-guild last bot reply timestamp (updated on voice playback; imported by voice_engine.py)
 _VOICE_LAST_BOT_REPLY_TS: dict[int, float] = {}
+
+# One playback queue per guild, so one server never waits for another
+_playback_locks: defaultdict = defaultdict(asyncio.Lock)
 
 
 def has_baked_paradee_model() -> bool:
@@ -162,26 +165,37 @@ def _int_to_thai_words(n: int) -> str:
     return "".join(parts)
 
 
-def _preprocess_thai_lightweight(text: str) -> str:
+def _preprocess_thai_lightweight(text: str, vocab: dict | None = None) -> str:
     """Expands Thai/Arabic digits & maiyamok (ๆ) cleanly without importing pythainlp."""
     thai_to_arabic = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
     s = (text or "").translate(thai_to_arabic)
-    # Expand comma-formatted numbers (e.g. 1,500 -> 1500)
-    s = re.sub(r"(?<=\d),(?=\d{3}\b)", "", s)
+    s = s.replace("%", " เปอร์เซ็นต์").replace("°C", " องศาเซลเซียส").replace("°", " องศา")
 
     def _num_repl(m: re.Match) -> str:
         raw = m.group(0)
+        # A comma-grouped number is an amount, never an ID to spell digit by digit
+        is_amount = "," in raw
+        raw = raw.replace(",", "")
         if "." in raw:
             int_p, frac_p = raw.split(".", 1)
             frac_words = " ".join(_THAI_DIGITS_SIMPLE[int(c)] for c in frac_p if c.isdigit())
             return f"{_int_to_thai_words(int(int_p))}จุด{frac_words}"
-        if len(raw) >= 7:
+        if len(raw) >= 7 and not is_amount:
             return " ".join(_THAI_DIGITS_SIMPLE[int(c)] for c in raw)
         return _int_to_thai_words(int(raw))
 
-    s = re.sub(r"\b\d+(?:\.\d+)?\b", _num_repl, s)
-    # Expand maiyamok (ๆ) by repeating the preceding word/syllable chunk
-    s = re.sub(r"([\u0E00-\u0E4E]{1,12})\s*ๆ", r"\1 \1", s)
+    # Thai letters count as word characters, so \b would miss digits written next to them
+    s = re.sub(r"(?<![\dA-Za-z_])(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?![\dA-Za-z_])", _num_repl, s)
+
+    def _maiyamok_repl(m: re.Match) -> str:
+        run = m.group(1)
+        tokens = _dp_thai_tokenize_flat(run, vocab) if vocab else [run]
+        last = tokens[-1] if tokens else run
+        # Without a dictionary a long run cannot be split, so just drop the mark
+        return f"{run} {last}" if len(last) <= 12 else run
+
+    # Expand maiyamok (ๆ) by repeating the preceding word
+    s = re.sub(r"([\u0E00-\u0E45\u0E47-\u0E4E]+)\s*ๆ", _maiyamok_repl, s)
     s = s.replace("ๆ", "")
     return s
 
@@ -480,7 +494,7 @@ class _LowRamParadeeEngine:
         return " ".join(out)
 
     def _text_to_phonemes(self, text: str) -> str:
-        pre = _preprocess_thai_lightweight(text)
+        pre = _preprocess_thai_lightweight(text, self.ipa_dict)
         tokens = _dp_thai_tokenize_flat(pre, self.ipa_dict, max_len=self.max_word_len)
         ipa_chunks: list[str] = []
         for tok in tokens:
@@ -505,6 +519,9 @@ class _LowRamParadeeEngine:
                             continue
                     except Exception:
                         pass
+                elif re.search(r"[A-Za-z]", tok) and not getattr(self, "_warned_no_en_g2p", False):
+                    self._warned_no_en_g2p = True
+                    api_log("Paradee: en_g2p unavailable, English words are skipped")
                 if tok in (",", ".", "!", "?", ";", ":"):
                     ipa_chunks.append(tok)
                 continue
@@ -658,6 +675,8 @@ def unload_paradee_tts(reason: str = "") -> bool:
     triggers glibc `malloc_trim(0)` via `release_unused_memory()` so Render 512 MB RAM stays clean.
     """
     global _PARADEE_TTS_MODEL, _PARADEE_IDLE_TASK
+    # No _PARADEE_LOCK here: synthesis holds it for seconds and this runs on the event loop.
+    # A running synthesis keeps its own reference to the model.
     if _PARADEE_IDLE_TASK is not None and not _PARADEE_IDLE_TASK.done():
         try:
             if asyncio.current_task() is not _PARADEE_IDLE_TASK:
@@ -666,11 +685,8 @@ def unload_paradee_tts(reason: str = "") -> bool:
             _PARADEE_IDLE_TASK.cancel()
     _PARADEE_IDLE_TASK = None
 
-    dropped = False
-    with _PARADEE_LOCK:
-        if _PARADEE_TTS_MODEL is not None:
-            _PARADEE_TTS_MODEL = None
-            dropped = True
+    dropped = _PARADEE_TTS_MODEL is not None
+    _PARADEE_TTS_MODEL = None
     state.paradee_tts_loaded = False
     if dropped:
         before_mb, after_mb = release_unused_memory()
@@ -840,6 +856,9 @@ async def _paradee_tts_with_mastering(
         state.paradee_tts_cooldown_until = time.time() + 300.0
         api_log(f"Paradee TTS synthesis error ({type(e).__name__}: {str(e)[:140]}); cooling down 5m")
         return b""
+    finally:
+        # Also after a failure, so a loaded model never stays in RAM forever
+        _schedule_paradee_idle_unload()
 
     if not raw_wav or len(raw_wav) <= 44:
         return b""
@@ -859,8 +878,6 @@ async def _paradee_tts_with_mastering(
     paradee_pause_trim = (
         "silenceremove=stop_periods=-1:stop_duration=0.22:stop_threshold=-38dB:stop_silence=0.08"
     )
-
-    _schedule_paradee_idle_unload()
 
     try:
         mastered = await asyncio.to_thread(
@@ -943,7 +960,11 @@ def _normalize_thai_dates_and_times_for_tts(text: str) -> str:
     # Convert HH:MM and time-like HH.MM (e.g., 18.00 - 19.00 น.) into colloquial Thai speech.
     # A dotted HH.MM only counts as a time when followed by 'น.', part of a range, or after a time cue,
     # so bare decimals such as '2.50 ชั่วโมง' or '1.25 ล้าน' stay as numbers.
-    s = re.sub(r"(?P<lead>)\b(?P<hh>\d{1,2}):(?P<mm>\d{2})\b\s*(?:น\.)?", _time_repl, s)
+    s = re.sub(
+        r"(?P<lead>)(?<![\d.:A-Za-z])(?P<hh>\d{1,2}):(?P<mm>\d{2})(?![\dA-Za-z:])\s*(?:น\.)?",
+        _time_repl,
+        s,
+    )
     s = re.sub(
         r"(?P<lead>)(?<![\d.])(?P<hh>\d{1,2})\.(?P<mm>\d{2})(?=\s*(?:-|–|ถึง)\s*\d{1,2}[.:]\d{2})",
         _time_repl,
@@ -962,7 +983,7 @@ def _normalize_thai_dates_and_times_for_tts(text: str) -> str:
         day_word = THAI_DAY_NUMBER_WORDS.get(day_int, str(day_int))
         return f"{prefix}{day_word}"
 
-    s = re.sub(r"(ที่)\s*(\d{1,2})\b", _day_num_repl, s)
+    s = re.sub(r"(ที่)\s*(\d{1,2})(?![\dA-Za-z:%°]|[.,]\d)", _day_num_repl, s)
     s = re.sub(r"(?:พ\.ศ\.|พุทธศักราช)\s*(\d{4})", r"\1", s)
     return s
 
@@ -970,8 +991,12 @@ def _normalize_thai_dates_and_times_for_tts(text: str) -> str:
 def clean_text_for_speech(text: str, speaker_user=None) -> str:
     # Strip hidden OT/Memory record footers before speaking
     cleaned = re.sub(r"-#\s*\[(?:OT_RECORD|MEM_RECORD):[^\]]*\]", " ", text or "")
+    # The reply was already sanitized upstream; do not strip requested Japanese/Chinese a second time
     cleaned = sanitize_yukino_output(
-        cleaned, speaker_user=speaker_user, preserve_owner_name=(speaker_user is None)
+        cleaned,
+        speaker_user=speaker_user,
+        preserve_owner_name=(speaker_user is None),
+        allow_foreign_output=True,
     )
     cleaned = re.sub(r"```[\s\S]*?```", " รายละเอียดของโค้ดฉันส่งไว้ให้ในแชทแล้วค่ะ ", cleaned)
     cleaned = URL_REGEX.sub(" ลิงก์อ้างอิงอยู่ในแชทแล้วค่ะ ", cleaned)
@@ -980,7 +1005,30 @@ def clean_text_for_speech(text: str, speaker_user=None) -> str:
     cleaned = re.sub(r"[\(\)\*\_\~\`\#\>\|\"'\[\]]", "", cleaned)
     cleaned = re.sub(r"(?<=[\u0E00-\u0E7F])\s*[,،]\s*(?=[\u0E00-\u0E7F])", " ", cleaned)
     cleaned = re.sub(r"[\U00010000-\U0010ffff]", "", cleaned)
-    return re.sub(r"\s+", " ", cleaned).strip()[:450]
+    return _cap_speech_text(re.sub(r"\s+", " ", cleaned).strip())
+
+
+SPEECH_MAX_CHARS = 450
+_SPEECH_CUT_NOTICE = " ส่วนที่เหลืออยู่ในแชทค่ะ"
+
+
+def _safe_cut_index(text: str, limit: int) -> int:
+    """Cut position <= limit: last space if usable, else not before a Thai mark or after a leading vowel."""
+    space = text.rfind(" ", 0, limit + 1)
+    if space >= limit // 2:
+        return space
+    cut = limit
+    while cut > 1 and (text[cut] in "\u0e30\u0e31\u0e32\u0e33\u0e34\u0e35\u0e36\u0e37\u0e38\u0e39\u0e3a\u0e45\u0e47\u0e48\u0e49\u0e4a\u0e4b\u0e4c\u0e4d\u0e4e"
+                       or text[cut - 1] in "\u0e40\u0e41\u0e42\u0e43\u0e44"):
+        cut -= 1
+    return cut
+
+
+def _cap_speech_text(text: str) -> str:
+    if len(text) <= SPEECH_MAX_CHARS:
+        return text
+    cut = _safe_cut_index(text, SPEECH_MAX_CHARS - len(_SPEECH_CUT_NOTICE))
+    return text[:cut].rstrip() + _SPEECH_CUT_NOTICE
 
 
 def _split_tts_chunks(text: str, max_len: int = 195) -> list[str]:
@@ -1010,7 +1058,12 @@ def _split_tts_chunks(text: str, max_len: int = 195) -> list[str]:
                 else:
                     if cur:
                         chunks.append(cur)
-                    cur = w[:max_len]
+                    # shortcut: may split inside a Thai word, use dictionary boundaries if it is audible
+                    while len(w) > max_len:
+                        cut = _safe_cut_index(w, max_len)
+                        chunks.append(w[:cut])
+                        w = w[cut:]
+                    cur = w
     if cur:
         chunks.append(cur)
     return chunks
@@ -1106,14 +1159,17 @@ async def _google_tts_with_yukino_filter(
             f"{HTTPS}{GTRANS_HOST}/translate_tts"
             f"?ie=UTF-8&client=tw-ob&tl={lang_code}&q={quote_plus(chunk_str)}"
         )
-        try:
-            async with session.get(
-                tts_url, headers=headers, timeout=aiohttp.ClientTimeout(total=12)
-            ) as resp:
-                if resp.status == 200:
-                    return await resp.read()
-        except Exception as e:
-            api_log(f"Google TTS chunk warning: {type(e).__name__}: {str(e)[:80]}")
+        # One retry: a dropped chunk leaves a hole in the middle of the sentence
+        for _ in range(2):
+            try:
+                async with session.get(
+                    tts_url, headers=headers, timeout=aiohttp.ClientTimeout(total=12)
+                ) as resp:
+                    if resp.status == 200:
+                        return await resp.read()
+                    api_log(f"Google TTS chunk warning: HTTP {resp.status}")
+            except Exception as e:
+                api_log(f"Google TTS chunk warning: {type(e).__name__}: {str(e)[:80]}")
         return b""
 
     if len(chunks) == 1:
@@ -1157,6 +1213,7 @@ async def _google_tts_with_yukino_filter(
                 return out
         except Exception:
             return b""
+    return b""
 
 
 async def synthesize_tts_audio_bytes(text: str, output_format: str = "pcm", speaker_user=None) -> bytes:
@@ -1212,7 +1269,7 @@ async def speak_in_voice_channel(guild: discord.Guild, text: str, fallback_chann
         print("TTS synthesis returned empty audio bytes.", flush=True)
         return
 
-    async with tts_lock:
+    async with _playback_locks[int(guild.id)]:
         pcm_stream = io.BytesIO(pcm_bytes)
         try:
             vc = guild.voice_client
@@ -1240,7 +1297,12 @@ async def speak_in_voice_channel(guild: discord.Guild, text: str, fallback_chann
             )
             audio_source = discord.PCMAudio(pcm_stream)
             vc.play(audio_source, after=_after_play)
-            await asyncio.wait_for(done_event.wait(), timeout=60)
+            try:
+                await asyncio.wait_for(done_event.wait(), timeout=60)
+            except asyncio.TimeoutError:
+                # VoiceRecvClient.stop() also stops listening, which would leave the bot deaf
+                getattr(vc, "stop_playing", vc.stop)()
+                raise
             _VOICE_LAST_BOT_REPLY_TS[int(guild.id)] = time.time()
         except Exception as e:
             print(f"TTS voice channel playback error: {e}", flush=True)

@@ -1,0 +1,8 @@
+.git
+.venv
+**/__pycache__
+.env
+.env.*
+user_profiles.json
+user_profiles.json.tmp
+user_profiles.json.corrupt

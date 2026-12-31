@@ -412,9 +412,7 @@ async def call_gemini_decision_orchestrator(
                 elif resp.status == 400:
                     state.record_decision_stat(elapsed, ok=False)
                     err_txt = await resp.text()
-                    # Do NOT put Decision API on cooldown if a single message triggered safety filters
-                    if "safety" not in err_txt.lower():
-                        state.gemini_decision_cooldown_until = time.time() + 30.0
+                    # No cooldown: a 400 is about this payload, not the service
                     api_log(f"Decision API ({purpose}) -> HTTP 400 ({elapsed:.2f}s): {err_txt[:120]}")
                 else:
                     state.record_decision_stat(elapsed, ok=False)
@@ -427,7 +425,9 @@ async def call_gemini_decision_orchestrator(
             raise
         except Exception as e:
             state.record_decision_stat(time.monotonic() - t0, ok=False)
-            state.gemini_decision_cooldown_until = time.time() + 60.0
+            # A slow multi-MB PDF upload must not switch routing off for every other message
+            if purpose != "PDFTriage":
+                state.gemini_decision_cooldown_until = time.time() + 60.0
             api_log(f"Decision API ({purpose}) -> skipped ({type(e).__name__})")
 
     if allow_cf_fallback and _can_use_cf_decision_fallback():
@@ -494,7 +494,7 @@ async def orchestrate_message_with_decision_1(
             "type": "noul",
             "instructions": (
                 "Answer YES only if answering accurately requires searching the live web because the user message "
-                "and attached/embedded context do NOT already contain the needed facts or text. "
+                "and attached/embedded context do NOT already contain the needed facts or text. Answer NO for questions about the assistant Yukino herself (her birthday, age, likes). "
                 "Answer NO if the attached PDF, code, or X/Pixiv embed + OCR already provides the full content to summarize or explain."
             ),
         },
@@ -867,7 +867,8 @@ async def orchestrate_voice_utterance_with_decision_1(
             "type": "noul",
             "instructions": (
                 "Answer YES only if answering accurately requires searching the live web for current news, prices, "
-                "release dates, or specific factual lookup. Answer NO for casual chat, greetings, weather, OT, or memory."
+                "release dates, or specific factual lookup. Answer NO for casual chat, greetings, weather, OT, memory, "
+                "or questions about the assistant Yukino herself."
             ),
         },
         "search_domain": _SEARCH_DOMAIN_DECISION_QUESTION,
@@ -1496,7 +1497,20 @@ async def triage_image_with_decision_1(
     return parsed
 
 
+# One native PDF request at a time: each holds several copies of a large base64 body (512 MB host)
+_NATIVE_PDF_LOCK = asyncio.Lock()
+
+
 async def triage_pdf_with_decision_1(
+    pdf_bytes: bytes,
+    filename: str = "",
+    extracted_chars: int = 0,
+) -> dict | None:
+    async with _NATIVE_PDF_LOCK:
+        return await _triage_pdf_locked(pdf_bytes, filename=filename, extracted_chars=extracted_chars)
+
+
+async def _triage_pdf_locked(
     pdf_bytes: bytes,
     filename: str = "",
     extracted_chars: int = 0,
@@ -1592,6 +1606,23 @@ async def triage_pdf_with_decision_1(
 
 
 async def extract_scanned_pdf_with_gemini_native(
+    pdf_bytes: bytes,
+    filename: str = "",
+    doc_category: str = "form_report",
+    prefer_heavy: bool = False,
+    max_chars: int = 32000,
+) -> str:
+    async with _NATIVE_PDF_LOCK:
+        return await _extract_scanned_pdf_locked(
+            pdf_bytes,
+            filename=filename,
+            doc_category=doc_category,
+            prefer_heavy=prefer_heavy,
+            max_chars=max_chars,
+        )
+
+
+async def _extract_scanned_pdf_locked(
     pdf_bytes: bytes,
     filename: str = "",
     doc_category: str = "form_report",

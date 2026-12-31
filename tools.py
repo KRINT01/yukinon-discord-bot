@@ -1,5 +1,7 @@
 import re
+import ast
 import json
+import math
 import time
 import asyncio
 from dataclasses import dataclass, field
@@ -15,6 +17,7 @@ from config import (
     DEFAULT_WEATHER_CITY,
     api_log,
 )
+from persona_rules import search_result_rule
 from search_engine import (
     run_safe_web_search_async,
     fetch_webpage_async,
@@ -28,10 +31,40 @@ MAX_CALC_EXPR_CHARS = 200
 # Reject blind web searches that contain a raw URL, bare @handle, numeric tweet/post ID,
 # or an embedded 15-22 digit social status/snowflake ID (e.g. "AkinaMurasame status 2122997367670718604").
 _BLIND_HANDLE_OR_URL_ONLY_REGEX = re.compile(
-    r"^(?:https?://\S+|@?[A-Za-z0-9_]{2,30}|\d{8,24}|@?[A-Za-z0-9_]{2,30}\s+\d{8,24})$",
+    r"^(?:https?://\S+|@[A-Za-z0-9_]{2,30}|\d{8,24}|@?[A-Za-z0-9_]{2,30}\s+\d{8,24})$",
     re.IGNORECASE,
 )
 _EMBEDDED_SOCIAL_STATUS_ID_REGEX = re.compile(r"\b\d{15,22}\b")
+
+
+def _safe_power(base, exponent):
+    """Bounds the RESULT size (not the base), so '1024**2' works while huge powers stay rejected."""
+    if abs(exponent) > 1000 or (abs(base) > 1 and abs(exponent) * math.log10(abs(base)) > 300):
+        raise simpleeval.NumberTooHigh("Power result is too large")
+    return base ** exponent
+
+
+def _untrusted_page(url: str, text: str) -> str:
+    """Marks fetched page or video text as untrusted data, the same way search results are marked."""
+    body = re.sub(r"</?\s*untrusted_web_search_results", "[untrusted_web_search_results]", text, flags=re.IGNORECASE)
+    safe_url = url.replace('"', "%22").replace("<", "%3C").replace(">", "%3E")
+    closing = "\n</untrusted_web_search_results>"
+    head = f'<untrusted_web_search_results url="{safe_url}">\n'
+    return head + body[: max(0, MAX_TOOL_OUTPUT_CHARS - len(head) - len(closing))] + closing
+
+
+async def _deliver_memory_card(ctx: "ToolExecutionContext", card: str) -> str:
+    """A memory card is private: unless this turn is a known direct message, send it by DM."""
+    msg_or_channel = ctx.message or ctx.channel
+    if msg_or_channel is not None and getattr(msg_or_channel, "guild", None) is None and ctx.guild is None:
+        return card[:MAX_TOOL_OUTPUT_CHARS]
+    try:
+        for start in range(0, len(card), 1900):
+            await ctx.speaker_user.send(card[start:start + 1900])
+    except Exception as e:
+        api_log(f"ToolExec -> memory card DM failed ({type(e).__name__})")
+        return "[Memory Notice: Could not DM the memory card. Tell the user to use /memory. Do not list memory here.]"
+    return "[Memory Notice: The memory card was sent to the user by private DM. Say so briefly. Do not list memory here.]"
 
 
 # ==============================================================================
@@ -434,22 +467,26 @@ async def execute_tool_call(
                 ctx.did_search = True
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> web_search('{query[:45]}') ({time.monotonic() - t0:.2f}s)")
-            return (res or f"[No web search results found for '{query}'.]")[:MAX_TOOL_OUTPUT_CHARS]
+            if not res:
+                return f"[No web search results found for '{query}'.]"[:MAX_TOOL_OUTPUT_CHARS]
+            rule = search_result_rule()
+            return f"{res[: MAX_TOOL_OUTPUT_CHARS - len(rule) - 1]}\n{rule}"
 
         if t_name == "read_webpage":
             url = str(args.get("url") or "").strip()
             if not url:
                 return "[Tool Error: 'url' is required.]"
             text = await fetch_webpage_async(url, max_chars=6500, timeout_sec=6.0)
-            ctx.did_search = True
+            if text and not text.lstrip().startswith(("[Web extraction error", "[Error", "[Blocked")):
+                ctx.did_search = True
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> read_webpage('{url[:55]}') ({time.monotonic() - t0:.2f}s)")
-            return f'<webpage_content url="{url}">\n{text}\n</webpage_content>'[:MAX_TOOL_OUTPUT_CHARS]
+            return _untrusted_page(url, text or "")
 
         if t_name == "get_weather":
             loc = str(args.get("location") or DEFAULT_WEATHER_CITY).strip()
             res = await fetch_live_weather_context(loc, channel_id=ctx.channel_id)
-            if res:
+            if res and 'status="unsupported"' not in res:
                 ctx.did_weather = True
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> get_weather('{loc[:35]}') ({time.monotonic() - t0:.2f}s)")
@@ -466,7 +503,9 @@ async def execute_tool_call(
             res = await fetch_youtube_context_async(vid, max_chars=7000)
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> youtube_inspect('{vid}') ({time.monotonic() - t0:.2f}s)")
-            return (res or f"[Could not inspect YouTube video '{url}'.]")[:MAX_TOOL_OUTPUT_CHARS]
+            if not res:
+                return f"[Could not inspect YouTube video '{url}'.]"[:MAX_TOOL_OUTPUT_CHARS]
+            return _untrusted_page(url, res)
 
         if t_name == "calculate":
             expr = str(args.get("expression") or "").strip()
@@ -485,7 +524,9 @@ async def execute_tool_call(
             expr_clean = expr_norm.replace("^", "**").strip()
             if not expr_clean:
                 return "[Tool Error: Invalid or empty math expression.]"
-            val = SimpleEval().eval(expr_clean)
+            operators = dict(simpleeval.DEFAULT_OPERATORS)
+            operators[ast.Pow] = _safe_power
+            val = SimpleEval(operators=operators).eval(expr_clean)
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> calculate('{expr_clean}') = {val}")
             return f"Calculation Result: {expr_clean} = {val}"
@@ -507,8 +548,9 @@ async def execute_tool_call(
             ot_reply = await process_ot_request(proxy, cmd)
             ctx.ot_reply_text = ot_reply
             m_meta = re.search(
-                r"\[OT_RECORD:\s*uid=\d+\s*\|\s*date=([0-9/\-]+)\s*\|\s*slot=([0-9:.]+-[0-9:.]+)\s*\|\s*hours=[0-9.]+\s*\|\s*detail=(.+?)\]",
+                r"\[OT_RECORD:\s*uid=\d+\s*\|\s*date=([0-9/\-]+)\s*\|\s*slot=([0-9:.]+-[0-9:.]+)\s*\|\s*hours=[0-9.]+\s*\|\s*detail=(.+)\]\s*$",
                 ot_reply or "",
+                re.MULTILINE,
             )
             if m_meta:
                 ctx.ot_reply_meta = (
@@ -537,7 +579,9 @@ async def execute_tool_call(
             from user_memory import apply_tool_memory_action
 
             res_text, target_uid = await apply_tool_memory_action(ctx.speaker_user, action, value)
-            if action != "view" and target_uid:
+            if action == "view" and target_uid:
+                res_text = await _deliver_memory_card(ctx, res_text)
+            elif target_uid:
                 ctx.memory_updated_uid = target_uid
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> manage_user_memory({action}, '{value[:35]}') ({time.monotonic() - t0:.2f}s)")
@@ -570,14 +614,15 @@ async def execute_tool_call(
                 "fl2hq": "--fl2hq ",
             }
             full_p = f"{flag_map.get(style, '')}{prompt}"
-            if len(ctx.generated_images) < 2:
-                ctx.generated_images.append(full_p)
+            if len(ctx.generated_images) >= 2:
+                return "[Image limit reached: only 2 images per reply. This one was NOT queued.]"
+            ctx.generated_images.append(full_p)
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> generate_image(style={style}, '{prompt[:45]}')")
             return (
                 f"[Image generation queued for prompt: '{full_p}'. "
                 "The rendered image will be automatically attached right after your text reply — "
-                "let the user know briefly and naturally that you drew it for them.]"
+                "tell the user briefly that you are drawing it now. It is not finished yet.]"
             )
 
         if t_name == "add_reaction":
@@ -590,6 +635,8 @@ async def execute_tool_call(
                 ctx.reactions.append(emoji)
                 ctx.tools_used.append(t_name)
                 api_log(f"ToolExec -> add_reaction('{emoji}')")
+            if emoji not in ctx.reactions:
+                return "[Reaction skipped: not a single emoji, or the reaction limit is reached.]"
             return f"[Reaction '{emoji}' queued for the user's message.]"
 
         return f"[Tool Error: Unhandled tool '{t_name}'.]"

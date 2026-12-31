@@ -7,11 +7,15 @@ from zoneinfo import ZoneInfo
 
 import discord
 from discord import app_commands
+from discord.ext import commands
+
+import user_memory
 
 from config import (
     EXPLICIT_JAPANESE_REQUEST_REGEX,
     ALLOWED_GUILD_IDS,
     IMAGE_EXTENSIONS,
+    CODE_AND_LOG_EXTENSIONS,
     THAI_MONTHS,
     URL_REGEX,
     PURE_DATETIME_PATTERN,
@@ -19,6 +23,8 @@ from config import (
     api_log,
     begin_turn_trace,
     debug_log,
+    state,
+    allow_user_request,
     get_cached_channel_attachments,
     load_temp_image_cache,
     get_temp_image_cache_count,
@@ -45,8 +51,10 @@ from media_context import (
 )
 from image_engine import (
     send_chunked_response,
+    send_generated_image_to_channel,
     process_manga_translation_request,
 )
+from reminders import ReminderActionView
 from user_memory import (
     user_profiles,
     ensure_user_profile_exists,
@@ -74,9 +82,29 @@ _FAILURE_OR_REFUSAL_REPLY_REGEX = re.compile(
     r"ไม่สามารถสร้างรูปภาพได้|ไม่สามารถตรวจจับข้อความ|ไม่พบรายการ|ไม่พบข้อมูล(?:ที่|ใน|เพียงพอ)|"
     r"ไม่มีข้อมูลเพียงพอ|ไฟล์มีขนาดใหญ่เกิน|ไม่มีข้อความที่สามารถอ่านได้|สแกนหรือเป็นรูปภาพ|"
     r"ส่งไฟล์.*มาใหม่|แนบไฟล์.*มาใหม่|ลืมคำสั่งก่อนหน้า|ตอนนี้ระบบขัดข้องชั่วคราว|ติดต่อแหล่งข้อมูลไม่ได้ชั่วคราว|ตอนนี้วาดรูปให้ไม่ได้ชั่วคราว|"
+    r"情報元に接続できない|その指示には従えない|そういう手には乗らない|"
     r"\b(?:unable to access|cannot read|could not extract|no readable (?:article )?text|shallow, transparent attempt|can't reach my sources)\b)",
     re.IGNORECASE,
 )
+
+_SUBJECT_NOT_FOUND_REGEX = re.compile(
+    r"(ไม่พบเกม|ไม่เจอเกม|หาเกม\S{0,30}ไม่เจอ|ไม่เจอข้อมูล|หาข้อมูล\S{0,30}ไม่(?:เจอ|พบ)|ไม่ใช่เกมที่|"
+    r"ไม่มีเกม(?:ชื่อ|ที่ชื่อ)|จำชื่อ\S{0,20}สลับ|couldn't find|could not find|can't find|cannot find|no such game)",
+    re.IGNORECASE,
+)
+
+
+def defuse_ot_markers(answer: str, tool_ctx=None) -> str:
+    """
+    Stops model text from writing an `[OT_RECORD: ...]` footer that restart recovery would import.
+    After a real OT tool call, only the speaker's own record stays readable.
+    """
+    if not answer or "[OT_RECORD" not in answer:
+        return answer
+    own = str(tool_ctx.speaker_user.id) if tool_ctx is not None and tool_ctx.ot_reply_meta else ""
+    keep = rf"(?!:\s*uid={own}\b)" if own else ""
+    return re.sub(rf"\[OT_RECORD{keep}", "[OT-RECORD", answer)
+
 
 _SUBSTANTIVE_REQUEST_REGEX = re.compile(
     r"(เปรียบเทียบ|ข้อดี|ข้อเสีย|แนะนำ|วิเคราะห์|สรุป|อธิบาย|ต่างกันยังไง|ต่างกันอย่างไร|"
@@ -402,7 +430,7 @@ def _linkify_x_handles_for_discord(text: str, known_handles: list[str] | None = 
                 return m.group(0)
 
             seg = re.sub(
-                r"(?<![A-Za-z0-9_/.])`?@([A-Za-z0-9_]{2,30})`?(?![A-Za-z0-9_])",
+                r"(?<![A-Za-z0-9_/.<])`?@([A-Za-z0-9_]{2,30})`?(?![A-Za-z0-9_])",
                 _repl,
                 seg,
             )
@@ -446,6 +474,12 @@ def should_attach_interactive_view(
         return False
 
     valid_ctx = has_valid_extracted_context(extracted_ctx)
+    # Nothing to follow up on when the reply says the subject could not be found
+    # A bare "ไม่พบ" counts only near the opening, where it describes the subject itself
+    if not valid_ctx and not use_coder and (
+        _SUBJECT_NOT_FOUND_REGEX.search(answer[:1200]) or re.search(r"ไม่พบ(?!ปัญหา|ข้อผิดพลาด)", answer[:300])
+    ):
+        return False
     if extracted_ctx and extracted_ctx.strip() and not valid_ctx and not did_search:
         return False
 
@@ -486,6 +520,70 @@ def get_previous_month_info(now_th: datetime) -> tuple[int, int, str]:
     y_ce = last_day_prev_month.year
     m_num = last_day_prev_month.month
     return y_ce, m_num, f"{THAI_MONTHS[m_num]} พ.ศ. {y_ce + 543}"
+
+
+_dm_access_cache: dict[int, tuple[bool, float]] = {}
+_DM_ACCESS_TTL_SEC = 600.0
+
+
+async def is_dm_user_allowed(bot, user) -> bool:
+    """With a guild allowlist set, DMs are open only to the owner and members of those guilds."""
+    if not ALLOWED_GUILD_IDS or is_owner_user(user):
+        return True
+    now = time.monotonic()
+    hit = _dm_access_cache.get(user.id)
+    if hit and now - hit[1] < _DM_ACCESS_TTL_SEC:
+        return hit[0]
+    allowed = False
+    certain = True
+    for gid in ALLOWED_GUILD_IDS:
+        guild = bot.get_guild(gid)
+        if guild is None:
+            continue
+        if guild.get_member(user.id) is not None:
+            allowed = True
+            break
+        try:
+            # REST lookup works without the privileged members intent
+            await guild.fetch_member(user.id)
+            allowed = True
+            break
+        except discord.NotFound:
+            pass
+        except discord.HTTPException:
+            certain = False
+    if allowed or certain:
+        if len(_dm_access_cache) > 1024:
+            _dm_access_cache.clear()
+        _dm_access_cache[user.id] = (allowed, now)
+    return allowed
+
+
+async def _send_tool_images(interaction: discord.Interaction, tool_ctx) -> None:
+    """Sends images queued by the `generate_image` tool during a slash, menu, or button turn."""
+    if interaction.channel is None:
+        return
+    for img_prompt in tool_ctx.generated_images[:2]:
+        await send_generated_image_to_channel(interaction.channel, img_prompt, speaker_user=interaction.user)
+
+
+def _with_reminder_view(tool_ctx, user_id: int, view):
+    """A reminder set during the turn gets its cancel button instead of the suggestion buttons."""
+    return ReminderActionView(user_id, tool_ctx.reminder_set_id) if tool_ctx.reminder_set_id else view
+
+
+def _delete_ot_entries(prof: dict, date_str: str) -> bool:
+    """Removes the OT entry for `date_str` and records the deletion so recovery skips it."""
+    target_key = _parse_stored_ot_date(date_str)
+    ot_logs = list(prof.get("ot_logs") or [])
+    new_logs = [e for e in ot_logs if _parse_stored_ot_date(e.get("date", "")) != target_key]
+    if target_key is None or len(new_logs) == len(ot_logs):
+        return False
+    prof["ot_logs"] = new_logs
+    mark_ot_date_deleted(prof, date_str)
+    # Stays dirty until uploaded, so a failed or skipped backup is retried
+    user_memory._DIRTY_SINCE_LAST_BACKUP = True
+    return True
 
 
 async def _safe_send_ephemeral_error(interaction: discord.Interaction, err_msg: str) -> None:
@@ -570,6 +668,18 @@ class AutoDisappearingView(discord.ui.View):
         super().__init__(timeout=timeout)
         self.message: discord.Message | discord.InteractionMessage | None = None
         self.delete_message_on_timeout: bool = False
+        self._busy: bool = False
+
+    async def _run_exclusive(self, interaction: discord.Interaction, make_coro) -> None:
+        """Runs one button job at a time so a double click does not pay for two LLM calls."""
+        if getattr(self, "_busy", False):
+            await interaction.response.send_message("กำลังทำรายการก่อนหน้าอยู่ค่ะ รอสักครู่นะคะ", ephemeral=True)
+            return
+        self._busy = True
+        try:
+            await make_coro()
+        finally:
+            self._busy = False
 
     async def on_timeout(self) -> None:
         msg = self.message
@@ -657,6 +767,11 @@ async def _send_interaction_with_auto_view(
     responses; when `ephemeral=True`, content is never leaked into a public channel.
     """
     if not answer or not answer.strip():
+        # Clear the deferred "thinking..." placeholder instead of leaving it forever
+        try:
+            await interaction.delete_original_response()
+        except Exception:
+            pass
         return
     effective_view = view if (allow_view_on_error or not is_failure_or_refusal_reply(answer)) else None
     display_answer = format_markdown_tables_for_discord(answer) if len(answer) <= 7500 else answer
@@ -748,6 +863,9 @@ class CodeReviewActionView(AutoDisappearingView):
         return True
 
     async def _run_followup(self, interaction: discord.Interaction, followup_instruction: str):
+        await self._run_exclusive(interaction, lambda: self._do_followup(interaction, followup_instruction))
+
+    async def _do_followup(self, interaction: discord.Interaction, followup_instruction: str):
         await interaction.response.defer(thinking=True)
         cached_files = get_cached_channel_attachments(self.channel_id, max_total_chars=45000, code_only=True)
         composed = (
@@ -790,7 +908,9 @@ class CodeReviewActionView(AutoDisappearingView):
             },
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         await _deliver_button_followup_cleanly(interaction, answer)
+        await _send_tool_images(interaction, tool_ctx)
 
     @discord.ui.button(label="Code Map", style=discord.ButtonStyle.primary, emoji="🗺️")
     async def btn_code_map(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -800,7 +920,7 @@ class CodeReviewActionView(AutoDisappearingView):
             "- หากเป็นซอร์สโค้ด (หรือหลายไฟล์ที่เชื่อมโยงกัน): ให้ไล่ Flow การทำงานตั้งแต่จุดเริ่มต้นไปจนจบเป็นลำดับขั้น (`1. -> 2. -> 3.`) "
             "ข้ามเลเยอร์ต่างๆ (เช่น Component/Controller -> Service -> `@Transactional` -> Oracle SQL / Message Queue) "
             "โดยระบุชื่อคลาส/เมธอด/ฟังก์ชัน จุดที่ข้อมูลถูกแปลงค่า และจุดที่ State เปลี่ยนแปลงอย่างชัดเจน\n"
-            "- หากเป็น Stack Trace / Error Log: ให้ตัดเฟรมของ Framework ที่ไม่จำเป็นออก แล้วไล่ลำดับ Call Path จากจุดเริ่มต้นลงไปจนถึงบรรทัดต้นตอใน `Caused by:` ชั้นในสุดค่ะ",
+            "- หากเป็น Stack Trace / Error Log: ให้ตัดเฟรมของ Framework ที่ไม่จำเป็นออก แล้วไล่ลำดับ Call Path จากจุดเริ่มต้นลงไปจนถึงบรรทัดต้นตอใน `Caused by:` ชั้นในสุด",
         )
 
     @discord.ui.button(label="Explain", style=discord.ButtonStyle.secondary, emoji="💡")
@@ -809,7 +929,7 @@ class CodeReviewActionView(AutoDisappearingView):
             interaction,
             "ช่วย **อธิบายการทำงานและสาเหตุ (Explain)** ให้เข้าใจง่ายและตรงประเด็น:\n"
             "- หากเป็นบล็อกโค้ดหรือคิวรี SQL/PL/SQL: อธิบายตรรกะทีละส่วนแบบเข้าใจง่าย (รับ Input อะไร ประมวลผลเงื่อนไขอย่างไร คืนค่า Output อะไร และมี Edge Case ตรงไหนที่ต้องระวัง)\n"
-            "- หากเป็น Stack Trace / Error Log: อธิบายกลไกเบื้องหลังของ Root Cause (เช่น ทำไมถึงเกิด Exception, รหัส `ORA-`, Spring Bean error, หรือ K8s `OOMKilled`/`CrashLoopBackOff`) ให้เห็นภาพชัดเจนโดยไม่ใช้ศัพท์อ้อมค้อมค่ะ",
+            "- หากเป็น Stack Trace / Error Log: อธิบายกลไกเบื้องหลังของ Root Cause (เช่น ทำไมถึงเกิด Exception, รหัส `ORA-`, Spring Bean error, หรือ K8s `OOMKilled`/`CrashLoopBackOff`) ให้เห็นภาพชัดเจนโดยไม่ใช้ศัพท์อ้อมค้อม",
         )
 
     @discord.ui.button(label="Optimize", style=discord.ButtonStyle.secondary, emoji="⚡")
@@ -818,7 +938,7 @@ class CodeReviewActionView(AutoDisappearingView):
             interaction,
             "ช่วย **ปรับปรุงประสิทธิภาพและโครงสร้าง (Optimize)** ของโค้ด คิวรี SQL หรือคอนฟิกข้างต้น:\n"
             "- วิเคราะห์จุดคอขวด (เช่น Oracle SQL Execution Plan, Missing Foreign Key/Composite Index, Implicit Type Conversion, JPA/Hibernate N+1, ลูปซ้ำซ้อน, Blocking Async I/O, React Re-render หรือ Resource Limits)\n"
-            "- มอบโค้ด/SQL/คอนฟิกที่ Refactor และ Optimize แล้วให้พร้อมนำไปใช้งานจริง โดยระบุชื่อไฟล์ไว้ในบรรทัดแรกของบล็อกโค้ดด้วยค่ะ",
+            "- มอบโค้ด/SQL/คอนฟิกที่ Refactor และ Optimize แล้วให้พร้อมนำไปใช้งานจริง โดยระบุชื่อไฟล์ไว้ในบรรทัดแรกของบล็อกโค้ดด้วย",
         )
 
 
@@ -830,67 +950,67 @@ FOLLOWUP_ACTION_REGISTRY: dict[str, tuple[str, str, str, bool]] = {
     "pros_cons": (
         "เทียบข้อดี-ข้อเสีย",
         "⚖️",
-        "ช่วยวิเคราะห์ข้อดี ข้อเสีย ความคุ้มค่า และข้อควรระวังของเรื่องนี้แบบตรงไปตรงมา ไม่อ้อมค้อมให้หน่อยค่ะ",
+        "ช่วยวิเคราะห์ข้อดี ข้อเสีย ความคุ้มค่า และข้อควรระวังของเรื่องนี้แบบตรงไปตรงมา ไม่อ้อมค้อมให้หน่อย",
         True,
     ),
     "summary_3": (
         "สรุปสั้น 3 ข้อ",
         "📌",
-        "ช่วยสรุปใจความสำคัญและข้อสรุปหลักจากคำตอบ/เนื้อหาเมื่อครู่ให้กระชับที่สุดเพียง 3 ข้อ (Bullet points) ค่ะ",
+        "ช่วยสรุปใจความสำคัญและข้อสรุปหลักจากคำตอบ/เนื้อหาเมื่อครู่ให้กระชับที่สุดเพียง 3 ข้อ (Bullet points)",
         False,
     ),
     "action_checklist": (
         "สรุปสิ่งที่ต้องทำ",
         "📋",
-        "ช่วยสรุปขั้นตอนที่ต้องทำ เงื่อนไขสำคัญ หรือรายการเช็กลิสต์ที่เอาไปใช้ต่อได้ทันทีจากเนื้อหาข้างต้นค่ะ",
+        "ช่วยสรุปขั้นตอนที่ต้องทำ เงื่อนไขสำคัญ หรือรายการเช็กลิสต์ที่เอาไปใช้ต่อได้ทันทีจากเนื้อหาข้างต้น",
         False,
     ),
     "deep_dive_details": (
         "เจาะลึกรายละเอียดสำคัญ",
         "🔍",
-        "ช่วยขยายความรายละเอียดเชิงลึก ตัวเลข เงื่อนไข หรือจุดที่มักถูกมองข้ามจากเนื้อหาข้างต้นให้ชัดเจนขึ้นค่ะ",
+        "ช่วยขยายความรายละเอียดเชิงลึก ตัวเลข เงื่อนไข หรือจุดที่มักถูกมองข้ามจากเนื้อหาข้างต้นให้ชัดเจนขึ้น",
         False,
     ),
     "thai_price_check": (
         "เช็ครุ่น & ราคาในไทย",
         "🏷️",
         "จากสินค้า โมเดล หรือฟิกเกอร์ที่ระบุไว้ในคำตอบก่อนหน้า ช่วยค้นหาข้อมูลรุ่นที่วางจำหน่ายจริง "
-        "ไลน์สินค้า/สเกลที่เป็นไปได้ และราคาตลาดโดยประมาณในไทย (เช่น Shopee / ร้านโมเดล / ราคาเปิดตัว) ให้หน่อยค่ะ",
+        "ไลน์สินค้า/สเกลที่เป็นไปได้ และราคาตลาดโดยประมาณในไทย (เช่น Shopee / ร้านโมเดล / ราคาเปิดตัว) ให้หน่อย",
         True,
     ),
     "compare_alternatives": (
         "เทียบสเกล / ตัวเลือกอื่น",
         "💡",
         "ช่วยเปรียบเทียบความแตกต่างระหว่างสเกล รุ่นย่อย หรือตัวเลือกอื่นที่ใกล้เคียงกัน "
-        "(เช่น รายละเอียด สเปค ความคุ้มค่า และข้อควรระวัง) แบบตรงไปตรงมา ไม่อ้อมค้อมค่ะ",
+        "(เช่น รายละเอียด สเปค ความคุ้มค่า และข้อควรระวัง) แบบตรงไปตรงมา ไม่อ้อมค้อม",
         True,
     ),
     "game_build_tips": (
         "แนะนำแนวทางเล่น / Build",
         "🎮",
-        "ช่วยแนะนำแนวทางการเล่น การจัดสาย/อุปกรณ์ หรือเคล็ดลับสำคัญสำหรับผู้เล่นในเรื่องนี้พร้อมเช็คข้อมูลล่าสุดให้หน่อยค่ะ",
+        "ช่วยแนะนำแนวทางการเล่น การจัดสาย/อุปกรณ์ หรือเคล็ดลับสำคัญสำหรับผู้เล่นในเรื่องนี้พร้อมเช็คข้อมูลล่าสุดให้หน่อย",
         True,
     ),
     "news_impact": (
         "เช็คผลกระทบ & แนวโน้ม",
         "📈",
-        "ช่วยค้นหาอัปเดตล่าสุดและวิเคราะห์ผลกระทบ แนวโน้ม หรือข้อมูลเบื้องหลังเพิ่มเติมของประเด็นนี้ให้หน่อยค่ะ",
+        "ช่วยค้นหาอัปเดตล่าสุดและวิเคราะห์ผลกระทบ แนวโน้ม หรือข้อมูลเบื้องหลังเพิ่มเติมของประเด็นนี้ให้หน่อย",
         True,
     ),
     "character_lore_jokes": (
         "เจาะลึกตัวละคร & มุก",
         "📖",
         "ช่วยอธิบายเจาะลึกเฉพาะความสัมพันธ์ของตัวละครในเรื่อง (Canon lore/นิสัยตัวละคร) และเกร็ดคำศัพท์หรือมุกภาษาญี่ปุ่นในฉากนี้เพิ่มเติม "
-        "โดยไม่ต้องแปลบทสนทนาซ้ำทั้งหมด คงการสะกดชื่อตัวละครและศัพท์เฉพาะให้สอดคล้องกับบริบทก่อนหน้า (ห้ามแปลชื่อเฉพาะตรงตัว และห้ามสร้างตาราง) ค่ะ",
+        "โดยไม่ต้องแปลบทสนทนาซ้ำทั้งหมด คงการสะกดชื่อตัวละครและศัพท์เฉพาะให้สอดคล้องกับบริบทก่อนหน้า (ห้ามแปลชื่อเฉพาะตรงตัว และห้ามสร้างตาราง) ",
         False,
     ),
     "find_artist_works": (
         "หาผลงานอื่นของศิลปิน",
         "🔎",
-        "ช่วยค้นหาข้อมูลเพิ่มเติมเกี่ยวกับศิลปิน ผู้วาด (บัญชี X / Pixiv) แนวผลงาน และซีรีส์ที่เกี่ยวข้องกับโพสต์นี้ให้หน่อยค่ะ "
+        "ช่วยค้นหาข้อมูลเพิ่มเติมเกี่ยวกับศิลปิน ผู้วาด (บัญชี X / Pixiv) แนวผลงาน และซีรีส์ที่เกี่ยวข้องกับโพสต์นี้ให้หน่อย "
         "นำเสนอเป็นย่อหน้าสั้นๆ หรือหัวข้อย่อย (`-`) เท่านั้น ห้ามสร้างตารางเด็ดขาด "
         "หากมีบัญชี X (Twitter) ให้ใส่เป็นลิงก์คลิกได้ในรูปแบบ `[@username](https://x.com/username)` "
-        "คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย และคงชื่อตัวละครให้สอดคล้องกับบริบทก่อนหน้าค่ะ",
+        "คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย และคงชื่อตัวละครให้สอดคล้องกับบริบทก่อนหน้า",
         True,
     ),
     "deep_image_inspect": (
@@ -1021,6 +1141,9 @@ class GeneralAssistantActionView(AutoDisappearingView):
 
     def _make_in_bubble_manga_callback(self):
         async def _callback(interaction: discord.Interaction):
+            await self._run_exclusive(interaction, lambda: _translate(interaction))
+
+        async def _translate(interaction: discord.Interaction):
             est_pages = _estimate_manga_page_count_for_ack(source_message=self.source_message, source_ctx=self.source_ctx)
             ack_text = _format_manga_ack_message(est_pages, "ภาษาไทย", has_link=bool(URL_REGEX.search(self.user_query or "")))
             await interaction.response.send_message(ack_text)
@@ -1054,7 +1177,10 @@ class GeneralAssistantActionView(AutoDisappearingView):
 
     def _make_followup_callback(self, btn_label: str, instruction: str, use_search: bool):
         async def _callback(interaction: discord.Interaction):
-            await self._run_general_followup(interaction, btn_label, instruction, use_search=use_search)
+            await self._run_exclusive(
+                interaction,
+                lambda: self._run_general_followup(interaction, btn_label, instruction, use_search=use_search),
+            )
         return _callback
 
     async def _run_general_followup(
@@ -1308,6 +1434,7 @@ class GeneralAssistantActionView(AutoDisappearingView):
             decision_plan=dec_plan,
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         if answer and is_artist_btn:
             answer = _linkify_x_handles_for_discord(answer, verified_x_handles)
         if answer and not is_failure_or_refusal_reply(answer):
@@ -1315,6 +1442,7 @@ class GeneralAssistantActionView(AutoDisappearingView):
             self.followup_findings.append(f"- [{btn_label}]: {compact_note}")
             self.followup_findings = self.followup_findings[-2:]
         await _deliver_button_followup_cleanly(interaction, answer)
+        await _send_tool_images(interaction, tool_ctx)
 
 
 def build_contextual_suggestion_view(
@@ -1445,7 +1573,7 @@ def build_contextual_suggestion_view(
                 "🏷️",
                 discord.ButtonStyle.primary,
                 "จากสินค้า โมเดล หรือฟิกเกอร์ที่ระบุไว้ในคำตอบก่อนหน้า ช่วยค้นหาข้อมูลรุ่นที่วางจำหน่ายจริง "
-                "ไลน์สินค้า/สเกลที่เป็นไปได้ และราคาตลาดโดยประมาณในไทย (เช่น Shopee / ร้านโมเดล / ราคาเปิดตัว) ให้หน่อยค่ะ",
+                "ไลน์สินค้า/สเกลที่เป็นไปได้ และราคาตลาดโดยประมาณในไทย (เช่น Shopee / ร้านโมเดล / ราคาเปิดตัว) ให้หน่อย",
                 True,
             ),
             (
@@ -1453,14 +1581,14 @@ def build_contextual_suggestion_view(
                 "⚖️",
                 discord.ButtonStyle.secondary,
                 "ช่วยเปรียบเทียบความแตกต่างระหว่างสเกล รุ่นย่อย หรือไลน์สินค้าที่ใกล้เคียงกันของสิ่งนี้ "
-                "(เช่น รายละเอียดงาน ข้อต่อ ขนาด และความคุ้มค่า) แบบตรงไปตรงมา ไม่อ้อมค้อมค่ะ",
+                "(เช่น รายละเอียดงาน ข้อต่อ ขนาด และความคุ้มค่า) แบบตรงไปตรงมา ไม่อ้อมค้อม",
                 True,
             ),
             (
                 "สรุปจุดเด่น & รายละเอียด",
                 "📌",
                 discord.ButtonStyle.secondary,
-                "ช่วยสรุปจุดเด่นทางกายภาพ สเปค หรือดีเทลที่น่าสนใจของสิ่งนี้จากภาพออกมาเป็น 3 ข้อสั้นๆ กระชับๆ ค่ะ",
+                "ช่วยสรุปจุดเด่นทางกายภาพ สเปค หรือดีเทลที่น่าสนใจของสิ่งนี้จากภาพออกมาเป็น 3 ข้อสั้นๆ กระชับๆ ",
                 False,
             ),
         ]
@@ -1474,21 +1602,21 @@ def build_contextual_suggestion_view(
                 "สรุปประเด็นสำคัญ 3 ข้อ",
                 "📌",
                 discord.ButtonStyle.primary,
-                "ช่วยสรุปใจความสำคัญและข้อสรุปหลักจากเอกสาร/เนื้อหานี้ให้กระชับที่สุดเพียง 3 ข้อค่ะ",
+                "ช่วยสรุปใจความสำคัญและข้อสรุปหลักจากเอกสาร/เนื้อหานี้ให้กระชับที่สุดเพียง 3 ข้อ",
                 False,
             ),
             (
                 "สรุปสิ่งที่ต้องทำ",
                 "📋",
                 discord.ButtonStyle.secondary,
-                "ช่วยสรุปขั้นตอนที่ต้องทำ เงื่อนไขสำคัญ หรือรายการเช็กลิสต์ที่เอาไปใช้ต่อได้ทันทีจากเอกสาร/เนื้อหานี้ค่ะ",
+                "ช่วยสรุปขั้นตอนที่ต้องทำ เงื่อนไขสำคัญ หรือรายการเช็กลิสต์ที่เอาไปใช้ต่อได้ทันทีจากเอกสาร/เนื้อหานี้",
                 False,
             ),
             (
                 "เจาะลึกรายละเอียดสำคัญ",
                 "🔍",
                 discord.ButtonStyle.secondary,
-                "ช่วยขยายความรายละเอียดเชิงลึก ตัวเลข เงื่อนไข หรือจุดที่มักถูกมองข้ามในเอกสาร/เนื้อหานี้ให้ชัดเจนขึ้นค่ะ",
+                "ช่วยขยายความรายละเอียดเชิงลึก ตัวเลข เงื่อนไข หรือจุดที่มักถูกมองข้ามในเอกสาร/เนื้อหานี้ให้ชัดเจนขึ้น",
                 False,
             ),
         ]
@@ -1514,7 +1642,7 @@ def build_contextual_suggestion_view(
                     "📖",
                     discord.ButtonStyle.secondary,
                     "ช่วยอธิบายเจาะลึกเฉพาะความสัมพันธ์ของตัวละครในเรื่อง (Canon lore/นิสัยตัวละคร) และเกร็ดคำศัพท์หรือมุกภาษาญี่ปุ่นในฉากนี้เพิ่มเติม "
-                    "โดยไม่ต้องแปลบทสนทนาซ้ำทั้งหมด คงการสะกดชื่อตัวละครและศัพท์เฉพาะให้สอดคล้องกับบริบทก่อนหน้า (ห้ามแปลชื่อเฉพาะตรงตัว และห้ามสร้างตาราง) ค่ะ",
+                    "โดยไม่ต้องแปลบทสนทนาซ้ำทั้งหมด คงการสะกดชื่อตัวละครและศัพท์เฉพาะให้สอดคล้องกับบริบทก่อนหน้า (ห้ามแปลชื่อเฉพาะตรงตัว และห้ามสร้างตาราง) ",
                     False,
                 )
             )
@@ -1534,7 +1662,7 @@ def build_contextual_suggestion_view(
                     "เจาะลึกเนื้อเรื่อง & ตัวละคร",
                     "📖",
                     discord.ButtonStyle.primary,
-                    "ช่วยค้นหาข้อมูลและอธิบายเจาะลึกเรื่องย่อ ตัวละครหลัก และข้อมูลผู้แต่งของเรื่องนี้เพิ่มเติม โดยอ้างอิงเฉพาะข้อเท็จจริงที่มีหลักฐานยืนยัน (ห้ามแต่งข้อมูลเองและห้ามสร้างตาราง) ค่ะ",
+                    "ช่วยค้นหาข้อมูลและอธิบายเจาะลึกเรื่องย่อ ตัวละครหลัก และข้อมูลผู้แต่งของเรื่องนี้เพิ่มเติม โดยอ้างอิงเฉพาะข้อเท็จจริงที่มีหลักฐานยืนยัน (ห้ามแต่งข้อมูลเองและห้ามสร้างตาราง) ",
                     True,
                 )
             )
@@ -1544,10 +1672,10 @@ def build_contextual_suggestion_view(
                 "หาผลงานอื่นของศิลปิน",
                 "🔍",
                 discord.ButtonStyle.secondary,
-                "ช่วยค้นหาข้อมูลเพิ่มเติมเกี่ยวกับศิลปิน ผู้วาด (บัญชี X / Pixiv) แนวผลงาน และซีรีส์ที่เกี่ยวข้องกับโพสต์นี้ให้หน่อยค่ะ "
+                "ช่วยค้นหาข้อมูลเพิ่มเติมเกี่ยวกับศิลปิน ผู้วาด (บัญชี X / Pixiv) แนวผลงาน และซีรีส์ที่เกี่ยวข้องกับโพสต์นี้ให้หน่อย "
                 "นำเสนอเป็นย่อหน้าสั้นๆ หรือหัวข้อย่อย (`-`) เท่านั้น ห้ามสร้างตารางเด็ดขาด "
                 "หากมีบัญชี X (Twitter) ให้ใส่เป็นลิงก์คลิกได้ในรูปแบบ `[@username](https://x.com/username)` "
-                "คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย และคงชื่อตัวละครให้สอดคล้องกับบริบทก่อนหน้าค่ะ",
+                "คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย และคงชื่อตัวละครให้สอดคล้องกับบริบทก่อนหน้า",
                 True,
             )
         )
@@ -1561,21 +1689,21 @@ def build_contextual_suggestion_view(
                 "แนะนำแนวทางเล่น / Build",
                 "🎮",
                 discord.ButtonStyle.primary,
-                "ช่วยแนะนำแนวทางการเล่น การจัดสาย/อุปกรณ์ หรือเคล็ดลับสำคัญสำหรับผู้เล่นในเรื่องนี้พร้อมเช็คข้อมูลล่าสุดให้หน่อยค่ะ",
+                "ช่วยแนะนำแนวทางการเล่น การจัดสาย/อุปกรณ์ หรือเคล็ดลับสำคัญสำหรับผู้เล่นในเรื่องนี้พร้อมเช็คข้อมูลล่าสุดให้หน่อย",
                 True,
             ),
             (
                 "เทียบข้อดี-ข้อเสีย",
                 "⚖️",
                 discord.ButtonStyle.secondary,
-                "ช่วยวิเคราะห์จุดเด่น ข้อด้อย และความคุ้มค่าของเกม/สายการเล่นนี้แบบตรงไปตรงมา ไม่อ้อมค้อมให้หน่อยค่ะ",
+                "ช่วยวิเคราะห์จุดเด่น ข้อด้อย และความคุ้มค่าของเกม/สายการเล่นนี้แบบตรงไปตรงมา ไม่อ้อมค้อมให้หน่อย",
                 True,
             ),
             (
                 "สรุปสั้น 3 ข้อ",
                 "📌",
                 discord.ButtonStyle.secondary,
-                "ช่วยสรุปใจความสำคัญจากคำตอบเมื่อครู่ให้กระชับที่สุดเพียง 3 ข้อค่ะ",
+                "ช่วยสรุปใจความสำคัญจากคำตอบเมื่อครู่ให้กระชับที่สุดเพียง 3 ข้อ",
                 False,
             ),
         ]
@@ -1589,21 +1717,21 @@ def build_contextual_suggestion_view(
                 "เช็คผลกระทบ & แนวโน้ม",
                 "📈",
                 discord.ButtonStyle.primary,
-                "ช่วยค้นหาอัปเดตล่าสุดและวิเคราะห์ผลกระทบหรือแนวโน้มที่อาจจะเกิดขึ้นต่อจากข่าวนี้ให้หน่อยค่ะ",
+                "ช่วยค้นหาอัปเดตล่าสุดและวิเคราะห์ผลกระทบหรือแนวโน้มที่อาจจะเกิดขึ้นต่อจากข่าวนี้ให้หน่อย",
                 True,
             ),
             (
                 "สรุปสั้น 3 ข้อ",
                 "📌",
                 discord.ButtonStyle.secondary,
-                "ช่วยสรุปข้อเท็จจริงสำคัญจากข่าวนี้ออกมาเป็น 3 ข้อสั้นๆ อ่านจบใน 10 วินาทีค่ะ",
+                "ช่วยสรุปข้อเท็จจริงสำคัญจากข่าวนี้ออกมาเป็น 3 ข้อสั้นๆ อ่านจบใน 10 วินาที",
                 False,
             ),
             (
                 "เช็คข้อมูลเพิ่มเติม",
                 "🔍",
                 discord.ButtonStyle.secondary,
-                "ช่วยค้นหาข้อมูลเบื้องหลังและเช็คข้อเท็จจริงเพิ่มเติมของประเด็นนี้ให้หน่อยค่ะ",
+                "ช่วยค้นหาข้อมูลเบื้องหลังและเช็คข้อเท็จจริงเพิ่มเติมของประเด็นนี้ให้หน่อย",
                 True,
             ),
         ]
@@ -1616,21 +1744,21 @@ def build_contextual_suggestion_view(
             "เทียบข้อดี-ข้อเสีย",
             "⚖️",
             discord.ButtonStyle.primary,
-            "ช่วยวิเคราะห์ข้อดี ข้อเสีย ความคุ้มค่า และข้อควรระวังของเรื่องนี้แบบตรงไปตรงมา ไม่อ้อมค้อมให้หน่อยค่ะ",
+            "ช่วยวิเคราะห์ข้อดี ข้อเสีย ความคุ้มค่า และข้อควรระวังของเรื่องนี้แบบตรงไปตรงมา ไม่อ้อมค้อมให้หน่อย",
             True,
         ),
         (
             "เสนอตัวเลือก / มุมมองเพิ่ม",
             "💡",
             discord.ButtonStyle.secondary,
-            "จากเรื่องที่คุยกันเมื่อครู่ ช่วยเสนอทางเลือกอื่นที่น่าสนใจกว่า หรือมุมมองและข้อควรระวังที่ฉันควรรู้เพิ่มเติมให้หน่อยค่ะ",
+            "จากเรื่องที่คุยกันเมื่อครู่ ช่วยเสนอทางเลือกอื่นที่น่าสนใจกว่า หรือมุมมองและข้อควรระวังที่ควรรู้เพิ่มเติมให้หน่อย",
             True,
         ),
         (
             "สรุปสั้น 3 ข้อ",
             "📌",
             discord.ButtonStyle.secondary,
-            "ช่วยสรุปใจความสำคัญจากคำตอบเมื่อครู่ให้กระชับที่สุดเพียง 3 ข้อ (Bullet points) ค่ะ",
+            "ช่วยสรุปใจความสำคัญจากคำตอบเมื่อครู่ให้กระชับที่สุดเพียง 3 ข้อ (Bullet points)",
             False,
         ),
     ]
@@ -1655,28 +1783,28 @@ class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำ
         style=discord.TextStyle.paragraph,
         placeholder="ข้อมูลถาวรที่ไม่ให้ถูกลบอัตโนมัติ (เช่น สเปคคอม, กาแฟที่ชอบ, งานที่ทำ)",
         required=False,
-        max_length=900,
+        max_length=2400,
     )
     favorite_topics_input = discord.ui.TextInput(
-        label="หัวข้อที่ชอบ (คั่นด้วยจุลภาค ,)",
+        label="หัวข้อที่ชอบ (แยกบรรทัดหรือ ,)",
         style=discord.TextStyle.paragraph,
         placeholder="เช่น PSO2 NGS, Anime & Manga, Software & Coding",
         required=False,
-        max_length=400,
+        max_length=1200,
     )
     custom_notes_input = discord.ui.TextInput(
         label="บันทึกระยะสั้น (แยกบรรทัดหรือ ;)",
         style=discord.TextStyle.paragraph,
         placeholder="พิมพ์บันทึกระยะสั้นทีละบรรทัด หรือคั่นด้วย ;",
         required=False,
-        max_length=800,
+        max_length=2300,
     )
     recent_topics_input = discord.ui.TextInput(
         label="เรื่องที่คุยล่าสุด (แยกบรรทัดหรือ ;)",
         style=discord.TextStyle.paragraph,
         placeholder="พิมพ์หัวข้อที่คุยล่าสุดทีละบรรทัด หรือคั่นด้วย ;",
         required=False,
-        max_length=500,
+        max_length=1100,
     )
 
     def __init__(self, target_uid: str):
@@ -1685,10 +1813,11 @@ class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำ
         prof = ensure_user_profile_exists(self.target_uid)
         # Clamp every default strictly to its TextInput max_length to prevent HTTP 400
         self.display_name_input.default = str(prof.get("display_name") or "")[:36]
-        self.pinned_facts_input.default = "\n".join(prof.get("pinned_facts") or [])[:900]
-        self.favorite_topics_input.default = ", ".join(prof.get("favorite_topics") or [])[:400]
-        self.custom_notes_input.default = "\n".join(prof.get("custom_notes") or [])[:800]
-        self.recent_topics_input.default = "\n".join(prof.get("recent_topics") or [])[:500]
+        # One item per line, so items containing "," or ";" survive a save
+        self.pinned_facts_input.default = "\n".join(prof.get("pinned_facts") or [])[:2400]
+        self.favorite_topics_input.default = "\n".join(prof.get("favorite_topics") or [])[:1200]
+        self.custom_notes_input.default = "\n".join(prof.get("custom_notes") or [])[:2300]
+        self.recent_topics_input.default = "\n".join(prof.get("recent_topics") or [])[:1100]
 
     async def on_submit(self, interaction: discord.Interaction):
         # Defer immediately BEFORE Discord cloud backup so slow network never hits the 3-second limit!
@@ -1700,10 +1829,17 @@ class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำ
         raw_notes = self.custom_notes_input.value.strip()
         raw_recents = self.recent_topics_input.value.strip()
 
-        new_pinned = [x.strip() for x in re.split(r"[;\n]+", raw_pinned) if x.strip()] if raw_pinned else []
-        new_favs = [x.strip() for x in re.split(r"[,;،\n]+", raw_favs) if x.strip()] if raw_favs else []
-        new_notes = [x.strip() for x in re.split(r"[;\n]+", raw_notes) if x.strip()] if raw_notes else []
-        new_recents = [x.strip() for x in re.split(r"[;\n]+", raw_recents) if x.strip()] if raw_recents else []
+        def _items(raw: str, default: str | None, separators: str) -> list[str] | None:
+            # None leaves an untouched field exactly as stored
+            if raw == str(default or "").strip():
+                return None
+            pattern = r"\n+" if "\n" in raw else separators
+            return [x.strip() for x in re.split(pattern, raw) if x.strip()]
+
+        new_pinned = _items(raw_pinned, self.pinned_facts_input.default, r"[;\n]+")
+        new_favs = _items(raw_favs, self.favorite_topics_input.default, r"[,;،\n]+")
+        new_notes = _items(raw_notes, self.custom_notes_input.default, r"[;\n]+")
+        new_recents = _items(raw_recents, self.recent_topics_input.default, r"[;\n]+")
 
         await update_user_memory_fields(
             self.target_uid,
@@ -1761,7 +1897,22 @@ class MemoryActionView(AutoDisappearingView):
         card_text = format_user_memory_card(
             self.target_uid, header_title="ล้างรายการเรื่องที่คุยล่าสุดเรียบร้อยแล้วค่ะ"
         )
-        await _safe_edit_or_followup_after_defer(interaction, card_text, self, ephemeral=(interaction.guild is not None))
+        await self._send_card_privately(interaction, card_text)
+
+    async def _send_card_privately(self, interaction: discord.Interaction, card_text: str) -> None:
+        """Edits in place only where the message is already private; a public answer is never replaced."""
+        if interaction.guild is None or interaction.message.flags.ephemeral:
+            await _safe_edit_or_followup_after_defer(
+                interaction, card_text, self, ephemeral=(interaction.guild is not None)
+            )
+            return
+        await _send_interaction_with_auto_view(
+            interaction,
+            card_text,
+            MemoryActionView(requester_id=interaction.user.id, target_uid=self.target_uid),
+            allow_view_on_error=True,
+            ephemeral=True,
+        )
 
     @discord.ui.button(label="รีเซ็ตความจำ", style=discord.ButtonStyle.danger, emoji="🗑️")
     async def btn_reset_memory(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1776,7 +1927,7 @@ class MemoryActionView(AutoDisappearingView):
         card_text = format_user_memory_card(
             self.target_uid, header_title="รีเซ็ตความจำถาวรเรียบร้อยแล้วค่ะ (คงข้อมูล OT ไว้ให้ครบ)"
         )
-        await _safe_edit_or_followup_after_defer(interaction, card_text, self, ephemeral=(interaction.guild is not None))
+        await self._send_card_privately(interaction, card_text)
 
 
 def parse_memory_record_metadata(mem_reply_text: str) -> str:
@@ -1810,6 +1961,7 @@ class OTEditModal(discord.ui.Modal, title="แก้ไขรายการบ�
 
     def __init__(self, default_date: str = "", default_slot: str = "", default_detail: str = ""):
         super().__init__()
+        self.original_date = str(default_date or "")
         if default_date:
             self.date_input.default = str(default_date)[:16]
         if default_slot:
@@ -1819,6 +1971,16 @@ class OTEditModal(discord.ui.Modal, title="แก้ไขรายการบ�
 
     async def on_submit(self, interaction: discord.Interaction):
         await interaction.response.defer(thinking=True)
+        # An unreadable date would be saved as today and then replace the original record
+        new_key = _parse_stored_ot_date(self.date_input.value.strip())
+        try:
+            datetime(*(new_key or (0, 0, 0)))
+        except ValueError:
+            await _safe_send_ephemeral_error(
+                interaction,
+                "อ่านวันที่ไม่ได้ค่ะ กรุณาใส่เป็น DD/MM/YYYY (เช่น 17/11/2569) รายการเดิมยังอยู่นะคะ",
+            )
+            return
         cmd_str = f"จด OT {self.date_input.value.strip()} {self.time_input.value.strip()} {self.detail_input.value.strip()}"
 
         class _ProxyMsg:
@@ -1829,6 +1991,13 @@ class OTEditModal(discord.ui.Modal, title="แก้ไขรายการบ�
 
         reply = await process_ot_request(_ProxyMsg(interaction), cmd_str)
         rec_date, rec_slot, rec_detail = parse_ot_record_metadata(reply)
+        # The user moved the record to another date: drop the old one only after the new one saved
+        old_key = _parse_stored_ot_date(self.original_date) if self.original_date else None
+        prof = user_profiles.get(str(interaction.user.id))
+        if rec_date and prof and old_key and new_key != old_key and _parse_stored_ot_date(rec_date) == new_key:
+            if _delete_ot_entries(prof, self.original_date):
+                await save_user_profiles_local_async()
+                await backup_user_profiles_to_discord(force=True)
         view = (
             OTActionView(
                 owner_id=interaction.user.id,
@@ -1912,12 +2081,7 @@ class OTActionView(AutoDisappearingView):
             await interaction.response.send_message("ไม่พบข้อมูลรายการที่จะลบค่ะ", ephemeral=True)
             return
         await interaction.response.defer()
-        target_key = _parse_stored_ot_date(self.record_date)
-        ot_logs = list(prof.get("ot_logs") or [])
-        new_logs = [e for e in ot_logs if _parse_stored_ot_date(e.get("date", "")) != target_key]
-        if len(new_logs) < len(ot_logs):
-            prof["ot_logs"] = new_logs
-            mark_ot_date_deleted(prof, self.record_date)
+        if _delete_ot_entries(prof, self.record_date):
             await save_user_profiles_local_async()
             await backup_user_profiles_to_discord(force=True)
             self.stop()
@@ -1935,8 +2099,9 @@ class OTActionView(AutoDisappearingView):
 
 def parse_ot_record_metadata(ot_reply_text: str) -> tuple[str, str, str]:
     m = re.search(
-        r"\[OT_RECORD:\s*uid=\d+\s*\|\s*date=([0-9/\-]+)\s*\|\s*slot=([0-9:.]+-[0-9:.]+)\s*\|\s*hours=[0-9.]+\s*\|\s*detail=(.+?)\]",
+        r"\[OT_RECORD:\s*uid=\d+\s*\|\s*date=([0-9/\-]+)\s*\|\s*slot=([0-9:.]+-[0-9:.]+)\s*\|\s*hours=[0-9.]+\s*\|\s*detail=(.+)\]\s*$",
         ot_reply_text or "",
+        re.MULTILINE,
     )
     if not m:
         return "", "", ""
@@ -1946,13 +2111,26 @@ def parse_ot_record_metadata(ot_reply_text: str) -> tuple[str, str, str]:
 # ==============================================================================
 # 5. NATIVE SLASH COMMANDS & RIGHT-CLICK CONTEXT MENUS
 # ==============================================================================
-def register_app_commands(bot: discord.ext.commands.Bot):
+def register_app_commands(bot: commands.Bot):
+    async def _refusal_reason(interaction: discord.Interaction) -> str:
+        if ALLOWED_GUILD_IDS and interaction.guild is not None and interaction.guild.id not in ALLOWED_GUILD_IDS:
+            return "เซิร์ฟเวอร์นี้ยังไม่ได้เปิดสิทธิ์ให้ฉันใช้งานนะคะ"
+        if interaction.guild is None and not await is_dm_user_allowed(bot, interaction.user):
+            return "ข้อความส่วนตัวเปิดให้เฉพาะสมาชิกของเซิร์ฟเวอร์ที่ได้รับสิทธิ์ค่ะ"
+        # An interaction must be answered within 3s, so refuse instead of waiting for the restore
+        restore_done = getattr(bot, "_restore_done", None)
+        if not state.profiles_restored and getattr(bot, "ws", None) is not None and restore_done is not None:
+            if not restore_done.is_set():
+                return "ระบบกำลังเริ่มทำงานค่ะ ลองใหม่อีกครู่หนึ่งนะคะ"
+        if not is_owner_user(interaction.user) and not allow_user_request(interaction.user.id):
+            return "ส่งมาถี่เกินไปแล้วค่ะ เว้นสักครู่แล้วค่อยลองใหม่นะคะ"
+        return ""
+
     async def _verify_allowed_guild_interaction(interaction: discord.Interaction) -> bool:
-        if not ALLOWED_GUILD_IDS or interaction.guild is None or interaction.guild.id in ALLOWED_GUILD_IDS:
+        reason = await _refusal_reason(interaction)
+        if not reason:
             return True
-        await _safe_send_ephemeral_error(
-            interaction, "เซิร์ฟเวอร์นี้ยังไม่ได้เปิดสิทธิ์ให้ฉันใช้งานนะคะ"
-        )
+        await _safe_send_ephemeral_error(interaction, reason)
         return False
 
     bot.tree.interaction_check = _verify_allowed_guild_interaction
@@ -2060,6 +2238,18 @@ def register_app_commands(bot: discord.ext.commands.Bot):
         focus: str = "auto",
         attachment: discord.Attachment | None = None,
     ):
+        # Refused before the public defer, so the notice stays private. Text is capped lower than
+        # binary formats because it is decoded whole on a 512 MB host.
+        if attachment is not None:
+            binary = attachment.filename.lower().endswith(IMAGE_EXTENSIONS + (".pdf", ".docx", ".xlsx"))
+            limit_mb = 25 if binary else 2
+            if attachment.size > limit_mb * 1024 * 1024:
+                size_mb = round(attachment.size / (1024 * 1024), 2)
+                await interaction.response.send_message(
+                    f"ไฟล์ `{attachment.filename}` ใหญ่เกิน {limit_mb} MB ค่ะ (`{size_mb} MB`) ลองตัดแบ่งไฟล์หรือส่งเฉพาะส่วนที่เกี่ยวข้องมานะคะ",
+                    ephemeral=True,
+                )
+                return
         await interaction.response.defer(thinking=True)
         focus_notes = {
             "java_spring": "[Focus: Java 17/21, Maven pom.xml, Spring Boot, @Transactional, JPA/Hibernate N+1, and Exception Handling]",
@@ -2071,13 +2261,6 @@ def register_app_commands(bot: discord.ext.commands.Bot):
 
         att_block = ""
         if attachment is not None:
-            if attachment.size > 25 * 1024 * 1024:
-                size_mb = round(attachment.size / (1024 * 1024), 2)
-                await interaction.followup.send(
-                    f"ไฟล์ `{attachment.filename}` ใหญ่เกิน 25 MB ค่ะ (`{size_mb} MB`) ลองตัดแบ่งไฟล์หรือส่งเฉพาะส่วนที่เกี่ยวข้องมานะคะ",
-                    ephemeral=True,
-                )
-                return
             raw_b = await attachment.read()
             fname = attachment.filename.lower()
             if fname.endswith(IMAGE_EXTENSIONS):
@@ -2094,7 +2277,11 @@ def register_app_commands(bot: discord.ext.commands.Bot):
                 att_block = f"\n\n=== Attached Excel: `{attachment.filename}` ===\n{xls_txt}"
             else:
                 decoded = raw_b.decode("utf-8", errors="replace")
-                formatted = format_code_or_log_attachment(decoded, is_log=fname.endswith(".log"))
+                formatted = format_code_or_log_attachment(
+                    decoded,
+                    is_log=fname.endswith(".log"),
+                    is_source=fname.endswith(CODE_AND_LOG_EXTENSIONS) and not fname.endswith(".log"),
+                )
                 att_block = f"\n\n=== Attached File: `{attachment.filename}` ===\n```\n{formatted}\n```"
 
         full_prompt = f"{prefix}{prompt}{att_block}"
@@ -2117,14 +2304,17 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             decision_plan={"route": "code", "route_confidence": 0.99, "needs_web_search": False, "search_confidence": 0.99},
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         view = (
             CodeReviewActionView(interaction.user.id, interaction.channel_id, prompt, answer)
             if should_attach_interactive_view(prompt, answer, use_coder=True, extracted_ctx=att_block)
             else None
         )
         await _send_interaction_with_auto_view(
-            interaction, answer, view, chunked_header="❄️ ดูให้เรียบร้อยแล้วค่ะ:"
+            interaction, answer, _with_reminder_view(tool_ctx, interaction.user.id, view),
+            chunked_header="❄️ ดูให้เรียบร้อยแล้วค่ะ:"
         )
+        await _send_tool_images(interaction, tool_ctx)
 
     @bot.tree.command(name="ot", description="บันทึกเวลาทำ OT, แก้ไข, ลบ หรือดูตารางสรุปรายเดือน")
     @app_commands.describe(
@@ -2212,14 +2402,17 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             decision_plan=dec_plan,
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         view = (
             build_contextual_suggestion_view(interaction.channel_id, query, answer, decision_plan=dec_plan)
             if should_attach_interactive_view(query, answer, did_search=did_search, decision_plan=dec_plan)
             else None
         )
         await _send_interaction_with_auto_view(
-            interaction, answer, view, chunked_header="❄️ ข้อมูลจาก Yukipedia พร้อมแล้วค่ะ:"
+            interaction, answer, _with_reminder_view(tool_ctx, interaction.user.id, view),
+            chunked_header="❄️ ข้อมูลจาก Yukipedia พร้อมแล้วค่ะ:"
         )
+        await _send_tool_images(interaction, tool_ctx)
 
     @bot.tree.command(name="source", description="หาที่มาของรูปภาพ, งานวาด, อนิเมะ หรือโพสต์จากไฟล์แนบหรือลิงก์ (X/Pixiv/Embed)")
     @app_commands.describe(
@@ -2270,7 +2463,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
         user_q = question.strip() or (
             "ช่วยระบุที่มาของภาพและลิงก์นี้อย่างละเอียด: "
             "หากเป็นภาพวาด/อนิเมะ/มังงะ ให้บอกชื่อเรื่อง ชื่อตัวละคร ตอนที่/Chapter ชื่อผู้วาด และแนบลิงก์ที่มา (เช่น Pixiv/X/MyAnimeList) ถ้ามี "
-            "หากเป็นภาพถ่ายสิ่งของหรืออุปกรณ์ ให้ระบุยี่ห้อ รุ่น และรายละเอียดสำคัญของสิ่งนั้นค่ะ"
+            "หากเป็นภาพถ่ายสิ่งของหรืออุปกรณ์ ให้ระบุยี่ห้อ รุ่น และรายละเอียดสำคัญของสิ่งนั้น"
         )
         tool_ctx = ToolExecutionContext(
             channel_id=interaction.channel_id,
@@ -2291,6 +2484,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             decision_plan=dec_plan,
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         view = (
             build_contextual_suggestion_view(
                 interaction.channel_id,
@@ -2306,8 +2500,10 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             else None
         )
         await _send_interaction_with_auto_view(
-            interaction, answer, view, chunked_header="❄️ เช็คที่มาให้แล้วค่ะ:"
+            interaction, answer, _with_reminder_view(tool_ctx, interaction.user.id, view),
+            chunked_header="❄️ เช็คที่มาให้แล้วค่ะ:"
         )
+        await _send_tool_images(interaction, tool_ctx)
 
     @bot.tree.command(name="manga", description="แปลหน้ามังงะในช่องคำพูดพร้อมใส่คำแปลลงในภาพ (รองรับสูงสุด 12 ไฟล์แนบ หรือสูงสุด 24 หน้าจากลิงก์ X/Pixiv)")
     @app_commands.describe(
@@ -2420,14 +2616,17 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             decision_plan={"route": "code", "route_confidence": 0.99, "needs_web_search": False, "search_confidence": 0.99},
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         view = (
             CodeReviewActionView(interaction.user.id, interaction.channel_id, base_text, answer)
             if should_attach_interactive_view(base_text, answer, use_coder=True, extracted_ctx=extracted_ctx)
             else None
         )
         await _send_interaction_with_auto_view(
-            interaction, answer, view, chunked_header="❄️ ดูโค้ดให้เรียบร้อยแล้วค่ะ:"
+            interaction, answer, _with_reminder_view(tool_ctx, interaction.user.id, view),
+            chunked_header="❄️ ดูโค้ดให้เรียบร้อยแล้วค่ะ:"
         )
+        await _send_tool_images(interaction, tool_ctx)
 
     @bot.tree.context_menu(name="Yukipedia Fact-Check / Summary")
     async def ctx_yukipedia_summary(interaction: discord.Interaction, message: discord.Message):
@@ -2462,6 +2661,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             decision_plan=dec_plan,
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         view = (
             build_contextual_suggestion_view(
                 interaction.channel_id,
@@ -2477,8 +2677,10 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             else None
         )
         await _send_interaction_with_auto_view(
-            interaction, answer, view, chunked_header="❄️ สรุปข้อมูลให้เรียบร้อยแล้วค่ะ:"
+            interaction, answer, _with_reminder_view(tool_ctx, interaction.user.id, view),
+            chunked_header="❄️ สรุปข้อมูลให้เรียบร้อยแล้วค่ะ:"
         )
+        await _send_tool_images(interaction, tool_ctx)
 
     @bot.tree.context_menu(name="Find Image / Link Source")
     async def ctx_find_source(interaction: discord.Interaction, message: discord.Message):
@@ -2501,7 +2703,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
         user_q = (
             "ช่วยระบุที่มาของภาพและลิงก์นี้อย่างละเอียด: "
             "หากเป็นภาพวาด/อนิเมะ/มังงะ ให้บอกชื่อเรื่อง ชื่อตัวละคร ตอนที่/Chapter ชื่อผู้วาด และแนบลิงก์ที่มา (เช่น Pixiv/X/MyAnimeList) ถ้ามี "
-            "หากเป็นภาพถ่ายสิ่งของหรืออุปกรณ์ ให้ระบุยี่ห้อ รุ่น และรายละเอียดสำคัญของสิ่งนั้นค่ะ"
+            "หากเป็นภาพถ่ายสิ่งของหรืออุปกรณ์ ให้ระบุยี่ห้อ รุ่น และรายละเอียดสำคัญของสิ่งนั้น"
         )
         tool_ctx = ToolExecutionContext(
             channel_id=interaction.channel_id,
@@ -2523,6 +2725,7 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             decision_plan=dec_plan,
             tool_ctx=tool_ctx,
         )
+        answer = defuse_ot_markers(answer, tool_ctx)
         view = (
             build_contextual_suggestion_view(
                 interaction.channel_id,
@@ -2538,8 +2741,10 @@ def register_app_commands(bot: discord.ext.commands.Bot):
             else None
         )
         await _send_interaction_with_auto_view(
-            interaction, answer, view, chunked_header="❄️ เช็คที่มาให้แล้วค่ะ:"
+            interaction, answer, _with_reminder_view(tool_ctx, interaction.user.id, view),
+            chunked_header="❄️ เช็คที่มาให้แล้วค่ะ:"
         )
+        await _send_tool_images(interaction, tool_ctx)
 
     @bot.tree.context_menu(name="Translate Manga Page (TH)")
     async def ctx_translate_manga_th(interaction: discord.Interaction, message: discord.Message):

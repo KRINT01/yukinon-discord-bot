@@ -32,7 +32,13 @@ from config import (
     api_log,
     get_http_session,
 )
-from persona_rules import CF_IN_CHARACTER_SUFFIX, oss_persona_lock
+from persona_rules import (
+    CF_IN_CHARACTER_SUFFIX,
+    casual_voice_summary,
+    oss_persona_lock,
+    tool_honesty_rule,
+    untrusted_data_rule,
+)
 from tools import (
     GEMINI_TOOLS_BY_MODE,
     OPENAI_TOOLS_BY_MODE,
@@ -239,7 +245,7 @@ def _adapt_messages_for_oss_fallback(
         is_english_query = bool(
             first_user_para
             and not re.search(r"[\u0E00-\u0E7F]", first_user_para)
-            and len(re.findall(r"[A-Za-z]", first_user_para)) >= 12
+            and len(re.findall(r"[A-Za-z]", first_user_para)) >= 2
         )
         lock_mode = "code" if is_coding else ("voice" if is_voice else "general")
         lock_note = oss_persona_lock(
@@ -250,6 +256,48 @@ def _adapt_messages_for_oss_fallback(
         )
         adapted[0]["content"] = sys_txt.strip() + lock_note
     return adapted
+
+
+def _trim_middle(text: str, max_chars: int) -> str:
+    """Trims the middle of an over-long turn: instructions and search results are appended at the END."""
+    if len(text) <= max_chars:
+        return text
+    marker = "\n\n... [ trimmed middle context to fit model limit ] ...\n\n"
+    keep = max(0, max_chars - len(marker))
+    head = keep // 2
+    return f"{text[:head]}{marker}{text[len(text) - (keep - head):]}"
+
+
+def _gemini_headers() -> dict:
+    """API key goes in a header so it never appears in a URL quoted by an exception message."""
+    return {"x-goog-api-key": GEMINI_API_KEY}
+
+
+def _shrink_system_for_groq(messages: list, is_coding: bool, is_voice: bool) -> list:
+    """
+    Replaces an over-budget persona prompt with the short persona lock plus the current speaker rules.
+    Without this the user's own question is cut and the request still exceeds Groq's per-minute limit.
+    """
+    if not messages or messages[0].get("role") != "system":
+        return messages
+    sys_txt = str(messages[0].get("content") or "")
+    speaker = ""
+    marker = sys_txt.find("Current Speaker Rules")
+    if marker >= 0:
+        speaker = sys_txt[max(0, sys_txt.rfind("###", 0, marker)):][:1800]
+    user_txt = next((str(m.get("content") or "") for m in reversed(messages) if m.get("role") == "user"), "")
+    first_para = user_txt[:500].split("\n\n")[0]
+    lock = oss_persona_lock(
+        "code" if is_coding else ("voice" if is_voice else "general"),
+        is_english=bool(first_para and not re.search(r"[\u0E00-\u0E7F]", first_para) and re.search(r"[A-Za-z]{2}", first_para)),
+        is_member="SERVER MEMBER" in sys_txt,
+        strict_no_tables="Strict Mode" in sys_txt,
+    )
+    short = (
+        f"You are Yukino Yukinoshita. {untrusted_data_rule()} {tool_honesty_rule()}"
+        f"{'' if (is_coding or is_voice) else ' ' + casual_voice_summary()}{lock}\n\n{speaker}"
+    ).strip()
+    return [{"role": "system", "content": short}] + list(messages[1:])
 
 
 def _convert_messages_to_gemini_contents(
@@ -281,7 +329,7 @@ def _convert_messages_to_gemini_contents(
 
     contents: list[dict] = []
     for r_role, r_txt in raw_turns:
-        trimmed = r_txt[:max_turn_chars]
+        trimmed = _trim_middle(r_txt, max_turn_chars)
         if contents and contents[-1]["role"] == r_role:
             contents[-1]["parts"][0]["text"] += f"\n\n{trimmed}"
         else:
@@ -432,7 +480,7 @@ async def call_gemini_hydrogen_generate(
     model_id = GEMINI_HEAVY_MODEL
     url = clean_url(
         f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
-        f"{model_id}:generateContent?key={GEMINI_API_KEY}"
+        f"{model_id}:generateContent"
     )
     work_payload = _adapt_gemini_thinking_config_for_model(payload, model_id)
     session = get_http_session()
@@ -440,6 +488,8 @@ async def call_gemini_hydrogen_generate(
     for attempt in range(2):
         t0 = time.monotonic()
         hb_task = None
+        # Recorded before the request so failed and concurrent calls count against the 5 RPM guard
+        _record_gemini_hydrogen_call()
         if on_heavy_status is not None:
             async def _hydrogen_slow_tick():
                 try:
@@ -454,7 +504,7 @@ async def call_gemini_hydrogen_generate(
 
         try:
             async with session.post(
-                url, json=work_payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
+                url, headers=_gemini_headers(), json=work_payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
             ) as resp:
                 status = resp.status
                 body_text = await resp.text()
@@ -474,9 +524,12 @@ async def call_gemini_hydrogen_generate(
                     pass
 
         if status == 200:
-            _record_gemini_hydrogen_call()
             state.record_provider_call("gemini_hydrogen")
-            parsed = json.loads(body_text)
+            try:
+                parsed = json.loads(body_text)
+            except ValueError:
+                api_log(f"Gemini Hydrogen ({purpose}) -> {model_id} 200 with invalid JSON; falling back")
+                return None
             cache_note = _record_gemini_usage_cache(parsed)
             api_log(f"Gemini Hydrogen ({purpose}) -> {model_id} 200 OK ({elapsed:.2f}s{cache_note})")
             return parsed
@@ -495,7 +548,7 @@ async def call_gemini_hydrogen_generate(
 
         if status == 429:
             state.gemini_hydrogen_cooldown_until = time.time() + 75.0
-        elif status in (404, 400, 500, 503):
+        elif status in (404, 500, 503):
             state.gemini_hydrogen_cooldown_until = time.time() + 180.0
 
         api_log(
@@ -589,11 +642,11 @@ async def _fetch_google_ai_studio_model_names(force_remote: bool = False) -> lis
         return _GOOGLE_ALL_MODELS_CACHE
 
     list_url = clean_url(
-        f"{HTTPS}generativelanguage.googleapis.com/v1beta/models?key={GEMINI_API_KEY}"
+        f"{HTTPS}generativelanguage.googleapis.com/v1beta/models"
     )
     try:
         session = get_http_session()
-        async with session.get(list_url, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+        async with session.get(list_url, headers=_gemini_headers(), timeout=aiohttp.ClientTimeout(total=10)) as resp:
             if resp.status == 200:
                 data = await resp.json()
                 names = []
@@ -607,7 +660,7 @@ async def _fetch_google_ai_studio_model_names(force_remote: bool = False) -> lis
                     _GOOGLE_ALL_MODELS_CACHE = names
                     _GOOGLE_ALL_MODELS_TS = now
     except Exception as e:
-        print(f"Google AI Studio model catalog warning: {e}")
+        print(f"Google AI Studio model catalog warning: {type(e).__name__}")
     return _GOOGLE_ALL_MODELS_CACHE
 
 
@@ -806,7 +859,7 @@ async def call_gemma_ai_studio_chat(
 
         url = clean_url(
             f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_id}:generateContent?key={GEMINI_API_KEY}"
+            f"{model_id}:generateContent"
         )
         contents = [dict(c, parts=list(c.get("parts") or [])) for c in base_contents]
         use_native_sys = True
@@ -833,7 +886,7 @@ async def call_gemma_ai_studio_chat(
             t0 = time.monotonic()
             try:
                 async with session.post(
-                    url, json=payload, timeout=aiohttp.ClientTimeout(total=24)
+                    url, headers=_gemini_headers(), json=payload, timeout=aiohttp.ClientTimeout(total=24)
                 ) as resp:
                     status = resp.status
                     body_text = await resp.text()
@@ -846,7 +899,11 @@ async def call_gemma_ai_studio_chat(
                 break
 
             if status == 200:
-                data = json.loads(body_text)
+                try:
+                    data = json.loads(body_text)
+                except ValueError:
+                    api_log(f"Gemma AI Studio ({purpose}) -> {model_id} 200 with invalid JSON")
+                    break
                 out, fn_calls, raw_parts = _extract_gemini_text_and_calls(data)
                 if fn_calls and allow_tools_now and tool_ctx is not None:
                     contents.append({"role": "model", "parts": raw_parts})
@@ -912,6 +969,7 @@ async def call_gemma_ai_studio_vision(
     response_mime_type: str = None,
     timeout_sec: int = 16,
     purpose: str = "GemmaVision",
+    max_output_tokens: int = 2048,
 ) -> str:
     if not GEMINI_API_KEY:
         return ""
@@ -926,11 +984,11 @@ async def call_gemma_ai_studio_vision(
 
         url = clean_url(
             f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_id}:generateContent?key={GEMINI_API_KEY}"
+            f"{model_id}:generateContent"
         )
         gen_cfg = {
             "temperature": 0.1,
-            "maxOutputTokens": 2048,
+            "maxOutputTokens": max_output_tokens,
         }
         if response_mime_type:
             gen_cfg["responseMimeType"] = response_mime_type
@@ -951,7 +1009,7 @@ async def call_gemma_ai_studio_vision(
             t0 = time.monotonic()
             try:
                 async with session.post(
-                    url, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
+                    url, headers=_gemini_headers(), json=payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
                 ) as resp:
                     status = resp.status
                     body_text = await resp.text()
@@ -1029,7 +1087,7 @@ async def call_gemini_generate_content_self_healing(
 
         url = clean_url(
             f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
-            f"{model_id}:generateContent?key={GEMINI_API_KEY}"
+            f"{model_id}:generateContent"
         )
         work_payload = _adapt_gemini_thinking_config_for_model(payload, model_id)
         per_call_timeout = min(float(timeout_sec), max(4.0, remaining_wall))
@@ -1038,7 +1096,7 @@ async def call_gemini_generate_content_self_healing(
             t0 = time.monotonic()
             try:
                 async with session.post(
-                    url, json=work_payload, timeout=aiohttp.ClientTimeout(total=per_call_timeout)
+                    url, headers=_gemini_headers(), json=work_payload, timeout=aiohttp.ClientTimeout(total=per_call_timeout)
                 ) as resp:
                     status = resp.status
                     body_text = await resp.text()
@@ -1256,7 +1314,11 @@ async def call_cloudflare_gemma_chat(
                         ]
                         obs_list = await execute_tool_calls_parallel(parsed_calls, tool_ctx)
                         _record_tool_observations_on_ctx(tool_ctx, parsed_calls, obs_list)
+                        # Later rounds share the same per-minute limit, so tool results get what is left
+                        used_tokens = _estimate_messages_tokens(work_msgs) + tool_tokens
+                        obs_cap = max(900, int((6200 - used_tokens) * 3.5) // max(1, len(obs_list)))
                         for tc, obs_text in zip(tool_calls, obs_list):
+                            obs_text = _trim_middle(obs_text, obs_cap)
                             work_msgs.append({
                                 "role": "tool",
                                 "tool_call_id": tc.get("id") or f"call_{r_idx}",
@@ -1893,7 +1955,9 @@ async def call_groq_multi_image_vision(
     purpose: str = "MultiImageGroq",
 ) -> str:
     """Multi-image Groq Vision Fallback reserved exclusively for `qwen/qwen3.8-27b`."""
-    if not encoded_images or not GROQ_API_KEY:
+    # Groq reads 2 frames at most. Returning "" for larger sets lets the caller's next fallback read every
+    # image, instead of the result being labelled as if all N images had been seen.
+    if not encoded_images or len(encoded_images) > 2 or not GROQ_API_KEY:
         return ""
     groq_candidates = await discover_active_groq_vision_models()
     groq_host = "api." + "groq.com"
@@ -1902,8 +1966,8 @@ async def call_groq_multi_image_vision(
         "Authorization": f"Bearer {GROQ_API_KEY}",
         "Content-Type": "application/json",
     }
-    # Cap multi-image payload to 2 frames & <=2048 output tokens on Groq to stay safely inside its 8,000 TPM ceiling
-    batch_slice = encoded_images[:2]
+    # Cap output at 2048 tokens to stay inside Groq's 8,000 TPM ceiling
+    batch_slice = encoded_images
     max_tokens = min(int(max_tokens), 2048)
     user_content: list[dict] = []
     for idx, (b64_img, mime_type, fname) in enumerate(batch_slice, 1):
@@ -1981,7 +2045,16 @@ async def call_groq_chat(
     adapted_msgs = _adapt_messages_for_oss_fallback(
         messages, groq_model, has_tools=bool(tool_schemas), is_coding=is_coding, is_voice=is_voice
     )
+    if _estimate_messages_tokens(adapted_msgs[:1]) > token_budget // 2:
+        adapted_msgs = _shrink_system_for_groq(adapted_msgs, is_coding=is_coding, is_voice=is_voice)
     work_msgs = _compact_messages_for_token_budget(adapted_msgs, max_est_tokens=token_budget)
+    # Groq counts input, tool schemas and max_tokens against one 8,000 TPM limit
+    tool_tokens = int(len(json.dumps(tool_schemas, ensure_ascii=False)) / 3.5) if tool_schemas else 0
+    input_tokens = _estimate_messages_tokens(work_msgs) + tool_tokens
+    if input_tokens > 7000:
+        api_log(f"Groq ({purpose}) -> {groq_model} skipped (~{input_tokens} input tokens is over the limit)")
+        return ""
+    output_cap = min(3800 if is_coding else 2048, max(768, 7800 - input_tokens))
 
     headers = {
         "Authorization": f"Bearer {GROQ_API_KEY}",
@@ -1997,11 +2070,14 @@ async def call_groq_chat(
 
     for r_idx in range(rounds):
         allow_tools_now = tools_enabled and (r_idx < max_tool_rounds)
+        if r_idx:
+            input_tokens = _estimate_messages_tokens(work_msgs) + tool_tokens
+            output_cap = min(3800 if is_coding else 2048, max(768, 7800 - input_tokens))
         groq_payload: dict = {
             "model": groq_model,
             "messages": work_msgs,
             "temperature": temperature,
-            "max_tokens": 3800 if is_coding else 2048,
+            "max_tokens": output_cap,
         }
         if "gpt-oss" in groq_model:
             if is_coding:

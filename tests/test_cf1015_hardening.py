@@ -65,44 +65,41 @@ class Cloudflare1015HardeningTests(unittest.TestCase):
         bot_src = (root / "bot.py").read_text(encoding="utf-8")
         pw_src = (root / "protect_watcher.py").read_text(encoding="utf-8")
 
-        self.assertIn("async def _ensure_health_server_started(self)", bot_src)
-        self.assertIn("async def login(self, token: str)", bot_src)
         self.assertIn("async def on_error(event_method", bot_src)
-        self.assertIn("is_discord_cloudflare_1015", bot_src)
-        self.assertIn("format_discord_http_error_brief", bot_src)
         self.assertIn("format_discord_http_error_brief(e)", pw_src)
 
-    def test_login_backoff_helper_retries_cf1015_and_fails_fast_on_auth_error(self):
-        # Verify the backoff algorithm directly with deterministic zero-delay waits
-        calls = []
+    @unittest.skipIf(_support.is_stubbed("discord"), "discord.py is not installed")
+    def test_login_retries_cf1015_and_fails_fast_on_auth_error(self):
+        import bot as bot_module
+
+        client = bot_module.bot
         cf_exc = _FakeHttpExc(429, 0, _SAMPLE_CF1015_HTML)
         auth_exc = _FakeHttpExc(401, 0, "Improper token has been passed.")
+        delays = []
 
-        async def _run_sim(outcomes):
-            seq = list(outcomes)
-            delays = []
-            backoff_schedule = (120, 300, 600)
-            attempt = 0
-            while True:
-                calls.append(attempt)
-                nxt = seq.pop(0)
-                try:
-                    if isinstance(nxt, BaseException):
-                        raise nxt
-                    return "logged_in", delays
-                except Exception as e:
-                    if not config.is_discord_cloudflare_1015(e):
-                        raise
-                    delay = backoff_schedule[min(attempt, len(backoff_schedule) - 1)]
-                    delays.append(delay)
-                    attempt += 1
+        async def _start_health_server():
+            client._shutdown_event = asyncio.Event()
 
-        status, delays = asyncio.run(_run_sim([cf_exc, cf_exc, cf_exc, cf_exc, "ok"]))
-        self.assertEqual(status, "logged_in")
+        async def _no_wait(awaitable, timeout):
+            delays.append(timeout)
+            awaitable.close()
+            raise asyncio.TimeoutError
+
+        async def _login(outcomes):
+            with patch.object(client, "_ensure_health_server_started", _start_health_server), \
+                    patch.object(bot_module.commands.Bot, "login", AsyncMock(side_effect=outcomes)) as real_login, \
+                    patch.object(bot_module.asyncio, "wait_for", _no_wait):
+                await client.login("test-token")
+            return real_login.await_count
+
+        self.assertEqual(asyncio.run(_login([cf_exc, cf_exc, cf_exc, cf_exc, None])), 5)
         self.assertEqual(delays, [120, 300, 600, 600])
+        self.assertEqual(client._cf1015_backoff_note, "")
 
+        delays.clear()
         with self.assertRaises(_FakeHttpExc):
-            asyncio.run(_run_sim([auth_exc]))
+            asyncio.run(_login([auth_exc]))
+        self.assertEqual(delays, [])
 
 
 if __name__ == "__main__":

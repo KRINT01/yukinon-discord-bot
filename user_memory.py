@@ -3,6 +3,7 @@ import re
 import io
 import json
 import time
+import copy
 import asyncio
 import threading
 import discord
@@ -36,6 +37,19 @@ _DIRTY_SINCE_LAST_BACKUP = False
 _LAST_CLOUD_BACKUP_TS = 0.0
 _CLOUD_BACKUP_LOCK: asyncio.Lock | None = None
 _LOCAL_SAVE_THREAD_LOCK = threading.Lock()
+# Nothing is uploaded or deleted in the backup channel until the existing backup has been read.
+_CLOUD_RESTORE_OK = False
+_CLOUD_RESTORE_ATTEMPTED = False
+_CLOUD_RESTORE_LOCK: asyncio.Lock | None = None
+_CLOUD_RESTORE_LAST_TRY = 0.0
+_CLOUD_RESTORE_RETRY_SEC = 60.0
+_CLOUD_RESTORE_SCAN_LIMIT = 2000
+_RESTORE_BASE: dict = {}
+_KNOWN_USER_COUNT = 0
+_BLOCKED_NOTICE_SENT = False
+_CLOUD_BACKUPS_KEPT = 5
+_UPLOAD_IN_FLIGHT = False
+_FLUSH_PENDING = False
 _CONSOLIDATION_COOLDOWN: dict[str, float] = {}
 _CONSOLIDATION_IN_PROGRESS: set[str] = set()
 _TOPIC_SUMMARIZE_COOLDOWN: dict[str, float] = {}
@@ -679,7 +693,7 @@ def is_ot_work_channel_name(pa_name: str) -> bool:
 
 def has_dirty_user_profiles() -> bool:
     """Returns True if local in-RAM user_profiles has changes not yet flushed to Discord cloud backup."""
-    return bool(_DIRTY_SINCE_LAST_BACKUP)
+    return bool(_DIRTY_SINCE_LAST_BACKUP or _UPLOAD_IN_FLIGHT)
 
 
 def _get_cloud_backup_lock() -> asyncio.Lock:
@@ -696,7 +710,17 @@ def _read_user_profiles_local_sync() -> dict | None:
     try:
         with open(USER_PROFILES_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, dict) else None
+        if isinstance(data, dict):
+            return data
+        raise ValueError("top level is not an object")
+    except ValueError as e:
+        # Keep the unreadable file for hand repair instead of letting the next save overwrite it
+        print(f"[User Memory] Local file is corrupt, moved to .corrupt: {e}", flush=True)
+        try:
+            os.replace(USER_PROFILES_FILE, f"{USER_PROFILES_FILE}.corrupt")
+        except OSError:
+            pass
+        return None
     except Exception as e:
         print(f"[User Memory] Local load warning: {e}", flush=True)
         return None
@@ -809,6 +833,7 @@ def _write_profiles_json_atomic_sync(serialized_json: str, snapshot_seq: int | N
 
 def save_user_profiles_local():
     """Synchronous backward-compatible atomic save of user_profiles.json."""
+    _stamp_saved_at()
     try:
         payload_str = json.dumps(user_profiles, ensure_ascii=False, indent=2)
     except Exception as e:
@@ -823,6 +848,7 @@ async def save_user_profiles_local_async():
     serializes an immutable JSON snapshot on the event loop (zero dict-mutation races),
     then offloads file write + `os.replace` to a worker thread so active voice streams never stall.
     """
+    _stamp_saved_at()
     try:
         payload_str = json.dumps(user_profiles, ensure_ascii=False, indent=2)
         snapshot_seq = _next_save_seq()
@@ -839,8 +865,13 @@ def _find_backup_channel(bot: discord.Client):
             return ch
     import config as _cfg
     owner_id = int(getattr(_cfg, "OWNER_USER_ID", 0) or 0)
+    allowed = getattr(_cfg, "ALLOWED_GUILD_IDS", None)
     for guild in bot.guilds:
-        if owner_id and getattr(guild, "owner_id", None) != owner_id:
+        if owner_id:
+            if getattr(guild, "owner_id", None) != owner_id:
+                continue
+        elif len(bot.guilds) > 1 and not (isinstance(allowed, (set, list, tuple)) and guild.id in allowed):
+            # Without an owner id, a channel name alone must not pick a stranger's server
             continue
         for ch in guild.text_channels:
             if ch.name.lower() in ("yukinon-memory", "bot-memory", "ai-memory"):
@@ -854,35 +885,204 @@ async def restore_user_profiles_from_discord(bot: discord.Client):
     on startup, auto-scrubs polluted entries from favorite_topics, recent_topics, and custom_notes,
     and scans #work channels to recover any OT logs so records survive Render redeploys.
     """
-    global user_profiles, _DIRTY_SINCE_LAST_BACKUP
+    global _RESTORE_BASE, _CLOUD_RESTORE_ATTEMPTED, _CLOUD_RESTORE_LAST_TRY
     # Read in a worker thread, mutate the shared dict on the event loop (no cross-thread dict mutation)
-    _apply_loaded_user_profiles(await asyncio.to_thread(_read_user_profiles_local_sync))
-    ch = _find_backup_channel(bot)
-    if ch:
+    local = await asyncio.to_thread(_read_user_profiles_local_sync)
+    if local is not None:
+        # Anything already written in RAM during startup stays on top of the local file
+        live = dict(user_profiles)
+        _replace_profiles_in_place(_overlay_live_changes(copy.deepcopy(local), {}, live))
+        print(f"[User Memory] Loaded {user_profile_count()} user profile(s) from local disk.", flush=True)
+        _apply_saved_intent_lexicon()
+    _RESTORE_BASE = local or {}
+
+    ok = await _load_cloud_backup(bot)
+    _CLOUD_RESTORE_ATTEMPTED = True
+    _CLOUD_RESTORE_LAST_TRY = time.time()
+    if not ok:
+        print(
+            "[User Memory] Cloud backup not read yet. Uploads and deletes are blocked; will retry.",
+            flush=True,
+        )
+        # A missing channel cannot be overwritten, so local OT recovery is still safe to run
+        if not _find_backup_channel(bot):
+            await recover_ot_logs_from_work_channels(bot)
+        return
+    await _post_restore(bot)
+
+
+def _saved_at(data: dict) -> float:
+    meta = data.get(META_KEY) if isinstance(data, dict) else None
+    try:
+        return float((meta or {}).get("saved_at") or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
+def _stamp_saved_at() -> None:
+    """Marks when the data was last written, only once it is known to include the cloud backup."""
+    if _CLOUD_RESTORE_OK:
+        user_profiles.setdefault(META_KEY, {})["saved_at"] = time.time()
+
+
+def _merge_live_profile(restored, base, live):
+    """Applies what changed between `base` and `live` on top of the `restored` profile."""
+    if not isinstance(restored, dict) or not isinstance(live, dict):
+        return copy.deepcopy(live)
+    base = base if isinstance(base, dict) else {}
+    out = copy.deepcopy(restored)
+    for key, val in live.items():
+        old = base.get(key)
+        if key in base and val == old:
+            continue
+        if key == "interaction_count" and key in out:
+            out[key] = int(out.get(key) or 0) + max(0, int(val or 0) - int(old or 0))
+        elif key in ("first_seen", "display_name", "username", "is_owner") and key not in base and out.get(key):
+            # Placeholders of a profile created before the restore must not replace saved identity
+            continue
+        elif key == "ot_auto_report" and key in out and key not in base and val is True:
+            # The default-on flag of a fresh profile must not undo a saved opt-out
+            continue
+        elif isinstance(val, list):
+            old_list = old if isinstance(old, list) else []
+            removed = [x for x in old_list if x not in val]
+            added = [x for x in val if x not in old_list]
+            kept = [x for x in (out.get(key) or []) if x not in removed]
+            if key == "ot_logs":
+                new_days = {_parse_stored_ot_date(x.get("date", "")) for x in added}
+                kept = [x for x in kept if _parse_stored_ot_date(x.get("date", "")) not in new_days]
+            elif key == "reminders":
+                new_ids = {x.get("id") for x in added}
+                kept = [x for x in kept if x.get("id") not in new_ids]
+            out[key] = kept + [copy.deepcopy(x) for x in added if x not in kept]
+        elif isinstance(val, dict) and isinstance(out.get(key), dict):
+            out[key] = {**out[key], **copy.deepcopy(val)}
+        else:
+            out[key] = copy.deepcopy(val)
+    return out
+
+
+def _overlay_live_changes(target: dict, base: dict, live: dict) -> dict:
+    for uid_key, prof in live.items():
+        old = base.get(uid_key)
+        if uid_key in base and prof == old:
+            continue
+        if uid_key in target:
+            target[uid_key] = _merge_live_profile(target[uid_key], old, prof)
+        else:
+            target[uid_key] = copy.deepcopy(prof)
+    return target
+
+
+def _combine_backups(local: dict, cloud: dict) -> dict:
+    """The newer of local/cloud wins per profile; nobody present in either copy is dropped."""
+    older, newer = (cloud, local) if _saved_at(local) > _saved_at(cloud) else (local, cloud)
+    merged = copy.deepcopy({**older, **newer})
+    meta = {**(older.get(META_KEY) or {}), **(newer.get(META_KEY) or {})}
+    if meta:
+        merged[META_KEY] = copy.deepcopy(meta)
+    return merged
+
+
+def _replace_profiles_in_place(data: dict) -> None:
+    """Keeps the shared dict and each live profile dict, because other code holds references to them."""
+    for uid_key in [k for k in user_profiles if k not in data]:
+        user_profiles.pop(uid_key)
+    for uid_key, prof in data.items():
+        cur = user_profiles.get(uid_key)
+        if isinstance(cur, dict) and isinstance(prof, dict):
+            if cur is not prof:
+                cur.clear()
+                cur.update(prof)
+        else:
+            user_profiles[uid_key] = prof
+
+
+async def _notify_backup_blocked(channel) -> None:
+    """Tells the owner once, in the backup channel, that cloud backup needs a manual fix."""
+    global _BLOCKED_NOTICE_SENT
+    if _BLOCKED_NOTICE_SENT:
+        return
+    try:
+        await channel.send(
+            content="⚠️ อ่านไฟล์สำรอง `user_profiles.json` ไม่ได้ จึงหยุดสำรองขึ้นคลาวด์ไว้ก่อนค่ะ "
+            "กรุณาตรวจห้องนี้ แล้วลบไฟล์ที่เสียออกนะคะ"
+        )
+        _BLOCKED_NOTICE_SENT = True
+    except Exception as e:
+        print(f"[User Memory] Backup-blocked notice failed: {type(e).__name__}", flush=True)
+
+
+async def _load_cloud_backup(bot) -> bool:
+    """
+    Merges the newest readable backup into RAM. Returns False when it could not be established
+    what the channel holds, in which case nothing may be uploaded or deleted.
+    """
+    global _CLOUD_RESTORE_OK, _CLOUD_RESTORE_LOCK, _KNOWN_USER_COUNT, _DIRTY_SINCE_LAST_BACKUP
+    if _CLOUD_RESTORE_LOCK is None:
+        _CLOUD_RESTORE_LOCK = asyncio.Lock()
+    async with _CLOUD_RESTORE_LOCK:
+        if _CLOUD_RESTORE_OK:
+            return True
+        ch = _find_backup_channel(bot)
+        if not ch:
+            return False
+        cloud = None
+        unreadable = 0
+        scanned = 0
         try:
-            restored = False
-            async for msg in ch.history(limit=15):
-                if msg.author.id == bot.user.id and msg.attachments:
-                    for att in msg.attachments:
-                        if att.filename == "user_profiles.json":
-                            raw = await att.read()
-                            data = json.loads(raw.decode("utf-8"))
-                            if isinstance(data, dict) and data:
-                                user_profiles.update(data)
-                                _apply_saved_intent_lexicon()
-                                await save_user_profiles_local_async()
-                                print(
-                                    f"[User Memory] Restored {user_profile_count()} user profile(s) "
-                                    f"from Discord channel #{ch.name}",
-                                    flush=True,
-                                )
-                                restored = True
-                                break
-                if restored:
+            async for msg in ch.history(limit=_CLOUD_RESTORE_SCAN_LIMIT):
+                scanned += 1
+                if msg.author.id != bot.user.id or not msg.attachments:
+                    continue
+                for att in msg.attachments:
+                    if att.filename != "user_profiles.json":
+                        continue
+                    # A failed download aborts (retry later); only a damaged file falls back to an older one
+                    raw = await att.read()
+                    try:
+                        data = json.loads(raw.decode("utf-8"))
+                    except ValueError:
+                        data = None
+                    if isinstance(data, dict) and data:
+                        cloud = data
+                    else:
+                        unreadable += 1
+                if cloud is not None:
                     break
         except Exception as e:
             print(f"[User Memory] Cloud restore note: {e}", flush=True)
+            return False
+        if cloud is None and (unreadable or scanned >= _CLOUD_RESTORE_SCAN_LIMIT):
+            print(
+                f"[User Memory] No readable backup in #{ch.name} "
+                f"({unreadable} damaged, {scanned} messages scanned).",
+                flush=True,
+            )
+            await _notify_backup_blocked(ch)
+            return False
 
+        # Merge synchronously from here so no other coroutine can write in between
+        live = dict(user_profiles)
+        merged = _combine_backups(_RESTORE_BASE, cloud or {})
+        changed_live = any(k not in _RESTORE_BASE or v != _RESTORE_BASE[k] for k, v in live.items())
+        _replace_profiles_in_place(_overlay_live_changes(merged, _RESTORE_BASE, live))
+        _apply_saved_intent_lexicon()
+        _CLOUD_RESTORE_OK = True
+        _KNOWN_USER_COUNT = user_profile_count()
+        if changed_live:
+            _DIRTY_SINCE_LAST_BACKUP = True
+        if cloud is not None:
+            print(
+                f"[User Memory] Restored {user_profile_count()} user profile(s) from Discord channel #{ch.name}",
+                flush=True,
+            )
+        await save_user_profiles_local_async()
+        return True
+
+
+async def _post_restore(bot) -> None:
+    global _DIRTY_SINCE_LAST_BACKUP
     await recover_ot_logs_from_work_channels(bot)
 
     scrubbed_any = False
@@ -926,6 +1126,25 @@ async def restore_user_profiles_from_discord(bot: discord.Client):
         await save_user_profiles_local_async()
         print("[User Memory] Auto-scrubbed polluted code/error/table/prompt/topic noise from user profiles.", flush=True)
         await backup_user_profiles_to_discord(force=True)
+    elif _DIRTY_SINCE_LAST_BACKUP:
+        await backup_user_profiles_to_discord(force=True)
+
+
+def _arm_trailing_flush(delay: float) -> None:
+    """A throttled change must still reach the cloud even if nobody talks again."""
+    global _FLUSH_PENDING
+    if _FLUSH_PENDING:
+        return
+
+    async def _flush():
+        global _FLUSH_PENDING
+        try:
+            await asyncio.sleep(delay)
+        finally:
+            _FLUSH_PENDING = False
+        await backup_user_profiles_to_discord(force=False)
+
+    _FLUSH_PENDING = _schedule_bg_task(_flush())
 
 
 async def backup_user_profiles_to_discord(force: bool = False):
@@ -935,15 +1154,25 @@ async def backup_user_profiles_to_discord(force: bool = False):
     Only deletes previous `user_profiles.json` backup messages — NEVER normal bot replies,
     `/memory` cards, or deferred thinking placeholders in `#yukinon-memory`.
     """
-    global _DIRTY_SINCE_LAST_BACKUP, _LAST_CLOUD_BACKUP_TS
+    global _DIRTY_SINCE_LAST_BACKUP, _LAST_CLOUD_BACKUP_TS, _CLOUD_RESTORE_LAST_TRY
+    global _UPLOAD_IN_FLIGHT, _KNOWN_USER_COUNT
     if not _DIRTY_SINCE_LAST_BACKUP and not force:
         return
     now = time.time()
     if not force and (now - _LAST_CLOUD_BACKUP_TS < 180.0):
+        _arm_trailing_flush(180.0 - (now - _LAST_CLOUD_BACKUP_TS))
         return
     bot = state.bot
     if not bot or not bot.is_ready():
         return
+    if not _CLOUD_RESTORE_OK:
+        # Changes stay dirty. Retry only after the startup restore has finished and failed.
+        if not _CLOUD_RESTORE_ATTEMPTED or now - _CLOUD_RESTORE_LAST_TRY < _CLOUD_RESTORE_RETRY_SEC:
+            return
+        _CLOUD_RESTORE_LAST_TRY = now
+        if not await _load_cloud_backup(bot):
+            return
+        _schedule_bg_task(_post_restore(bot))
     ch = _find_backup_channel(bot)
     if not ch:
         return
@@ -955,6 +1184,9 @@ async def backup_user_profiles_to_discord(force: bool = False):
         try:
             _LAST_CLOUD_BACKUP_TS = now
             _DIRTY_SINCE_LAST_BACKUP = False
+            _UPLOAD_IN_FLIGHT = True
+            _stamp_saved_at()
+            users_now = user_profile_count()
             payload_bytes = json.dumps(user_profiles, ensure_ascii=False, indent=2).encode("utf-8")
 
             # Upload new backup FIRST, then delete older `user_profiles.json` backup messages ONLY
@@ -963,9 +1195,23 @@ async def backup_user_profiles_to_discord(force: bool = False):
                 file=discord.File(io.BytesIO(payload_bytes), filename="user_profiles.json"),
             )
 
-            async for old_msg in ch.history(limit=20):
+            # Profiles are never removed, so fewer users than before means something is wrong
+            if users_now < _KNOWN_USER_COUNT:
+                print(
+                    f"[User Memory] Backup has {users_now} users, expected {_KNOWN_USER_COUNT}; "
+                    "keeping every older backup.",
+                    flush=True,
+                )
+                return
+            _KNOWN_USER_COUNT = users_now
+
+            older_kept = 0
+            async for old_msg in ch.history(limit=100):
                 is_backup_msg = any(a.filename == "user_profiles.json" for a in (old_msg.attachments or []))
                 if old_msg.author.id == bot.user.id and old_msg.id != new_msg.id and is_backup_msg:
+                    if older_kept < _CLOUD_BACKUPS_KEPT - 1:
+                        older_kept += 1
+                        continue
                     try:
                         await old_msg.delete()
                     except Exception:
@@ -973,6 +1219,11 @@ async def backup_user_profiles_to_discord(force: bool = False):
         except Exception as e:
             _DIRTY_SINCE_LAST_BACKUP = True
             print(f"[User Memory] Cloud backup note: {e}", flush=True)
+        except asyncio.CancelledError:
+            _DIRTY_SINCE_LAST_BACKUP = True
+            raise
+        finally:
+            _UPLOAD_IN_FLIGHT = False
 
 
 def ensure_user_profile_exists(
@@ -1274,7 +1525,9 @@ async def consolidate_user_memory_async(uid_str: str):
             )
             kept_pinned = {_key(x) for x in prof["pinned_facts"]}
             overflow = [x for x in clean_pinned if _key(x) not in kept_pinned]
-            prof["custom_notes"] = _dedupe_clean_list(overflow + clean_notes, max_items=8, max_item_len=150)
+            prof["custom_notes"] = _dedupe_clean_list(
+                overflow + clean_notes, max_items=8, max_item_len=150, keep_latest=True
+            )
             # Phase 5: Piggyback 1-pass Decision-1 batch audit on favorite_topics during memory consolidation
             cur_favs = list(prof.get("favorite_topics") or [])
             if len(cur_favs) >= 2:
@@ -1690,6 +1943,19 @@ def format_user_memory_card(target_uid: str, header_title: str = "ข้อม�
     )
 
 
+def _remove_matching(items: list[str], token: str) -> list[str] | None:
+    """Substring delete. Returns None when a very short token would wipe several entries."""
+    low = token.lower()
+    hits = sum(low in x.lower() for x in items)
+    if hits > 1 and len(low) < 3:
+        return None
+    return [x for x in items if low not in x.lower()]
+
+
+_AMBIGUOUS_DELETE_NOTICE = "[Memory Notice: That search text is too short and matches several entries. Nothing deleted; use the number.]"
+_AMBIGUOUS_DELETE_HEADER = "คำค้นสั้นเกินไปและตรงหลายรายการ ยังไม่ได้ลบ ระบุเป็นหมายเลขแทนค่ะ"
+
+
 async def apply_tool_memory_action(speaker_user, action: str, value: str = "", force_cloud_backup: bool = True) -> tuple[str, str]:
     """Native function-calling handler for `manage_user_memory` with strict noise hygiene."""
     uid_str = str(getattr(speaker_user, "id", ""))
@@ -1758,7 +2024,9 @@ async def apply_tool_memory_action(speaker_user, action: str, value: str = "", f
         elif cleaned_idx.isdigit() and 1 <= int(cleaned_idx) <= len(pinned):
             pinned.pop(int(cleaned_idx) - 1)
         else:
-            pinned = [p for p in pinned if val.lower() not in p.lower()]
+            pinned = _remove_matching(pinned, val)
+            if pinned is None:
+                return _AMBIGUOUS_DELETE_NOTICE, ""
         await update_user_memory_fields(uid_str, pinned_facts=pinned)
         return f"Updated pinned facts after deleting '{val}'.\n" + format_user_memory_card(uid_str), uid_str
 
@@ -1769,7 +2037,9 @@ async def apply_tool_memory_action(speaker_user, action: str, value: str = "", f
         elif val.isdigit() and 1 <= int(val) <= len(notes):
             notes.pop(int(val) - 1)
         else:
-            notes = [n for n in notes if val.lower() not in n.lower()]
+            notes = _remove_matching(notes, val)
+            if notes is None:
+                return _AMBIGUOUS_DELETE_NOTICE, ""
         await update_user_memory_fields(uid_str, custom_notes=notes)
         return f"Updated rolling notes after deleting '{val}'.\n" + format_user_memory_card(uid_str), uid_str
 
@@ -1853,6 +2123,12 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
     )
     if m_add_note:
         new_note = m_add_note.group(1).strip()
+        # The next turn's scrub would silently drop it, so refuse up front
+        if not _is_valid_custom_note(new_note[:150]):
+            return (
+                format_user_memory_card(target_uid, header_title="ยังไม่ได้บันทึก: โน้ตสั้นเกินไปหรือเป็นลิงก์/โค้ดค่ะ"),
+                target_uid,
+            )
         notes = list(prof.get("custom_notes") or [])
         notes.append(new_note)
         await update_user_memory_fields(target_uid, custom_notes=notes)
@@ -1957,7 +2233,9 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
         elif cleaned_idx.isdigit() and 1 <= int(cleaned_idx) <= len(pinned):
             pinned.pop(int(cleaned_idx) - 1)
         else:
-            pinned = [p for p in pinned if target_tok.lower() not in p.lower()]
+            pinned = _remove_matching(pinned, target_tok)
+            if pinned is None:
+                return format_user_memory_card(target_uid, header_title=_AMBIGUOUS_DELETE_HEADER), target_uid
         await update_user_memory_fields(target_uid, pinned_facts=pinned)
         return (
             format_user_memory_card(target_uid, header_title="ลบรายการข้อมูลถาวรเรียบร้อยแล้วค่ะ"),
@@ -1977,7 +2255,9 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
         elif target_tok.isdigit() and 1 <= int(target_tok) <= len(notes):
             notes.pop(int(target_tok) - 1)
         else:
-            notes = [n for n in notes if target_tok.lower() not in n.lower()]
+            notes = _remove_matching(notes, target_tok)
+            if notes is None:
+                return format_user_memory_card(target_uid, header_title=_AMBIGUOUS_DELETE_HEADER), target_uid
         await update_user_memory_fields(target_uid, custom_notes=notes)
         return (
             format_user_memory_card(target_uid, header_title="ลบรายการบันทึกความจำเรียบร้อยแล้วค่ะ"),
@@ -1997,7 +2277,9 @@ async def process_memory_request(message, raw_text: str) -> tuple[str, str]:
         elif target_tok.isdigit() and 1 <= int(target_tok) <= len(favs):
             favs.pop(int(target_tok) - 1)
         else:
-            favs = [f for f in favs if target_tok.lower() not in f.lower()]
+            favs = _remove_matching(favs, target_tok)
+            if favs is None:
+                return format_user_memory_card(target_uid, header_title=_AMBIGUOUS_DELETE_HEADER), target_uid
         await update_user_memory_fields(target_uid, favorite_topics=favs)
         return (
             format_user_memory_card(target_uid, header_title="ลบหัวข้อที่ชอบเรียบร้อยแล้วค่ะ"),
@@ -2022,7 +2304,9 @@ OT_TRIGGER_REGEX = re.compile(
     re.IGNORECASE,
 )
 OT_SUMMARY_REGEX = re.compile(
-    r"^(?:สรุป|ดู|เช็ค|ตาราง|ยอด)\s*(?:เวลา\s*)?(?:ot|โอที)(?:\b|(?=\s|$))|(?:ot|โอที)\s*เดือน",
+    r"^(?:สรุป|ดู|เช็ค|ตาราง|ยอด)\s*(?:เวลา\s*)?(?:ot|โอที)(?:\b|(?=\s|$))|"
+    # "OT <month>" anywhere, unless the text is a log command whose detail mentions it
+    r"^(?!(?:จด|บันทึก|ลง|เพิ่ม|แก้|อัปเดต)\s*(?:เวลา\s*)?(?:ot|โอที)(?!\s*เดือน)).*?(?:ot|โอที)\s*เดือน",
     re.IGNORECASE,
 )
 OT_DELETE_REGEX = re.compile(
@@ -2036,6 +2320,9 @@ WEEKEND_TIME_REPLY_REGEX = re.compile(
 )
 
 pending_weekend_ot: dict[tuple[int, int], dict] = {}
+
+_OT_NEEDS_RANGE_REPLY = "เป็นวันอื่น ขอเป็นช่วงเวลาหรือจำนวนชั่วโมงค่ะ เช่น `18.00 - 20.00`"
+_OT_BAD_DURATION_REPLY = "เวลานี้คิดชั่วโมงไม่ได้ค่ะ เวลาเริ่มกับเลิกต้องต่างกัน และรวมไม่เกิน 24 ชั่วโมง"
 
 _OT_INVALID_TIME_REPLY = (
     "เวลาที่พิมพ์มาไม่ถูกต้องนะคะ ใส่เป็น `HH.MM` หรือ `HH:MM` (00.00 - 23.59) เช่น `09.00` หรือ `18.00 - 20.00` ค่ะ"
@@ -2226,6 +2513,16 @@ def _format_time_dot(dt_or_str) -> str:
     return str(dt_or_str).strip().replace(":", ".")
 
 
+def _roll_back_yearless_date(dt: datetime, year_text: str | None, default_dt: datetime) -> datetime:
+    """'28/12' typed in January means last December, not eleven months ahead."""
+    if not year_text and dt - default_dt > timedelta(days=31):
+        try:
+            return dt.replace(year=dt.year - 1)
+        except ValueError:
+            pass
+    return dt
+
+
 def _extract_custom_date_from_text(text: str, default_dt: datetime) -> tuple[datetime | None, str]:
     s = text.strip()
 
@@ -2254,7 +2551,8 @@ def _extract_custom_date_from_text(text: str, default_dt: datetime) -> tuple[dat
         yy = _normalize_ot_year_ce(m_wan_duan.group(3), default_dt.year)
         rem = m_wan_duan.group(4).strip()
         try:
-            return default_dt.replace(year=yy, month=mm, day=dd), rem
+            found = default_dt.replace(year=yy, month=mm, day=dd)
+            return _roll_back_yearless_date(found, m_wan_duan.group(3), default_dt), rem
         except ValueError:
             pass
 
@@ -2270,7 +2568,8 @@ def _extract_custom_date_from_text(text: str, default_dt: datetime) -> tuple[dat
         yy = _normalize_ot_year_ce(m_th_month.group(3), default_dt.year)
         rem = m_th_month.group(4).strip()
         try:
-            return default_dt.replace(year=yy, month=mm, day=dd), rem
+            found = default_dt.replace(year=yy, month=mm, day=dd)
+            return _roll_back_yearless_date(found, m_th_month.group(3), default_dt), rem
         except ValueError:
             pass
 
@@ -2283,7 +2582,8 @@ def _extract_custom_date_from_text(text: str, default_dt: datetime) -> tuple[dat
         yy = _normalize_ot_year_ce(m_slash.group(3), default_dt.year)
         rem = m_slash.group(4).strip()
         try:
-            return default_dt.replace(year=yy, month=mm, day=dd), rem
+            found = default_dt.replace(year=yy, month=mm, day=dd)
+            return _roll_back_yearless_date(found, m_slash.group(3), default_dt), rem
         except ValueError:
             pass
 
@@ -2340,7 +2640,7 @@ def is_ot_command_text(text: str, channel_id: int = None, user_id: int = None) -
         return True
     if _has_active_pending_weekend_ot(channel_id, user_id):
         norm_c = _normalize_colloquial_thai_times_in_ot_text(cleaned)
-        if WEEKEND_TIME_REPLY_REGEX.match(norm_c) or cleaned.lower() in ("ยกเลิก", "cancel"):
+        if _match_pending_ot_time(norm_c) or cleaned.lower() in ("ยกเลิก", "cancel"):
             return True
     return False
 
@@ -2357,9 +2657,12 @@ def _format_hours_human(hours_val: float) -> str:
 
 async def recover_ot_logs_from_work_channels(bot: discord.Client):
     recovered_count = 0
+    # Only the footer of the bot's own OT confirmation counts: user text echoed elsewhere in a reply
+    # (reminders, chat answers, OT detail) must never write an OT log.
+    header = re.compile(r"\*\*\[(?:บันทึกเวลาทำ OT|อัปเดตบันทึกเวลาทำ OT)")
     pattern = re.compile(
-        r"\[OT_RECORD:\s*uid=(\d+)\s*\|\s*date=([0-9/\-]+)\s*\|\s*"
-        r"slot=([0-9:.]+-[0-9:.]+)\s*\|\s*hours=([0-9.]+)\s*\|\s*detail=(.+?)\]"
+        r"(?:\A|\n)-# \[OT_RECORD:\s*uid=(\d+)\s*\|\s*date=([0-9/\-]+)\s*\|\s*"
+        r"slot=([0-9:.]+-[0-9:.]+)\s*\|\s*hours=([0-9.]+)\s*\|\s*detail=([^\n]+)\]\s*\Z"
     )
     for guild in bot.guilds:
         for ch in guild.text_channels:
@@ -2368,6 +2671,8 @@ async def recover_ot_logs_from_work_channels(bot: discord.Client):
             try:
                 async for msg in ch.history(limit=120):
                     if not bot.user or msg.author.id != bot.user.id or not msg.content:
+                        continue
+                    if not header.search(msg.content):
                         continue
                     for m in pattern.finditer(msg.content):
                         uid_s, raw_d, slot_s, hrs_s, det_s = m.groups()
@@ -2403,6 +2708,26 @@ async def recover_ot_logs_from_work_channels(bot: discord.Client):
         print(f"[OT Tracker] Recovered {recovered_count} OT record(s) from #work channel history.", flush=True)
 
 
+def _sanitize_ot_detail(detail: str) -> str:
+    """Brackets and newlines would break (or forge) the `[OT_RECORD: ...]` footer."""
+    return re.sub(r"\s+", " ", re.sub(r"[\[\]]", " ", str(detail or ""))).strip()
+
+
+def _match_pending_ot_time(text: str) -> re.Match | None:
+    """A reply to the pending OT question must look like a time, not just start with a number."""
+    m = WEEKEND_TIME_REPLY_REGEX.match(text)
+    if not m:
+        return None
+    if (
+        m.group(2)
+        or m.group(3)
+        or not (m.group(5) or "").strip()
+        or re.match(r"^(?:เริ่ม|ตั้งแต่)|^\s*\d{1,2}\s*(?:น\.|โมง)", text)
+    ):
+        return m
+    return None
+
+
 async def _save_and_format_ot_entry(
     prof: dict,
     ot_logs: list[dict],
@@ -2422,6 +2747,7 @@ async def _save_and_format_ot_entry(
 
     noted_start_str = _format_time_dot(noted_start_str)
     noted_end_str = _format_time_dot(noted_end_str)
+    clean_detail = _sanitize_ot_detail(clean_detail)
 
     updated_existing = False
     for entry in ot_logs:
@@ -2433,7 +2759,7 @@ async def _save_and_format_ot_entry(
             if has_new_detail:
                 entry["detail"] = clean_detail
             else:
-                clean_detail = entry.get("detail") or clean_detail
+                clean_detail = _sanitize_ot_detail(entry.get("detail") or clean_detail)
             updated_existing = True
             break
 
@@ -2564,8 +2890,11 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
             return "ยกเลิกการรอเวลาเริ่มทำ OT ให้แล้วค่ะ"
 
         norm_reply = _normalize_colloquial_thai_times_in_ot_text(text)
-        tm_match = WEEKEND_TIME_REPLY_REGEX.match(norm_reply)
+        tm_match = _match_pending_ot_time(norm_reply)
         if tm_match:
+            asked_dt = pending_weekend_ot[pending_key]["work_dt"]
+            if tm_match.group(3) is None and asked_dt.date() not in (now_th.date(), default_work_dt.date()):
+                return _OT_NEEDS_RANGE_REPLY
             pending_data = pending_weekend_ot.pop(pending_key)
             saved_work_dt: datetime = pending_data["work_dt"]
             saved_end_dt: datetime = pending_data["end_dt"]
@@ -2599,6 +2928,9 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
                     end_dt += timedelta(days=1)
 
             diff_mins = int(round((end_dt - start_dt).total_seconds() / 60.0))
+            if eh_str is not None and (sh, sm) == (int(eh_str) % 24, int(em_str or 0)):
+                pending_weekend_ot[pending_key] = pending_data
+                return _OT_BAD_DURATION_REPLY
             if diff_mins <= 0:
                 pending_weekend_ot[pending_key] = pending_data
                 return (
@@ -2648,6 +2980,11 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
         pending_weekend_ot.pop(pending_key, None)
         del_body = re.sub(r"^(?:ลบ|ยกเลิก|delete|remove)\s*(?:เวลา\s*)?(?:ot|โอที)?\s*", "", text, flags=re.IGNORECASE).strip()
         custom_del_dt, _ = _extract_custom_date_from_text(del_body, default_work_dt)
+        # Never guess which day to delete: today only when no date was written at all
+        if custom_del_dt is None and not re.fullmatch(
+            r"(?:(?:ของ)?\s*(?:วันนี้|today))?(?:\s*(?:ค่ะ|คะ|ครับ|หน่อย|ด้วย|ที|นะ|please))*", del_body, re.IGNORECASE
+        ):
+            return "ยังอ่านวันที่ที่จะลบไม่ออกเลยยังไม่ได้ลบอะไรค่ะ ระบุเป็นวันที่ได้ไหมคะ เช่น `ลบ OT 25/12`"
         target_dt = custom_del_dt or default_work_dt
         target_key = (target_dt.year, target_dt.month, target_dt.day)
         target_date_th = _format_date_thai_ddmmyyyy(target_dt)
@@ -2724,6 +3061,8 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
         eh, em = int(range_time_m.group(3)), int(range_time_m.group(4))
         if not (_is_valid_ot_hhmm(sh, sm, allow_24=False) and _is_valid_ot_hhmm(eh, em, allow_24=True)):
             return _OT_INVALID_TIME_REPLY
+        if (sh, sm) == (eh % 24, em):
+            return _OT_BAD_DURATION_REPLY
         pending_weekend_ot.pop(pending_key, None)
         rem_detail = range_time_m.group(5).strip(" -:")
         start_dt = work_dt.replace(hour=sh, minute=sm, second=0, microsecond=0)
@@ -2772,8 +3111,13 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
                 rem_detail,
                 flags=re.IGNORECASE,
             )
+            if not dur_m and work_dt.date() not in (now_th.date(), default_work_dt.date()):
+                # "now" is not the end time of another day
+                return _OT_NEEDS_RANGE_REPLY
             if dur_m:
                 ot_hours = round(float(dur_m.group(1)), 2)
+                if not 0 < ot_hours <= 24:
+                    return _OT_BAD_DURATION_REPLY
                 rem_detail = dur_m.group(2).strip(" -:")
                 end_dt = start_dt + timedelta(minutes=int(round(ot_hours * 60)))
             else:
@@ -2822,11 +3166,11 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
         if is_custom_date:
             return (
                 f"🗓️ บันทึก OT ย้อนหลังของวันที่ **`{target_date_th}`** ({weekday_th}){detail_note}\n"
-                f"วันนั้น{addr_subj}เริ่มทำ OT กี่โมงถึงกี่โมงคะ? **(พิมพ์ตอบแค่ช่วงเวลา เช่น `18.00 - 20.00` หรือเวลาเริ่ม เช่น `18.00` ได้เลยค่ะ)**"
+                f"วันนั้น{addr_subj}เริ่มทำ OT กี่โมงถึงกี่โมงคะ? **(พิมพ์ตอบเป็นช่วงเวลา เช่น `18.00 - 20.00`)**"
             )
         return (
             f"🗓️ วันนี้เป็น**{weekday_th}** (`{target_date_th}` — วันหยุดสุดสัปดาห์) จะไม่ได้เริ่มนับจาก 17.00 น. เหมือนวันทำงานปกตินะคะ{detail_note}\n"
-            f"{addr_subj}เริ่มทำ OT ตั้งแต่กี่โมงคะ? **(พิมพ์ตอบแค่เวลาเริ่ม เช่น `09.00` หรือช่วงเวลา `09.00 - 17.00` ได้เลยค่ะ เดี๋ยวฉันบันทึกให้ทันทีค่ะ)**"
+            f"{addr_subj}เริ่มทำ OT ตั้งแต่กี่โมงคะ? **(พิมพ์ตอบแค่เวลาเริ่ม เช่น `09.00` หรือช่วงเวลา `09.00 - 17.00` ได้เลย เดี๋ยวฉันบันทึกให้ทันทีค่ะ)**"
         )
 
     explicit_hrs_m = re.match(
@@ -2841,6 +3185,8 @@ async def process_ot_request(message: discord.Message, raw_text: str) -> str:
 
     if explicit_hrs_m:
         ot_hours = round(float(explicit_hrs_m.group(1)), 2)
+        if not 0 < ot_hours <= 24:
+            return _OT_BAD_DURATION_REPLY
         detail_str = explicit_hrs_m.group(2).strip()
         end_dt = work_dt.replace(hour=18, minute=0, second=0, microsecond=0) + timedelta(
             minutes=int(round(ot_hours * 60))

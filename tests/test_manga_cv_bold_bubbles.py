@@ -706,7 +706,7 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertEqual([d["bubble_id"] for d in pruned], [7, 9])
 
         if not _HAS_REAL_CV2:
-            return
+            self.skipTest("OpenCV half needs real cv2/numpy")
         # 2) Pass A5 screentone-art guard rejects mid-gray shaded artwork clusters (`mid_art > 0.20, dk_pur < 0.55`)
         #    while keeping crisp black-on-white open-text dialogue (`mid_art <= 0.16, dk_pur >= 0.70`)!
         h, w = 800, 600
@@ -742,7 +742,7 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertEqual([d["bubble_id"] for d in pruned], [2, 3])
 
         if not _HAS_REAL_CV2:
-            return
+            self.skipTest("OpenCV half needs real cv2/numpy")
         # 2) Pass A5 keeps crisp jet-black sparkle/speedline column (`mid_art ~ 0.22`, `dk_pur >= 0.70`)
         #    while still rejecting gray-shaded artwork (`mid_art > 0.20`, `dk_pur < 0.55`)!
         h, w = 800, 600
@@ -785,7 +785,7 @@ class MangaCvV44PassA5StarburstMergeTests(unittest.TestCase):
         self.assertGreaterEqual(int(mcd.MANGA_CV_RENDER_VERSION.lstrip("v")), 49)
 
         if not _HAS_REAL_CV2:
-            return
+            self.skipTest("OpenCV half needs real cv2/numpy")
         # 1) Pass A1 thin-stroke small enclosed oval (`こっ` on Page 27: high enclosure >= 0.92, compact 2-3 glyphs)
         #    MUST be detected while a blank enclosed white shape with 0 glyphs is still rejected!
         h, w = 1024, 669

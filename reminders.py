@@ -8,6 +8,7 @@ Persistent one-time reminders ("เตือนฉันพรุ่งนี้
 - Delivery: `dispatch_due_reminders()` (polled by `bot.py`) posts in the origin channel pinging only the
   owner of the reminder, falling back to DM; reminders missed during downtime are delivered late with a note.
 """
+import asyncio
 import re
 import time
 import uuid
@@ -80,7 +81,17 @@ _WEEKDAY_RE = re.compile(
 # Evening day words: default time when none is given, and morning-looking hours are shifted to PM
 _EVENING_DAY_WORD_DEFAULTS = {"เย็นนี้": (18, 0), "คืนนี้": (20, 0), "tonight": (20, 0)}
 _EXPLICIT_TH_POST_MIDNIGHT_RE = re.compile(r"(?:เที่ยงคืน|ตี\s*(?:[1-5]|หนึ่ง|สอง|สาม|สี่|ห้า))")
-_HHMM_RE = re.compile(r"(?<![\d.:/])([01]?\d|2[0-3])[:.]([0-5]\d)(?!\d)\s*(?:น\.?)?")
+# A number followed by a currency is a price, not a clock time
+_HHMM_RE = re.compile(
+    r"(?<![\d.:/])([01]?\d|2[0-3])[:.]([0-5]\d)(?!\d)(?!\s*(?:บาท|฿|baht\b|usd\b|dollars?\b))\s*(?:น\.?)?",
+    re.IGNORECASE,
+)
+# Further parts of one relative offset: '1 ชั่วโมง 30 นาที', '2 hours and 15 minutes'
+_REL_MORE_RE = re.compile(
+    r"\s*(?:กับ|and\b|,)?\s*(\d+(?:\.\d+)?)\s*(นาที|ชั่วโมง|ชม\.?|วัน|minutes|minute|mins|min|hours|hour|hrs|hr|days|day)"
+    r"(?![A-Za-z])",
+    re.IGNORECASE,
+)
 _AMPM_RE = re.compile(r"(?<![\d:])(1[0-2]|0?[1-9])(?::([0-5]\d))?\s*(am|pm)\b", re.IGNORECASE)
 
 # Leading command words / fillers removed from the reminder message
@@ -157,15 +168,32 @@ def parse_reminder_request(raw_text: str, now: datetime | None = None) -> dict:
 
     m_rel = _REL_RE.search(text)
     if m_rel:
+        # An explicit day or date written before it wins: the later 'in 3 days' is part of the message
+        earlier = text[: m_rel.start()]
+        if any(rx.search(earlier) for rx in (_ISO_DT_RE, _THAI_MONTH_DATE_RE, _SLASH_DATE_RE, _DAY_WORD_RE)):
+            m_rel = None
+    if m_rel:
         amount = 0.5 if m_rel.group(1) == "ครึ่ง" else float(m_rel.group(1))
         unit = m_rel.group(2).lower()
         seconds = _REL_UNIT_SECONDS.get(unit, _REL_UNIT_SECONDS.get(unit.rstrip("."), 60)) * amount
         if m_rel.group(3):
             seconds += _REL_UNIT_SECONDS.get(unit, 60) * 0.5
+        rel_end = m_rel.end()
+        last_unit_sec = _REL_UNIT_SECONDS.get(unit, _REL_UNIT_SECONDS.get(unit.rstrip("."), 60))
+        while True:
+            m_more = _REL_MORE_RE.match(text, rel_end)
+            if not m_more:
+                break
+            more_unit = m_more.group(2).lower()
+            unit_sec = _REL_UNIT_SECONDS.get(more_unit, _REL_UNIT_SECONDS.get(more_unit.rstrip("."), 60))
+            if unit_sec >= last_unit_sec:
+                break
+            seconds += unit_sec * float(m_more.group(1))
+            last_unit_sec, rel_end = unit_sec, m_more.end()
         # Keep seconds on relative offsets so 'อีก 1 นาที' at :45 fires in 60s instead of 15s
         # and 'อีก 0.5 นาที' at :15 never truncates into the past.
         due = (now + timedelta(seconds=seconds)).replace(microsecond=0)
-        spans.append(m_rel.span())
+        spans.append((m_rel.start(), rel_end))
     else:
         target_date = None
         m_iso = _ISO_DT_RE.search(text)
@@ -311,6 +339,19 @@ def _get_user_reminders(uid_str: str) -> list[dict]:
     return rems if isinstance(rems, list) else []
 
 
+def _due_ts(item) -> float | None:
+    """None for a damaged record, so one bad entry never stops every other reminder."""
+    try:
+        return float(item.get("due_ts") or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return None
+
+
+def _neutralize_tags(text: str) -> str:
+    """User text is echoed by the bot; it must not look like an OT record footer."""
+    return re.sub(r"\[(\s*OT_RECORD)", r"(\1", text or "", flags=re.IGNORECASE)
+
+
 async def _persist_profiles() -> None:
     import user_memory
 
@@ -341,13 +382,13 @@ async def add_reminder(user, due: datetime, message_text: str, channel_id: int |
     item = {
         "id": rid,
         "due_ts": due.timestamp(),
-        "text": (message_text or "").strip()[:MAX_REMINDER_TEXT_CHARS],
+        "text": _neutralize_tags((message_text or "").strip())[:MAX_REMINDER_TEXT_CHARS],
         "channel_id": int(channel_id or 0),
         "guild_id": int(guild_id or 0),
         "created_ts": time.time(),
     }
     rems.append(item)
-    rems.sort(key=lambda r: float(r.get("due_ts") or 0.0))
+    rems.sort(key=lambda r: _due_ts(r) or 0.0)
     prof["reminders"] = rems
     await _persist_profiles()
     api_log(f"Reminder -> set id={rid} uid={uid_str[-4:]} due={due.strftime('%Y-%m-%d %H:%M')}")
@@ -385,7 +426,7 @@ def format_reminder_list(user) -> str:
         )
     lines = [f"⏰ **รายการเตือนที่ตั้งไว้ ({len(rems)} รายการ)**"]
     for idx, r in enumerate(rems, 1):
-        due = datetime.fromtimestamp(float(r.get("due_ts") or 0.0), BKK_TZ)
+        due = datetime.fromtimestamp(_due_ts(r) or 0.0, BKK_TZ)
         text = r.get("text") or "(ไม่ได้ระบุข้อความ)"
         lines.append(f"{idx}. `{r.get('id')}` — **{format_reminder_due_th(due)}** — {text}")
     lines.append("-# ยกเลิกได้ด้วย `!remind cancel <รหัส>` หรือ `!remind cancel all`")
@@ -574,6 +615,20 @@ class ReminderActionView(discord.ui.View):
 # ------------------------------------------------------------------------------
 # Delivery
 # ------------------------------------------------------------------------------
+async def _can_view(channel, uid_int: int) -> bool:
+    """A user who left the server or lost access gets the reminder by DM instead."""
+    guild = getattr(channel, "guild", None)
+    if guild is None or not hasattr(guild, "get_member") or not hasattr(channel, "permissions_for"):
+        return True
+    member = guild.get_member(uid_int)
+    if member is None:
+        try:
+            member = await guild.fetch_member(uid_int)
+        except Exception:
+            return False
+    return bool(getattr(channel.permissions_for(member), "view_channel", True))
+
+
 async def _resolve_delivery_target(bot: discord.Client, uid_int: int, channel_id: int):
     """Origin channel when the bot can still post there, otherwise the user's DM."""
     if channel_id:
@@ -581,7 +636,7 @@ async def _resolve_delivery_target(bot: discord.Client, uid_int: int, channel_id
         if ch is not None and not isinstance(ch, discord.DMChannel):
             me = getattr(getattr(ch, "guild", None), "me", None)
             perms = ch.permissions_for(me) if me is not None and hasattr(ch, "permissions_for") else None
-            if perms is None or perms.send_messages:
+            if (perms is None or perms.send_messages) and await _can_view(ch, uid_int):
                 return ch
         elif ch is not None:
             return ch
@@ -597,10 +652,34 @@ async def _resolve_delivery_target(bot: discord.Client, uid_int: int, channel_id
         return None
 
 
+_MAX_DELIVERY_ATTEMPTS = 5
+_RETRY_BASE_SEC = 60
+
+
+def _requeue(uid_str: str, item: dict) -> bool:
+    """Puts a reminder back after a temporary send error, with a growing delay."""
+    from user_memory import user_profiles
+
+    prof = user_profiles.get(uid_str)
+    attempts = int(item.get("attempts") or 0) + 1
+    if not isinstance(prof, dict) or attempts >= _MAX_DELIVERY_ATTEMPTS:
+        api_log(f"Reminder -> giving up id={item.get('id')} uid={uid_str[-4:]} after {attempts} attempt(s)")
+        return False
+    retry = dict(item, attempts=attempts, orig_due_ts=item.get("orig_due_ts") or item.get("due_ts"))
+    retry["due_ts"] = time.time() + _RETRY_BASE_SEC * 2 ** (attempts - 1)
+    rems = prof.get("reminders") if isinstance(prof.get("reminders"), list) else []
+    prof["reminders"] = sorted(rems + [retry], key=lambda r: _due_ts(r) or 0.0)
+    return True
+
+
+def _is_permanent_send_error(error: Exception) -> bool:
+    return getattr(error, "status", None) in (403, 404)
+
+
 async def dispatch_due_reminders(bot: discord.Client) -> int:
     """
-    Sends every due reminder once (removed and persisted BEFORE sending, so a restart never
-    double-sends). Returns the number delivered.
+    Removes and persists every due reminder BEFORE sending (so a restart never double-sends), then
+    puts back those that failed with a temporary error. Returns the number delivered.
     """
     from user_memory import user_profiles, META_KEY
 
@@ -612,28 +691,53 @@ async def dispatch_due_reminders(bot: discord.Client) -> int:
         rems = prof.get("reminders")
         if not isinstance(rems, list) or not rems:
             continue
-        ready = [r for r in rems if float(r.get("due_ts") or 0.0) <= now_ts]
+        ready = [r for r in rems if _due_ts(r) is not None and _due_ts(r) <= now_ts]
         if ready:
-            prof["reminders"] = [r for r in rems if float(r.get("due_ts") or 0.0) > now_ts]
+            prof["reminders"] = [r for r in rems if r not in ready]
             due_items.extend((uid_str, r) for r in ready)
     if not due_items:
         return 0
-    await _persist_profiles()
-
     delivered = 0
-    for uid_str, r in due_items:
+    requeued = False
+    pending = list(due_items)
+    try:
+        # Inside the handler: a shutdown during this first save must not drop the batch
+        await _persist_profiles()
+        while pending:
+            uid_str, r = pending[0]
+            sent, retry = await _deliver_reminder(bot, uid_str, r, now_ts)
+            pending.pop(0)
+            delivered += sent
+            if retry:
+                requeued = _requeue(uid_str, r) or requeued
+    except asyncio.CancelledError:
+        # Shutting down mid-batch: keep what was not sent
+        for uid_str, r in pending:
+            requeued = _requeue(uid_str, r) or requeued
+        if requeued:
+            await _persist_profiles()
+        raise
+    if requeued:
+        await _persist_profiles()
+    return delivered
+
+
+async def _deliver_reminder(bot: discord.Client, uid_str: str, r: dict, now_ts: float) -> tuple[int, bool]:
+    """Returns `(1 if sent else 0, True if worth retrying)`."""
+    try:
         if not uid_str.isdigit():
-            continue
+            return 0, False
         uid_int = int(uid_str)
         target = await _resolve_delivery_target(bot, uid_int, int(r.get("channel_id") or 0))
         if target is None:
             api_log(f"Reminder -> id={r.get('id')} uid={uid_str[-4:]} undeliverable (no channel/DM)")
-            continue
-        late_sec = now_ts - float(r.get("due_ts") or now_ts)
+            return 0, True
+        late_sec = now_ts - float(r.get("orig_due_ts") or r.get("due_ts") or now_ts)
         created = datetime.fromtimestamp(float(r.get("created_ts") or now_ts), BKK_TZ)
         text = r.get("text") or "ถึงเวลาที่ตั้งไว้แล้วค่ะ"
+        reason = "ส่งครั้งก่อนไม่สำเร็จ" if r.get("attempts") else "ฉันเพิ่งกลับมาออนไลน์"
         late_note = (
-            f"\n-# (ช้ากว่ากำหนดประมาณ {max(1, int(late_sec // 60))} นาที เพราะฉันเพิ่งกลับมาออนไลน์ ขอโทษด้วยนะคะ)"
+            f"\n-# (ช้ากว่ากำหนดประมาณ {max(1, int(late_sec // 60))} นาที เพราะ{reason} ขอโทษด้วยนะคะ)"
             if late_sec >= _LATE_NOTICE_THRESHOLD_SEC
             else ""
         )
@@ -646,21 +750,23 @@ async def dispatch_due_reminders(bot: discord.Client) -> int:
         only_owner_ping = discord.AllowedMentions(everyone=False, roles=False, users=[discord.Object(id=uid_int)])
         try:
             await target.send(content, allowed_mentions=only_owner_ping)
-            delivered += 1
             api_log(f"Reminder -> delivered id={r.get('id')} uid={uid_str[-4:]} ({'DM' if is_dm else 'channel'})")
-            continue
+            return 1, False
         except Exception as e:
             api_log(f"Reminder -> channel delivery failed id={r.get('id')} ({type(e).__name__}: {str(e)[:80]})")
-        if is_dm:
-            continue
+            if is_dm:
+                return 0, not _is_permanent_send_error(e)
         # Channel send failed (deleted channel / lost permission): fall back to DM once
         dm_target = await _resolve_delivery_target(bot, uid_int, 0)
         if dm_target is None:
-            continue
+            return 0, True
         try:
             await dm_target.send(content.replace(mention, "", 1), allowed_mentions=only_owner_ping)
-            delivered += 1
             api_log(f"Reminder -> delivered id={r.get('id')} uid={uid_str[-4:]} (DM fallback)")
+            return 1, False
         except Exception as e:
             api_log(f"Reminder -> DM fallback failed id={r.get('id')} ({type(e).__name__})")
-    return delivered
+            return 0, not _is_permanent_send_error(e)
+    except Exception as e:
+        api_log(f"Reminder -> delivery error id={r.get('id')} ({type(e).__name__})")
+        return 0, True

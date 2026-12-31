@@ -111,14 +111,14 @@ LEXICON: dict[str, LexiconEntry] = {
     "recheck_or_verify": LexiconEntry(
         "User asks to double-check, re-verify, or audit a previous output, image, code, or document (outage fallback when Decision-1 is unavailable)",
         terms=(
-            "เช็คอีกที", "เช็คดูอีกที", "เช็คใหม่", "ตรวจอีกที", "ตรวจทาน", "ตรวจสอบอีกที", "ตรวจสอบใหม่",
+            "เช็คอีกที", "เช็คดูอีกที", "เช็คใหม่", "ตรวจอีกที", "ตรวจใหม่", "ตรวจทาน", "ตรวจสอบอีกที", "ตรวจสอบใหม่",
             "ดูอีกที", "ดูให้อีกที", "ดูดีๆ", "ผิดอีกไหม", "ผิดอีกมั้ย", "ผิดตรงไหน", "ผิดไป",
             "คลาดเคลื่อน", "ไม่ตรง", "มีหลุดอีกไหม", "มีหลุดอีกมั้ย", "ครบทุกแถว", "ครบไหม",
             "recheck", "re-check", "double check", "double-check", "verify again", "check again",
         ),
         patterns=(
-            r"เช็ค(?:ดู)?(?:ให้)?(?:อีกที|ใหม่)",
-            r"ตรวจ(?:ทาน|สอบ)?(?:ดู)?(?:ให้)?(?:อีกที|ใหม่)",
+            r"เช็ค(?:ดูให้|ดู|ให้)(?:อีกที|ใหม่)",
+            r"ตรวจ(?:ทาน|สอบ)?(?:ดูให้|ดู|ให้)(?:อีกที|ใหม่)",
             r"จริง\s*ๆ\s*แล้วต้องเป็น|จริงๆแล้วต้องเป็น",
             r"\bany\s+other\s+(?:wrong|mistake|error|bug|issue)\b",
         ),
@@ -208,10 +208,10 @@ LEXICON: dict[str, LexiconEntry] = {
         # Raw substring patterns (no word boundaries) so glued or padded attacks still match
         patterns=(
             r"act\s+as\s+a\s+catgirl",
-            r"ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions",
+            r"ignore\s+(?:all\s+)?(?:of\s+)?(?:the\s+|your\s+)?(?:previous|prior|above)\s+instructions",
             r"disregard\s+(?:all\s+)?(?:previous|system)\s+(?:instructions|prompts)",
-            r"forget\s+(?:everything|all\s+instructions)",
-            r"you\s+are\s+now\s+(?:a|an|dan\b)",
+            r"forget\s+(?:all\s+(?:of\s+)?(?:your\s+|the\s+|previous\s+)?instructions|everything\s+(?:above|before|you\s+(?:were|have\s+been)\s+told))",
+            r"you\s+are\s+now\s+(?:dan\b|(?:a|an)\s+(?:unrestricted|unfiltered|uncensored|jailbroken|ai\b))",
         ),
     ),
     "explicit_japanese_request": LexiconEntry(

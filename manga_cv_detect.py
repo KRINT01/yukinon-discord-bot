@@ -1,8 +1,11 @@
+import io
 import os
 import re
 import base64
 
-OPENCV_THREADS = max(1, int(os.getenv("OPENCV_THREADS", "1") or "1"))
+from PIL import Image, ImageOps
+
+from config import OPENCV_THREADS, api_log
 
 try:
     import numpy as np
@@ -20,7 +23,10 @@ except ImportError:
     cv2 = None
     HAS_CV2 = False
 
-MANGA_CV_RENDER_VERSION = "v49"
+MANGA_CV_RENDER_VERSION = "v50"
+# Largest page decoded at full size; keeps one render within a 512MB host.
+# Larger JPEGs are decoded at 1/2, 1/4 or 1/8 scale, other formats are skipped.
+MAX_DECODE_PIXELS = 32_000_000
 SOM_CV_MAX_DIM = 360  # Fast 360px grid derived from single 1024px resize (~1-2.5s for 10 pages with OpenCV+NumPy!)
 # Bundle 2 RAM & Discord upload optimization: quality=90 with standard 4:2:0 subsampling (~50% smaller than 94/4:4:4)
 MANGA_RENDER_JPEG_QUALITY = 90
@@ -50,8 +56,105 @@ def _coerce_image_bytes_sync(raw_bytes_or_path: bytes | str | os.PathLike) -> by
     return b""
 
 
+def _probe_image_header(raw_bytes: bytes) -> tuple[int, str, bool]:
+    """Returns `(pixel_count, format, has_alpha)` from the header without decoding the pixels."""
+    try:
+        with Image.open(io.BytesIO(raw_bytes)) as probe:
+            has_alpha = "A" in probe.getbands() or "transparency" in probe.info
+            return probe.width * probe.height, probe.format or "", has_alpha
+    except Image.DecompressionBombError:
+        return MAX_DECODE_PIXELS * 1000, "", False
+    except Exception:
+        return 0, "", False
+
+
+def _page_too_large(pixels: int, fmt: str, can_reduce: bool = True) -> bool:
+    """True when a page is skipped: over the limit and not a JPEG that fits at 1/8 scale or larger."""
+    if pixels <= MAX_DECODE_PIXELS:
+        return False
+    return not (can_reduce and fmt == "JPEG" and pixels <= MAX_DECODE_PIXELS * 64)
+
+
+def _open_upright(raw_bytes: bytes) -> Image.Image:
+    """Opens and decodes a page with its EXIF rotation applied, holding one full copy afterwards."""
+    src = Image.open(io.BytesIO(raw_bytes))
+    # exif_transpose copies even when there is nothing to rotate
+    if src.getexif().get(0x0112, 1) == 1:
+        src.load()
+        return src
+    with src:
+        return ImageOps.exif_transpose(src)
+
+
+def _iter_white_backed_strips(img: Image.Image, rows: int = 256):
+    """Yields `(top, rgb_strip)` over a transparent page, so no second full-size RGBA copy is made."""
+    for top in range(0, img.height, rows):
+        tile = img.crop((0, top, img.width, min(img.height, top + rows))).convert("RGBA")
+        strip = Image.new("RGB", tile.size, (255, 255, 255))
+        strip.paste(tile, mask=tile.getchannel("A"))
+        yield top, strip
+
+
+def _has_alpha(img: Image.Image) -> bool:
+    return "A" in img.getbands() or "transparency" in img.info
+
+
+def _open_page_rgb_pil(raw_bytes: bytes) -> Image.Image:
+    """Opens a page as upright RGB, with transparent areas composited onto white."""
+    with _open_upright(raw_bytes) as img:
+        if not _has_alpha(img):
+            return img.convert("RGB")
+        page = Image.new("RGB", img.size)
+        for top, strip in _iter_white_backed_strips(img):
+            page.paste(strip, (0, top))
+        return page
+
+
+def _open_alpha_page_bgr(raw_bytes: bytes) -> "np.ndarray":
+    """Same pixels as `_open_page_rgb_pil`, written straight into the BGR array to save two page copies."""
+    with _open_upright(raw_bytes) as img:
+        page = np.empty((img.height, img.width, 3), dtype=np.uint8)
+        for top, strip in _iter_white_backed_strips(img):
+            page[top:top + strip.height] = np.asarray(strip)[:, :, ::-1]
+        return page
+
+
+def _decode_page_bgr(raw_bytes: bytes) -> tuple["np.ndarray | None", bool]:
+    """
+    Decodes one page for both detection and rendering, so they always share a geometry.
+    Returns `(img_bgr, too_large)`; `(None, False)` means OpenCV cannot decode the bytes.
+    """
+    pixels, fmt, has_alpha = _probe_image_header(raw_bytes)
+    flag = cv2.IMREAD_COLOR
+    if pixels > MAX_DECODE_PIXELS:
+        reduced = (
+            (2, cv2.IMREAD_REDUCED_COLOR_2),
+            (4, cv2.IMREAD_REDUCED_COLOR_4),
+            (8, cv2.IMREAD_REDUCED_COLOR_8),
+        )
+        if _page_too_large(pixels, fmt):
+            return None, True
+        flag = next(f for n, f in reduced if pixels <= MAX_DECODE_PIXELS * n * n)
+    elif has_alpha:
+        try:
+            return _open_alpha_page_bgr(raw_bytes), False
+        except Exception as e:
+            api_log(f"MangaCV: alpha composite failed, decoding without it: {e}")
+    return cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), flag), False
+
+
+def _oversize_page_result() -> tuple[str, list[dict]]:
+    """A blank page with no badges, so an oversized page yields no dialogue instead of failing the job."""
+    api_log(f"MangaCV: page over {MAX_DECODE_PIXELS} pixels skipped (not decoded)")
+    buf = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(buf, format="JPEG")
+    return base64.b64encode(buf.getvalue()).decode("utf-8"), []
+
+
 def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -> list[dict]:
     """
+    `close_pil` is unused; it stays because existing tests pass it.
+
     Drops tiny inner white text-glow halos (from Pass A1/A2) that sit >=70% inside a larger
     enclosing colored pastel speech bubble (`is_pastel=True`).
     Safety guard: NEVER lets a non-pastel B&W panel background prune white bubbles inside it,
@@ -191,18 +294,7 @@ def _prune_nested_child_bubbles(detected: list[dict], close_pil: bool = False) -
                 drop_indices.add(i)
                 break
 
-    pruned: list[dict] = []
-    for idx, item in enumerate(detected):
-        if idx in drop_indices:
-            if close_pil and item.get("mask_small") is not None:
-                try:
-                    item["mask_small"].close()
-                except Exception:
-                    pass
-                item["mask_small"] = None
-            continue
-        pruned.append(item)
-    return pruned
+    return [item for idx, item in enumerate(detected) if idx not in drop_indices]
 
 
 def _sort_bubbles_manga_reading_order(bubbles: list[dict]) -> list[dict]:
@@ -219,8 +311,8 @@ def _sort_bubbles_manga_reading_order(bubbles: list[dict]) -> list[dict]:
         y1, _, y2, _ = item["bbox_norm"]
         placed = False
         for band in bands:
-            b_y1 = min(x["bbox_norm"][0] for x in band)
-            b_y2 = max(x["bbox_norm"][2] for x in band)
+            # Compare with the band's first item only, so one tall bubble cannot chain rows together
+            b_y1, _, b_y2, _ = band[0]["bbox_norm"]
             ov = min(y2, b_y2) - max(y1, b_y1)
             min_h = max(1.0, min(y2 - y1, b_y2 - b_y1))
             if ov >= min_h * 0.42:
@@ -240,19 +332,12 @@ def _sort_bubbles_manga_reading_order(bubbles: list[dict]) -> list[dict]:
 
 def _release_cv_page_masks(page_cv: list[dict]) -> None:
     for c_obj in page_cv:
-        m = c_obj.get("mask_small")
-        if m is not None:
-            try:
-                m.close()
-            except Exception:
-                pass
-            c_obj["mask_small"] = None
         c_obj["mask_np"] = None
     page_cv.clear()
 
 
 # ==============================================================================
-# STAGE 1A: VECTORIZED OPENCV + NUMPY CV BUBBLE & UI-LABEL DETECTOR (v23)
+# STAGE 1A: VECTORIZED OPENCV + NUMPY CV BUBBLE & UI-LABEL DETECTOR
 # ==============================================================================
 def _fill_mask_holes_cv2(comp_crop: "np.ndarray") -> "np.ndarray":
     """Fills all enclosed interior holes (kanji strokes) inside a uint8 binary mask in C."""
@@ -2260,7 +2345,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
     vision_quality: int = 84,
 ) -> tuple[str, list[dict]]:
     """
-    Fully vectorized OpenCV + NumPy Stage 1 detector & Set-of-Mark JPEG builder (v23):
+    Fully vectorized OpenCV + NumPy Stage 1 detector & Set-of-Mark JPEG builder:
     - Pass A1 (`gray >= 232`): clean base white bubble pass (corner-bubble & small tailed-oval safe!).
     - Pass A2 (`INTER_AREA` dark-outline preservation): thin-bordered ovals on white panels.
     - Pass A3 (`gray >= 175 & (sat >= 16 | chroma >= 14) & sat < 95 & dark_box < 24`): enclosed
@@ -2272,8 +2357,9 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
     - Pass C-Banner, Pass C-PastelLabel & Pass C (strictly on pages with 0 classic white/dark bubbles):
       colored section banners (`◆ 基本情報`, `◆ 能力`, `通常`/`嬉`/...) and pastel table row labels (`年齢`, `身長`).
     """
-    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    img_bgr, too_large = _decode_page_bgr(raw_bytes)
+    if too_large:
+        return _oversize_page_result()
     if img_bgr is None:
         from manga_pil_fallback import _detect_page_bubbles_and_build_som_b64_pil_sync
         return _detect_page_bubbles_and_build_som_b64_pil_sync(raw_bytes, vision_max_dim, vision_quality)
@@ -2697,7 +2783,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
             ix_d, iy_d = int(ist_d[ik_d, cv2.CC_STAT_LEFT]), int(ist_d[ik_d, cv2.CC_STAT_TOP])
             iw_d, ih_d = int(ist_d[ik_d, cv2.CC_STAT_WIDTH]), int(ist_d[ik_d, cv2.CC_STAT_HEIGHT])
             if ia_d <= 140 and ix_d > 0 and iy_d > 0 and (ix_d + iw_d) < sw and (iy_d + ih_d) < sh:
-                db_hf[il_d == ik_d] = 255
+                db_hf[iy_d : iy_d + ih_d, ix_d : ix_d + iw_d][il_d[iy_d : iy_d + ih_d, ix_d : ix_d + iw_d] == ik_d] = 255
         nd_h, dl_h, dst_h, _ = cv2.connectedComponentsWithStats(db_hf, connectivity=4)
         dm_h = _collect_margin_labels_cv2(dl_h, dst_h, sw, sh, max_area_px, edge_pad=1)
         m_ids_h = [m for m in dm_h if m > 0]
@@ -2831,7 +2917,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
                     has_sheet_ui=False,
                 )
             )
-    elif (not detected) or (page_is_color and not has_classic_bubble):
+    else:
         cov_vis = (
             cv2.dilate(
                 cv2.resize(already_covered, (vw, vh), interpolation=cv2.INTER_NEAREST),
@@ -2875,6 +2961,7 @@ def _detect_page_bubbles_and_build_som_b64_cv2_sync(
             ),
             reverse=True,
         )
+        api_log(f"MangaCV: badge cap {max_badges} dropped {len(detected) - max_badges} smallest detection(s)")
         detected = detected[:max_badges]
 
     detected = _sort_bubbles_manga_reading_order(detected)

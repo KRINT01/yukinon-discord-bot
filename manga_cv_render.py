@@ -3,10 +3,11 @@ import io
 import re
 import glob
 import functools
+import unicodedata
 
 from PIL import Image, ImageDraw, ImageFont
 
-from config import THAI_CHAR_REGEX
+from config import THAI_CHAR_REGEX, api_log
 from thai_text_utils import (
     tokenize_thai_words,
     wrap_tokens_balanced_dp,
@@ -29,6 +30,7 @@ from manga_cv_detect import (
     _CV2_ELLIPSE_13,
     _CV2_ELLIPSE_17,
     _coerce_image_bytes_sync,
+    _decode_page_bgr,
     _prune_nested_child_bubbles,
     _sort_bubbles_manga_reading_order,
     _release_cv_page_masks,
@@ -98,7 +100,9 @@ _THAI_LEAD_E_ONSET_C1 = set("กขคจฉตทปผพสหอ")
 
 # Strict font-safe whitelist (ASCII printable + Thai Unicode block + Latin-1 accented letters)
 # Guarantees ZERO missing-glyph `[]` tofu boxes in Garuda-Bold / NotoSans-Bold!
-_FONT_UNSAFE_CHARS_REGEX = re.compile(r"[^\x20-\x7E\u00C0-\u00FF\u0E00-\u0E5B]")
+_FONT_UNSAFE_CHARS_REGEX = re.compile(r"[^\x20-\x7E\u00A1-\u00AC\u00AE-\u00FF\u0E00-\u0E5B]")
+# Full-width letters, digits and currency signs, folded per character (whole-string NFKC would split Thai sara am)
+_FULLWIDTH_REGEX = re.compile(r"[\uFF01-\uFF5E\uFFE0-\uFFE6]")
 # Unicode invariant: fix malformed Thai tone-before-vowel order (e.g. อ๊ิก -> อิ๊ก) so Garuda-Bold never collides marks
 _THAI_TONE_BEFORE_VOWEL_REGEX = re.compile(r"([\u0E48-\u0E4B])([\u0E31\u0E34-\u0E3A])")
 # Split lines into Thai vs non-Thai runs when dual-font fallback is active
@@ -188,13 +192,21 @@ def _load_manga_font(size: int, is_thai: bool = False) -> ImageFont.FreeTypeFont
                 return ImageFont.truetype(path, size=size)
             except Exception:
                 continue
-    return ImageFont.load_default()
+    _warn_missing_font(is_thai)
+    return ImageFont.load_default(size)
+
+
+@functools.lru_cache(maxsize=2)
+def _warn_missing_font(is_thai: bool) -> None:
+    kind = "Thai" if is_thai else "Latin"
+    api_log(f"MangaRender: no {kind} font found under /usr/share/fonts, using Pillow's default (no Thai glyphs)")
 
 
 def _font_needs_latin_fallback(font: ImageFont.ImageFont) -> bool:
     """True only when a Thai-only subset font (e.g. Debian NotoSansThai-Bold.ttf) is loaded without ASCII glyphs."""
     fpath = getattr(font, "path", None)
-    if not fpath:
+    # Pillow's built-in default font has an in-memory `path`; there is nothing to fall back from
+    if not fpath or not isinstance(fpath, (str, bytes, os.PathLike)):
         return False
     return not _font_path_supports_ascii(str(fpath))
 
@@ -315,6 +327,7 @@ def _sanitize_text_for_manga_font(text: str) -> str:
         .replace("、", ", ")
         .replace("。", ".")
     )
+    s = _FULLWIDTH_REGEX.sub(lambda m: unicodedata.normalize("NFKC", m.group()), s)
     # Remove any character outside Garuda-Bold / NotoSans-Bold glyph coverage (kills ♥/♡/♪/Hangul/Arabic/CJK/emoji tofu!)
     s = _FONT_UNSAFE_CHARS_REGEX.sub("", s)
     # Unicode combining-mark invariant: ensure Thai above/below vowels always precede tone marks
@@ -1377,8 +1390,6 @@ def _refine_cv_bubble_mask_locally_cv2(
     bw, bh = x2 - x1, y2 - y1
     orig_fill = float(cv_obj.get("rect_fill") or 0.70)
     orig_mask_np = cv_obj.get("mask_np")
-    if orig_mask_np is None and cv_obj.get("mask_small") is not None:
-        orig_mask_np = np.array(cv_obj["mask_small"], dtype=np.uint8)
 
     is_airbrush_oval = False
 
@@ -1588,6 +1599,29 @@ def _sample_light_bg_bgr_cv2(
     return bg_bgr
 
 
+def _widen_between_dark_walls(
+    base_gray: "np.ndarray", tx1: int, ty1: int, tx2: int, ty2: int, extra_x: int, min_w: int
+) -> tuple[int, int]:
+    """
+    Widens `[tx1, tx2]` by up to `extra_x` per side, stopping at solid dark panel walls found
+    in rows `[ty1, ty2]`. Keeps the original span if the result is not wider than `min_w`.
+    """
+    left = max(4, tx1 - extra_x)
+    l_lim, r_lim = left, min(base_gray.shape[1] - 4, tx2 + extra_x)
+    row_strip = base_gray[ty1:ty2, left:r_lim]
+    if row_strip.size > 0:
+        col_dk = (row_strip < 75).mean(axis=0)
+        for xx in range(tx1 - left - 1, -1, -1):
+            if col_dk[xx] >= 0.68:
+                l_lim = left + xx + 3
+                break
+        for xx in range(max(0, tx2 - left), col_dk.size):
+            if col_dk[xx] >= 0.68:
+                r_lim = left + xx - 3
+                break
+    return (l_lim, r_lim) if r_lim > l_lim + min_w else (tx1, tx2)
+
+
 def _clean_exact_cv_bubble_and_build_render_slots_cv2(
     img_bgr: "np.ndarray",
     base_gray: "np.ndarray",
@@ -1734,10 +1768,8 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                     dgh = int(d_st_t[dk, cv2.CC_STAT_HEIGHT])
                     dga = int(d_st_t[dk, cv2.CC_STAT_AREA])
                     touches_t = (dgx <= 1 or dgy <= 1 or (dgx + dgw) >= (sub_w - 1) or (dgy + dgh) >= (sub_h - 1))
-                    if dgw > max_gly_dim or dgh > max_gly_dim or dga > max_gly_area or touches_t:
-                        dark_art[d_lbl_t == dk] = 255
-                    else:
-                        glyph_only[d_lbl_t == dk] = 255
+                    target = dark_art if (dgw > max_gly_dim or dgh > max_gly_dim or dga > max_gly_area or touches_t) else glyph_only
+                    target[dgy : dgy + dgh, dgx : dgx + dgw][d_lbl_t[dgy : dgy + dgh, dgx : dgx + dgw] == dk] = 255
             dn_cc, d_lbls, d_st, _ = cv2.connectedComponentsWithStats(dark_all, connectivity=8)
             for dk in range(1, dn_cc):
                 dgx = int(d_st[dk, cv2.CC_STAT_LEFT])
@@ -1748,6 +1780,8 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                 touches_outer_rim = (
                     dgx <= 1 or dgy <= 1 or (dgx + dgw) >= (sub_w - 1) or (dgy + dgh) >= (sub_h - 1)
                 )
+                box = (slice(dgy, dgy + dgh), slice(dgx, dgx + dgw))
+                comp = d_lbls[box] == dk
                 if (
                     dgw > max_gly_dim
                     or dgh > max_gly_dim
@@ -1755,11 +1789,11 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                     or (is_flash_open and touches_outer_rim)
                 ):
                     if is_flash_open:
-                        dark_art[(d_lbls == dk) & (glyph_only == 0)] = 255
+                        dark_art[box][comp & (glyph_only[box] == 0)] = 255
                     else:
-                        dark_art[d_lbls == dk] = 255
+                        dark_art[box][comp] = 255
                 else:
-                    glyph_only[d_lbls == dk] = 255
+                    glyph_only[box][comp] = 255
 
             art_shield = np.where((non_chroma == 0) | (dark_art > 0), np.uint8(255), np.uint8(0))
             if np.any(art_shield):
@@ -1859,7 +1893,8 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                     is_g = (2 <= wgw <= max_wg and 2 <= wgh <= max_wg)
                     is_cur = (3 <= wgw <= max_wc and wgh <= int(bh_c * 0.96) and wgh >= int(wgw * 1.8))
                     if (is_g or is_cur) and wga >= 4:
-                        dk_seed[wl == wk] = 255
+                        wgx, wgy = int(wst[wk, cv2.CC_STAT_LEFT]), int(wst[wk, cv2.CC_STAT_TOP])
+                        dk_seed[wgy : wgy + wgh, wgx : wgx + wgw][wl[wgy : wgy + wgh, wgx : wgx + wgw] == wk] = 255
                 dk_cl = cv2.morphologyEx(dk_seed, cv2.MORPH_CLOSE, k_e)
                 dk_fl = _fill_mask_holes_cv2(dk_cl)
                 h_int = (dk_fl > 0) & (dk_cl == 0) & (sub_g >= 180) & (sub_ch <= 40)
@@ -1914,24 +1949,7 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                 tx2 = min(width - 4, tx2 + extra_x)
             else:
                 extra_x = max(14, min(32, max(int(bw_c * 0.35), (max(56, int(width * 0.068)) - bw_c) // 2)))
-                l_lim = max(4, tx1 - extra_x)
-                r_lim = min(width - 4, tx2 + extra_x)
-                row_strip = base_gray[ty1:ty2, l_lim:r_lim]
-                if row_strip.size > 0:
-                    col_dk = (row_strip < 75).mean(axis=0)
-                    lx_rel = tx1 - l_lim
-                    for xx in range(lx_rel - 1, -1, -1):
-                        if col_dk[xx] >= 0.68:
-                            l_lim = l_lim + xx + 3
-                            break
-                    rx_rel = tx2 - (tx1 - lx_rel)
-                    if rx_rel < col_dk.size:
-                        for xx in range(rx_rel, col_dk.size):
-                            if col_dk[xx] >= 0.68:
-                                r_lim = (tx1 - lx_rel) + xx - 3
-                                break
-                if r_lim > l_lim + bw_c:
-                    tx1, tx2 = l_lim, r_lim
+                tx1, tx2 = _widen_between_dark_walls(base_gray, tx1, ty1, tx2, ty2, extra_x, bw_c)
         elif is_halo_whisper and bh_c < max(26, int(height * 0.028)) and bw_c >= int(bh_c * 1.2):
             extra_y = max(4, (max(28, int(height * 0.030)) - bh_c) // 2)
             ty1, ty2 = max(4, ty1 - extra_y), min(height - 4, ty2 + extra_y)
@@ -2005,7 +2023,8 @@ def _clean_exact_cv_bubble_and_build_render_slots_cv2(
                 rgw = int(r_st[rk, cv2.CC_STAT_WIDTH])
                 rgh = int(r_st[rk, cv2.CC_STAT_HEIGHT])
                 if rgw > max_stroke_dim or rgh > max_stroke_dim:
-                    rim_art_shield[r_lbls == rk] = 255
+                    rgx, rgy = int(r_st[rk, cv2.CC_STAT_LEFT]), int(r_st[rk, cv2.CC_STAT_TOP])
+                    rim_art_shield[rgy : rgy + rgh, rgx : rgx + rgw][r_lbls[rgy : rgy + rgh, rgx : rgx + rgw] == rk] = 255
             if np.any(rim_art_shield):
                 rim_art_shield = cv2.dilate(rim_art_shield, _CV2_K5, iterations=1)
             erase_bool = (ink_dil > 0) & (safe_core > 0) & (non_chroma > 0) & (rim_art_shield == 0)
@@ -2087,7 +2106,7 @@ def _clean_direct_on_art_box_cv2(
        blank artwork/faces are never overwritten.
     2) On pages with CV bubbles, validates white-halo outlined glyphs using an adaptive white-halo
        threshold (`min(215, max(175, p50 + 38))`) and resolution-scaled ring (`7x7` >1400px, `5x5`
-       otherwise; `w_ratio >= 0.18`, `halo_glyphs >= 2`) — catching thin 1-2px white-outlined
+       otherwise; `w_ratio >= 0.24`, `halo_glyphs >= 3`) — catching thin 1-2px white-outlined
        whispers at full 2000px Twitter resolution while rejecting anime faces and hands!
     3) Erases the original text + outline/drop-shadow ring via fast TELEA inpainting.
     4) If the underlying art is visually busy (`bg_std > 42`), blends a subtle feathered scrim
@@ -2432,7 +2451,8 @@ def _clean_direct_on_art_box_cv2(
             is_wh_gly = (2 <= wgw <= max_wh_gly and 2 <= wgh <= max_wh_gly)
             is_wh_cursive = (3 <= wgw <= max_wh_col_w and wgh <= int(bh * 0.96) and wgh >= int(wgw * 1.8))
             if (is_wh_gly or is_wh_cursive) and wga >= 4:
-                dk_h_seed[wh_l == wk] = 255
+                wgx, wgy = int(wh_st[wk, cv2.CC_STAT_LEFT]), int(wh_st[wk, cv2.CC_STAT_TOP])
+                dk_h_seed[wgy : wgy + wgh, wgx : wgx + wgw][wh_l[wgy : wgy + wgh, wgx : wgx + wgw] == wk] = 255
     elif (not has_cv_bubbles) and (not use_white_text):
         # On 0-CV cover/CG illustrations (e.g. `重く、沈む` over blue sky + wall), take ALL dark text strokes
         # (excluding full-width straight window bars) even when the interior shows colored blue sky!
@@ -2446,7 +2466,8 @@ def _clean_direct_on_art_box_cv2(
             if dgw > int(ww * 0.90) and dgh < 25:
                 continue
             if dga >= 6:
-                dk_h_seed[dk_lbls == dkk] = 255
+                dgx, dgy = int(dk_st[dkk, cv2.CC_STAT_LEFT]), int(dk_st[dkk, cv2.CC_STAT_TOP])
+                dk_h_seed[dgy : dgy + dgh, dgx : dgx + dgw][dk_lbls[dgy : dgy + dgh, dgx : dgx + dgw] == dkk] = 255
     else:
         dk_h_seed = np.where(dk_h & (cv2.dilate(wh_h.astype(np.uint8), k_h, iterations=1) > 0), np.uint8(255), np.uint8(0))
 
@@ -2557,25 +2578,7 @@ def _clean_direct_on_art_box_cv2(
     tbw, tbh = tx2 - tx1, ty2 - ty1
     if verified_white_halo and tbw < max(46, int(width * 0.055)) and tbh >= int(tbw * 1.15):
         want_extra = max(10, (max(52, int(width * 0.062)) - tbw) // 2)
-        # Scan left & right inside [ty1..ty2] for solid black panel walls so text never crosses a border
-        l_lim = max(4, tx1 - want_extra)
-        r_lim = min(width - 4, tx2 + want_extra)
-        row_strip = base_gray[ty1:ty2, l_lim:r_lim]
-        if row_strip.size > 0:
-            col_dk = (row_strip < 75).mean(axis=0)
-            lx_rel = tx1 - l_lim
-            for xx in range(lx_rel - 1, -1, -1):
-                if col_dk[xx] >= 0.68:
-                    l_lim = l_lim + xx + 3
-                    break
-            rx_rel = tx2 - l_lim
-            if rx_rel < col_dk.size:
-                for xx in range(rx_rel, col_dk.size):
-                    if col_dk[xx] >= 0.68:
-                        r_lim = (tx1 - lx_rel) + xx - 3
-                        break
-        if r_lim > l_lim + tbw:
-            tx1, tx2 = l_lim, r_lim
+        tx1, tx2 = _widen_between_dark_walls(base_gray, tx1, ty1, tx2, ty2, want_extra, tbw)
     elif verified_white_halo and tbh < max(26, int(height * 0.028)) and tbw >= int(tbh * 1.3):
         extra_y = max(4, (max(28, int(height * 0.030)) - tbh) // 2)
         ty1, ty2 = max(4, ty1 - extra_y), min(height - 4, ty2 + extra_y)
@@ -2750,17 +2753,18 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
         touches_edge = (dgx <= 1 or dgy <= 1 or (dgx + dgw) >= (ww_w - 1) or (dgy + dgh) >= (wh_w - 1))
         fill_r = dga / float(max(1, dgw * dgh))
         is_thin_rim = (dgw >= int(bw * 0.62) or dgh >= int(bh * 0.62)) and fill_r < 0.28
+        box = (slice(dgy, dgy + dgh), slice(dgx, dgx + dgw))
+        comp_m = r_lbls[box] == rk
         if touches_edge or dgw > max_stroke_dim_c3 or dgh > max_stroke_dim_c3 or is_thin_rim:
-            rim_shield_c3[r_lbls == rk] = 255
+            rim_shield_c3[box][comp_m] = 255
         else:
             gcx, gcy = dgx + dgw * 0.5, dgy + dgh * 0.5
-            comp_m = (r_lbls == rk)
             if (
                 (raw_x1 - wx1 - 2) <= gcx <= (raw_x2 - wx1 + 2)
                 and (raw_y1 - wy1 - 2) <= gcy <= (raw_y2 - wy1 + 2)
-                and np.any(w_zone[comp_m] > 0)
+                and np.any(w_zone[box][comp_m] > 0)
             ):
-                glyph_only_c3[comp_m] = 255
+                glyph_only_c3[box][comp_m] = 255
     has_rim_c3 = bool(np.any(rim_shield_c3))
     if has_rim_c3:
         rim_shield_c3 = cv2.dilate(rim_shield_c3, _CV2_K5, iterations=1)
@@ -2783,12 +2787,9 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
     if has_rim_c3:
         w_clean = np.where(((w_seed > 0) | erase_bool) & (rim_shield_c3 == 0), np.uint8(255), np.uint8(0))
         n_wl, w_lbls, _, _ = cv2.connectedComponentsWithStats(w_clean, connectivity=4)
-        best_wl, best_ov = 0, 0
-        for wl in range(1, n_wl):
-            ov_wl = int(np.count_nonzero((w_lbls == wl) & erase_bool))
-            if ov_wl > best_ov:
-                best_ov = ov_wl
-                best_wl = wl
+        overlap = np.bincount(w_lbls[erase_bool], minlength=n_wl)
+        overlap[0] = 0
+        best_wl = int(np.argmax(overlap)) if overlap.max() > 0 else 0
         if best_wl > 0:
             cav = np.where(w_lbls == best_wl, np.uint8(255), np.uint8(0))
             cav_in = cv2.erode(cav, _CV2_K3, iterations=1)
@@ -2811,17 +2812,38 @@ def _clean_unmarked_open_bubble_and_measure_box_cv2(
     return tx1, ty1, tx2, ty2, (15, 15, 15), stroke_rgb, (tx1, ty1, tx2, ty2)
 
 
+def _run_bubble_step(img_bgr: "np.ndarray", px_box: tuple[int, int, int, int], step, *args, **kwargs):
+    """
+    Runs one bubble's erase step. On error, restores the pixels around `px_box` and returns None,
+    so one bad bubble neither fails the page nor leaves its text erased without a translation.
+    """
+    height, width = img_bgr.shape[:2]
+    x1, y1, x2, y2 = px_box
+    # The erase steps may snap outwards by up to about 14% of the page
+    mx, my = int(width * 0.15) + 16, int(height * 0.15) + 16
+    area = (slice(max(0, y1 - my), min(height, y2 + my)), slice(max(0, x1 - mx), min(width, x2 + mx)))
+    backup = img_bgr[area].copy()
+    try:
+        return step(*args, **kwargs)
+    except Exception as e:
+        img_bgr[area] = backup
+        api_log(f"MangaRender: bubble at {px_box} skipped: {type(e).__name__}: {e}")
+        return None
+
+
 def _render_translated_manga_image_cv2_sync(
     raw_bytes: bytes,
     bubbles: list[dict],
     cv_bubbles: list[dict] | None = None,
     render_stats: dict | None = None,
 ) -> bytes | None:
-    arr = np.frombuffer(raw_bytes, dtype=np.uint8)
-    img_bgr = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+    img_bgr, too_large = _decode_page_bgr(raw_bytes)
+    if too_large:
+        api_log("MangaRender: page is too large to decode, not rendered")
+        return None
     if img_bgr is None:
         from manga_pil_fallback import _render_translated_manga_image_pil_sync
-        return _render_translated_manga_image_pil_sync(raw_bytes, bubbles, cv_bubbles)
+        return _render_translated_manga_image_pil_sync(raw_bytes, bubbles, cv_bubbles, render_stats=render_stats)
 
     base_gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     height, width = img_bgr.shape[:2]
@@ -2851,8 +2873,6 @@ def _render_translated_manga_image_cv2_sync(
             bx1, by1, bx2, by2 = cv_boxes_px[cid]
             if (bx2 - bx1) >= 4 and (by2 - by1) >= 4:
                 m_src = c_obj.get("mask_np")
-                if m_src is None and c_obj.get("mask_small") is not None:
-                    m_src = np.array(c_obj["mask_small"], dtype=np.uint8)
                 if m_src is not None:
                     m_up = np.where(
                         cv2.resize(m_src, (bx2 - bx1, by2 - by1), interpolation=cv2.INTER_NEAREST) >= 128,
@@ -2871,6 +2891,17 @@ def _render_translated_manga_image_cv2_sync(
     rendered_rects: list[tuple[int, int, int, int]] = []
     rendered_bubble_count = 0
 
+    # Extra entries for one badge that have no box_2d of their own are lettered together
+    boxless_texts: dict[int, list[str]] = {}
+    for b in bubbles:
+        bid = b.get("bubble_id")
+        box = b.get("box_2d")
+        if bid in cv_map and not (isinstance(box, list) and len(box) == 4):
+            tr_txt = _sanitize_text_for_manga_font(b.get("translated_text") or "")
+            if tr_txt and tr_txt not in boxless_texts.setdefault(bid, []):
+                boxless_texts[bid].append(tr_txt)
+    drawn_texts: set[tuple[int, str]] = set()
+
     # Pass 1: Render all CV-anchored Set-of-Mark bubbles & UI banners/labels
     for b in bubbles:
         bid = b.get("bubble_id")
@@ -2878,8 +2909,14 @@ def _render_translated_manga_image_cv2_sync(
         if not tr_txt or bid is None or bid in used_cv_ids or bid not in cv_map:
             continue
 
+        texts = [tr_txt] + [t for t in boxless_texts.get(bid, []) if t != tr_txt]
+        drawn_texts.update((bid, t) for t in texts)
+        tr_txt = " ".join(texts)
         other_boxes = [box for cid, box in cv_boxes_px.items() if cid != bid]
-        slots = _clean_exact_cv_bubble_and_build_render_slots_cv2(
+        slots = _run_bubble_step(
+            img_bgr,
+            cv_boxes_px[bid],
+            _clean_exact_cv_bubble_and_build_render_slots_cv2,
             img_bgr,
             base_gray,
             cv_map[bid],
@@ -2902,7 +2939,7 @@ def _render_translated_manga_image_cv2_sync(
         if not tr_txt:
             continue
         bid = b.get("bubble_id")
-        if bid is not None and bid in used_cv_ids:
+        if bid is not None and (bid, tr_txt) in drawn_texts:
             continue
 
         box = b.get("box_2d")
@@ -2928,13 +2965,17 @@ def _render_translated_manga_image_cv2_sync(
             ov_x = max(0, min(rx2, cx2_p) - max(rx1, cx1_p))
             ov_y = max(0, min(ry2, cy2_p) - max(ry1, cy1_p))
             ov_ratio = (ov_x * ov_y) / float(min(area_new, max(1, (cx2_p - cx1_p) * (cy2_p - cy1_p))))
-            if ov_ratio >= 0.40 and ov_ratio > best_ov:
+            # A tiny badge inside a large box scores 1.0 above, so it must also cover a fair share of the box
+            if ov_ratio >= 0.40 and ov_ratio > best_ov and (ov_x * ov_y) >= area_new * 0.25:
                 best_ov = ov_ratio
                 snapped_cv_id = cid
 
         if snapped_cv_id is not None:
             other_boxes = [box for cid, box in cv_boxes_px.items() if cid != snapped_cv_id]
-            slots = _clean_exact_cv_bubble_and_build_render_slots_cv2(
+            slots = _run_bubble_step(
+                img_bgr,
+                cv_boxes_px[snapped_cv_id],
+                _clean_exact_cv_bubble_and_build_render_slots_cv2,
                 img_bgr,
                 base_gray,
                 cv_map[snapped_cv_id],
@@ -2955,7 +2996,8 @@ def _render_translated_manga_image_cv2_sync(
         for ex1, ey1, ex2, ey2 in rendered_rects:
             ov_x = max(0, min(rx2, ex2) - max(rx1, ex1))
             ov_y = max(0, min(ry2, ey2) - max(ry1, ey1))
-            if (ov_x * ov_y) / float(min(area_new, max(1, (ex2 - ex1) * (ey2 - ey1)))) >= 0.45:
+            share_small = (ov_x * ov_y) / float(min(area_new, max(1, (ex2 - ex1) * (ey2 - ey1))))
+            if share_small >= 0.45 and (ov_x * ov_y) >= area_new * 0.25:
                 is_dup = True
                 break
         if is_dup:
@@ -2975,8 +3017,6 @@ def _render_translated_manga_image_cv2_sync(
             if (ov_x_u * ov_y_u) / float(area_new) < 0.45:
                 continue
             m_src_u = c_obj_u.get("mask_np")
-            if m_src_u is None and c_obj_u.get("mask_small") is not None:
-                m_src_u = np.array(c_obj_u["mask_small"], dtype=np.uint8)
             cw_u, ch_u = cx2_u - cx1_u, cy2_u - cy1_u
             if m_src_u is None or cw_u < 24 or ch_u < 24:
                 continue
@@ -3011,8 +3051,9 @@ def _render_translated_manga_image_cv2_sync(
         if split_lobe_placed:
             continue
 
-        cleaned_open = _clean_unmarked_open_bubble_and_measure_box_cv2(
-            img_bgr, base_gray, rx1, ry1, rx2, ry2, has_cv_bubbles=bool(cv_map)
+        cleaned_open = _run_bubble_step(
+            img_bgr, (rx1, ry1, rx2, ry2), _clean_unmarked_open_bubble_and_measure_box_cv2,
+            img_bgr, base_gray, rx1, ry1, rx2, ry2, has_cv_bubbles=bool(cv_map),
         )
         if cleaned_open is None:
             continue
@@ -3109,9 +3150,4 @@ def render_translated_manga_image_sync(
     if HAS_CV2:
         return _render_translated_manga_image_cv2_sync(raw_bytes, bubbles, cv_bubbles, render_stats=render_stats)
     from manga_pil_fallback import _render_translated_manga_image_pil_sync
-    res = _render_translated_manga_image_pil_sync(raw_bytes, bubbles, cv_bubbles)
-    if isinstance(render_stats, dict) and res is not None:
-        render_stats["rendered_bubbles"] = len(bubbles)
-        render_stats["rendered_slots"] = len(bubbles)
-        render_stats["total_bubbles"] = len(bubbles)
-    return res
+    return _render_translated_manga_image_pil_sync(raw_bytes, bubbles, cv_bubbles, render_stats=render_stats)

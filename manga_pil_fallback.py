@@ -12,12 +12,21 @@ import base64
 
 from PIL import Image, ImageDraw, ImageStat
 
-from config import THAI_CHAR_REGEX
+from config import THAI_CHAR_REGEX, api_log
+from manga_cv_detect import (
+    MAX_DECODE_PIXELS,
+    _open_page_rgb_pil,
+    _oversize_page_result,
+    _probe_image_header,
+)
 from manga_cv_render import (
     MANGA_RENDER_JPEG_QUALITY,
     _sanitize_text_for_manga_font,
     _resolve_box_collisions,
     _fit_text_binary_search,
+    _font_needs_latin_fallback,
+    _measure_text_width,
+    _draw_text_line_safe,
 )
 
 
@@ -27,7 +36,9 @@ def _detect_page_bubbles_and_build_som_b64_pil_sync(
     vision_quality: int = 84,
 ) -> tuple[str, list[dict]]:
     """Encodes a clean resized JPEG with no CV badges (`[]`) when OpenCV is unavailable."""
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    if _probe_image_header(raw_bytes)[0] > MAX_DECODE_PIXELS:
+        return _oversize_page_result()
+    img = _open_page_rgb_pil(raw_bytes)
     try:
         img.thumbnail((vision_max_dim, vision_max_dim), Image.Resampling.LANCZOS)
         buf = io.BytesIO()
@@ -41,6 +52,7 @@ def _render_translated_manga_image_pil_sync(
     raw_bytes: bytes,
     bubbles: list[dict],
     cv_bubbles: list[dict] | None = None,
+    render_stats: dict | None = None,
 ) -> bytes | None:
     """Emergency pure-Pillow box_2d rounded-pill overlay renderer when OpenCV is unavailable."""
     if not raw_bytes or not bubbles:
@@ -50,7 +62,10 @@ def _render_translated_manga_image_pil_sync(
         int(c["bubble_id"]): c for c in (cv_bubbles or []) if c.get("bubble_id") is not None
     }
 
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    if _probe_image_header(raw_bytes)[0] > MAX_DECODE_PIXELS:
+        api_log("MangaRender: page is too large to decode, not rendered")
+        return None
+    img = _open_page_rgb_pil(raw_bytes)
     base_gray = img.convert("L")
     try:
         width, height = img.size
@@ -102,6 +117,10 @@ def _render_translated_manga_image_pil_sync(
             hb = (rx1 + 2, ry1 + 2, rx2 - 2, ry2 - 2)
             prepared_renders.append([hb[0], hb[1], hb[2], hb[3], fg_rgb, stroke_rgb, tr_txt, hb])
 
+        if isinstance(render_stats, dict):
+            render_stats["rendered_bubbles"] = len(prepared_renders)
+            render_stats["rendered_slots"] = len(prepared_renders)
+            render_stats["total_bubbles"] = len(bubbles)
         if not prepared_renders:
             return None
 
@@ -124,10 +143,11 @@ def _render_translated_manga_image_pil_sync(
             curr_y = ty1 + max(0, (box_h - total_text_h) // 2)
 
             for ln in chosen_lines:
-                lbbox = draw.textbbox((0, 0), ln, font=chosen_font)
-                lw = lbbox[2] - lbbox[0]
-                curr_x = tx1 + max(0, (box_w - lw) // 2) - lbbox[0]
-                draw.text(
+                lw = _measure_text_width(draw, ln, chosen_font)
+                lb_left = 0 if _font_needs_latin_fallback(chosen_font) else draw.textbbox((0, 0), ln, font=chosen_font)[0]
+                curr_x = tx1 + max(0, (box_w - lw) // 2) - lb_left
+                _draw_text_line_safe(
+                    draw,
                     (curr_x, curr_y - ref_top),
                     ln,
                     font=chosen_font,

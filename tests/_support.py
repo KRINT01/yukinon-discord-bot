@@ -2,17 +2,20 @@
 Shared test bootstrap (import this first in every test module).
 
 - Puts the repository root on `sys.path`.
-- Stubs third-party packages that are not installed (discord, aiohttp, cv2, ...) with MagicMock
-  modules so pure-logic code can be tested on a dev machine. On the Docker image the real
-  packages are installed and nothing is stubbed.
+- Stubs the project's own dependencies (`_STUBBABLE`) when they are not installed, with MagicMock
+  modules, so pure-logic code can be tested on a dev machine. Any other missing module raises
+  ImportError as usual, so libraries that probe for optional packages keep working.
+- Stops `load_dotenv()` from feeding a developer's `.env` into tests.
 - Falls back to a fixed UTC+7 timezone when the OS has no tz database (Windows without tzdata).
 - Redirects `user_profiles.json` to a temp file so tests never touch real memory data.
 
 Run: python -m unittest discover -s tests -v
 """
+import atexit
 import importlib.abc
 import importlib.machinery
 import os
+import shutil
 import sys
 import tempfile
 from datetime import timedelta, timezone
@@ -24,10 +27,17 @@ if REPO_ROOT not in sys.path:
 _LOCAL_MODULES = {os.path.splitext(f)[0] for f in os.listdir(REPO_ROOT) if f.endswith(".py")}
 
 
+# Top-level import names of the third-party packages the project imports. Add new ones here.
+_STUBBABLE = frozenset({
+    "PIL", "aiohttp", "cv2", "davey", "ddgs", "discord", "docx", "dotenv", "huggingface_hub",
+    "numpy", "onnxruntime", "openpyxl", "psutil", "pypdf", "pythainlp", "pythaitts", "requests",
+    "simpleeval", "soundfile", "speech_recognition", "trafilatura", "youtube_transcript_api",
+})
+
+
 class _MissingPackageStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
     def find_spec(self, name, path, target=None):
-        top = name.split(".")[0]
-        if top in _LOCAL_MODULES or top in sys.builtin_module_names:
+        if name.split(".")[0] not in _STUBBABLE:
             return None
         for finder in sys.meta_path:
             if finder is self:
@@ -63,8 +73,13 @@ class _MissingPackageStubFinder(importlib.abc.MetaPathFinder, importlib.abc.Load
         pass
 
 
-if not any(isinstance(f, _MissingPackageStubFinder) for f in sys.meta_path):
+# Compared by name: some tests load this file twice (`_support` and `tests._support`), and two
+# finders would each see the other's spec and stub nothing.
+if not any(type(f).__name__ == "_MissingPackageStubFinder" for f in sys.meta_path):
     sys.meta_path.insert(0, _MissingPackageStubFinder())
+
+# bot.py imports this before ui_interactions, which uses `discord.ext` without importing it.
+import discord.ext.commands  # noqa: E402,F401
 
 try:
     import zoneinfo
@@ -76,11 +91,14 @@ except Exception:
     _FIXED_TZ = timezone(timedelta(hours=7))
     zoneinfo.ZoneInfo = lambda key: _FIXED_TZ
 
+os.environ["PYTHON_DOTENV_DISABLED"] = "1"
 os.environ.setdefault("OWNER_USER_ID", "111")
 
 import user_memory  # noqa: E402
 
-user_memory.USER_PROFILES_FILE = os.path.join(tempfile.mkdtemp(prefix="yk_tests_"), "user_profiles.json")
+_TMP_PROFILE_DIR = tempfile.mkdtemp(prefix="yk_tests_")
+atexit.register(shutil.rmtree, _TMP_PROFILE_DIR, ignore_errors=True)
+user_memory.USER_PROFILES_FILE = os.path.join(_TMP_PROFILE_DIR, "user_profiles.json")
 
 
 def is_stubbed(module_name: str) -> bool:

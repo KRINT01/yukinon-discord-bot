@@ -34,6 +34,7 @@ from config import (
     get_cached_channel_attachments,
     load_temp_image_cache,
     release_unused_memory,
+    is_discord_cloudflare_1015,
 )
 from llm import (
     call_gemini_generate_content_self_healing,
@@ -56,7 +57,7 @@ from manga_cv_render import (
     _release_cv_page_masks,
 )
 
-MANGA_TRANSLATOR_VERSION = "v17.45"
+MANGA_TRANSLATOR_VERSION = "v17.46"
 MANGA_CV_VER = getattr(_mcr_mod, "MANGA_CV_RENDER_VERSION", "old")
 MAX_MANGA_VISION_BATCH_PAGES = 6   # Max pages per Vision call (keeps 1120px/1280px furigana sharp & prevents 503/timeouts)
 MAX_MANGA_BATCH_PAGES = 48         # Total pages supported across up to 12-part X threads (progressive 10p chapters)
@@ -68,6 +69,7 @@ MANGA_BATCH_HEDGE_DELAY_LARGE_SEC = 32.0
 MAX_ADAPTIVE_SKIP_POLISH_BUBBLES = 4
 MANGA_STREAM_TMP_ROOT = os.path.join(tempfile.gettempdir(), "yukinon_manga_jobs")
 _MANGA_JOB_STALE_SEC = 1200.0  # 20-minute orphan cleanup guard
+_ACTIVE_MANGA_JOB_DIRS: set[str] = set()  # queued and running jobs, never pruned
 
 _FLASH_LITE_EXCLUDED = ("2.5", "2.0", "1.5", "latest", "image", "tts", "audio", "live", "embedding")
 _HANGUL_REGEX = re.compile(r"[\u1100-\u11FF\u3130-\u318F\uAC00-\uD7AF]")
@@ -197,7 +199,7 @@ def _create_manga_job_dir_sync(req_id: str) -> str:
     now = time.time()
     try:
         for entry in os.scandir(MANGA_STREAM_TMP_ROOT):
-            if entry.is_dir():
+            if entry.is_dir() and os.path.normpath(entry.path) not in _ACTIVE_MANGA_JOB_DIRS:
                 try:
                     if (now - entry.stat().st_mtime) > _MANGA_JOB_STALE_SEC:
                         shutil.rmtree(entry.path, ignore_errors=True)
@@ -209,6 +211,7 @@ def _create_manga_job_dir_sync(req_id: str) -> str:
     safe_req = re.sub(r"[^A-Za-z0-9_-]+", "", req_id or "")[:24] or uuid.uuid4().hex[:8]
     job_dir = os.path.join(MANGA_STREAM_TMP_ROOT, f"{safe_req}_{uuid.uuid4().hex[:6]}")
     os.makedirs(job_dir, exist_ok=True)
+    _ACTIVE_MANGA_JOB_DIRS.add(os.path.normpath(job_dir))
     return job_dir
 
 
@@ -225,9 +228,14 @@ def _spill_pages_to_job_dir_sync(
     """Spills in-memory `(raw_bytes, fname)` pages into an isolated `/tmp` job directory."""
     job_dir = _create_manga_job_dir_sync(req_id)
     disk_pages: list[tuple[str, str]] = []
-    for idx, (raw_b, fname) in enumerate(pages_bytes, 1):
-        p_path = _write_manga_page_to_job_dir_sync(job_dir, idx, raw_b)
-        disk_pages.append((p_path, fname))
+    try:
+        for idx, (raw_b, fname) in enumerate(pages_bytes, 1):
+            p_path = _write_manga_page_to_job_dir_sync(job_dir, idx, raw_b)
+            disk_pages.append((p_path, fname))
+    except BaseException:
+        # The caller never gets job_dir, so it must be released here
+        _cleanup_manga_job_dir_sync(job_dir)
+        raise
     return job_dir, disk_pages
 
 
@@ -239,6 +247,17 @@ def _read_page_bytes_sync(page_source: bytes | str) -> bytes:
         with open(page_source, "rb") as f:
             return f.read()
     return b""
+
+
+_PAGE_TOO_LARGE_NOTE = "หน้านี้ภาพใหญ่เกินไป เลยแปลไม่ได้ค่ะ ลองย่อรูปแล้วส่งใหม่นะคะ"
+
+
+def _page_source_too_large_sync(page_source: bytes | str) -> bool:
+    """True when detection and rendering skip this page because of its size."""
+    from manga_cv_detect import _page_too_large, _probe_image_header
+
+    pixels, fmt, _ = _probe_image_header(_read_page_bytes_sync(page_source))
+    return _page_too_large(pixels, fmt, can_reduce=HAS_CV2)
 
 
 def _detect_page_bubbles_from_source_sync(
@@ -303,6 +322,11 @@ def _copy_original_page_to_jpg_sync(page_source: bytes | str, out_jpg_path: str)
     if not raw_b:
         return False
     try:
+        from manga_cv_detect import MAX_DECODE_PIXELS, _probe_image_header
+
+        if _probe_image_header(raw_b)[0] > MAX_DECODE_PIXELS:
+            raise ValueError("page too large to re-encode")
+
         import io
         from PIL import Image
 
@@ -319,8 +343,30 @@ def _copy_original_page_to_jpg_sync(page_source: bytes | str, out_jpg_path: str)
 
 
 def _cleanup_manga_job_dir_sync(job_dir: str) -> None:
+    if job_dir:
+        _ACTIVE_MANGA_JOB_DIRS.discard(os.path.normpath(job_dir))
     if job_dir and os.path.isdir(job_dir):
         shutil.rmtree(job_dir, ignore_errors=True)
+
+
+_DISCORD_UPLOAD_LIMIT_BYTES = 10 * 1024 * 1024 - 256 * 1024
+
+
+def _group_files_by_upload_size(files: list) -> list[list]:
+    """Splits attachments into groups of at most 10 files that fit one Discord message."""
+    groups: list[list] = []
+    used = 0
+    for df in files:
+        try:
+            size = os.path.getsize(df.fp.name)
+        except (OSError, TypeError, AttributeError):
+            size = 0
+        if not groups or len(groups[-1]) >= 10 or used + size > _DISCORD_UPLOAD_LIMIT_BYTES:
+            groups.append([])
+            used = 0
+        groups[-1].append(df)
+        used += size
+    return groups
 
 
 def _is_gemini_model_on_cooldown(model_id: str) -> bool:
@@ -344,9 +390,16 @@ _TARGET_TH_TOKEN_REGEX = re.compile(r"(?:\b(?:thai|th)\b|ไทย)", re.IGNOREC
 _TARGET_EN_TOKEN_REGEX = re.compile(r"(?:\b(?:english|eng|en)\b|อังกฤษ|อิ้ง)", re.IGNORECASE)
 
 
+_SOURCE_LANG_PHRASE_REGEX = re.compile(
+    r"(?:จาก\s*(?:ภาษา)?\s*(?:อังกฤษ|อิ้ง|ไทย)|\bfrom\s+(?:english|eng|en|thai|th)\b)",
+    re.IGNORECASE,
+)
+
+
 def _detect_target_translation_lang(user_prompt: str) -> tuple[str, str]:
     # Strip URLs first so paths like `/en/` or `/th/` inside a link never override user language args
     cleaned_p = _LANG_URL_STRIP_REGEX.sub(" ", user_prompt or "").strip()
+    cleaned_p = _SOURCE_LANG_PHRASE_REGEX.sub(" ", cleaned_p)
     if _TARGET_TH_EXPLICIT_REGEX.search(cleaned_p):
         return "th", "Thai"
     if _TARGET_EN_EXPLICIT_REGEX.search(cleaned_p):
@@ -387,10 +440,10 @@ async def _discover_manga_batch_models() -> list[tuple[str, bool]]:
     Returns the ordered model chain for multi-page `MangaBatch` using `llm.py`'s shared
     1-hour Google AI Studio catalog cache:
       1. `gemini-3.5-flash-lite`
-      2. `gemini-3.1-flash-lite`
-      3. Any strictly newer (>3.5) `flash-lite` model discovered via shared catalog
-      4. `GEMINI_PREVIEW_MODEL` (e.g. `gemini-3-flash-preview` — fast & healthy when flash-lite 503s)
-      5. `GEMINI_CODE_FLASH_MODEL` (e.g. `gemini-3.6-flash`)
+      2. Any strictly newer (>3.5) `flash-lite` model discovered via shared catalog
+      3. `GEMINI_PREVIEW_MODEL` (e.g. `gemini-3-flash-preview`, healthy when flash-lite 503s)
+      4. `GEMINI_CODE_FLASH_MODEL`, then `gemini-3.6-flash`
+      5. `gemini-3.1-flash-lite`
       6. `gemma-4-26b-a4b-it` (fast 4B-active MoE, tried BEFORE dense 31B)
       7. `gemma-4-31b-it`
     Each entry is `(model_id, is_gemma)`.
@@ -494,6 +547,9 @@ def _is_valid_target_script(tr_text: str, src_text: str, target_lang_name: str) 
     cleaned = _sanitize_text_for_manga_font(raw_tr)
     if not cleaned:
         return False
+    # A bare "?!" or "..." is a fine rendering of a one or two letter exclamation
+    if not re.search(r"\w", cleaned) and len(re.sub(r"[^\w]", "", src_text or "")) <= 2:
+        return True
     if target_lang_name.lower() == "thai":
         if _SOURCE_EAST_ASIAN_REGEX.search(cleaned):
             return False
@@ -705,7 +761,7 @@ def _dedupe_hallucinated_page_bubbles(
                 cand_bid = bubbles[ii].get("bubble_id")
                 if (
                     _is_weak_cv_badge(cand_bid)
-                    or _are_cv_bubbles_adjacent(best_bid, cand_bid)
+                    or (_are_cv_bubbles_adjacent(best_bid, cand_bid) and not _is_strong_classic_cv(cand_bid))
                     or (best_is_classic and (_is_outlined_or_halo(cand_bid) or _is_pastel_cv(cand_bid)))
                     or (best_is_strong_flash and _is_dark_cv(cand_bid))
                 ):
@@ -851,6 +907,7 @@ def _dedupe_hallucinated_page_bubbles(
 _LAST_BATCH_ACCOUNTED_BIDS: dict[str, list[set[int]]] = {}
 _LAST_BATCH_DEGRADED_PAGES: dict[str, list[bool]] = {}
 _LAST_SINGLE_DEGRADED: dict[str, bool] = {}
+_LAST_SINGLE_UNAVAILABLE: set[str] = set()
 
 
 def _detect_sequential_badge_shift(
@@ -968,6 +1025,7 @@ async def _recover_omitted_pages_async(
     req_id: str = "",
     max_pages_to_recover: int = 8,
     accounted_bids_per_page: list[set[int]] | None = None,
+    service_unavailable: bool = False,
 ) -> tuple[list[tuple[list[dict], str]], list[list[dict]]]:
     """
     Automatic safeguard for multi-page batches: re-runs single-page 1280px extraction when a page:
@@ -999,6 +1057,9 @@ async def _recover_omitted_pages_async(
         )
         if len(bubbles) == 0 and len(page_cv) >= 1:
             missing_all = [int(c["bubble_id"]) for c in page_cv]
+            # The model answered for every badge (SFX or preserved text): nothing failed
+            if set(missing_all) <= set(acc_bids):
+                continue
             zero_suspects.append((p_idx, missing_all, "zero_bubbles"))
             continue
 
@@ -1140,6 +1201,11 @@ async def _recover_omitted_pages_async(
                     new_bubbles, new_summary = _ded_rec[0]
             _rec_sub_id = f"{req_id}-p{p_idx + 1}"
             _rec_is_degraded = bool(_LAST_SINGLE_DEGRADED.pop(_rec_sub_id, False))
+            _LAST_SINGLE_UNAVAILABLE.discard(_rec_sub_id)
+            if service_unavailable and not new_bubbles:
+                _release_cv_page_masks(new_cv)
+                api_log(f"MangaPageRecover [req={req_id}] -> translators still unavailable; stopping recovery")
+                break
             _old_is_degraded = bool(degraded_flags and p_idx < len(degraded_flags) and degraded_flags[p_idx])
             _new_bids_rec = {int(b["bubble_id"]) for b in new_bubbles if b.get("bubble_id") is not None}
             _covers_omitted = bool(missing_ids) and any(int(mid) in _new_bids_rec for mid in missing_ids)
@@ -1178,6 +1244,8 @@ async def _recover_omitted_pages_async(
                 _release_cv_page_masks(new_cv)
         except Exception as e:
             api_log(f"MangaPageRecover [req={req_id}] Page {p_idx + 1} note ({type(e).__name__})")
+            if service_unavailable:
+                break
 
     if recovered_pages:
         api_log(f"MangaPageRecover [req={req_id}] -> recovered {recovered_pages} page(s) cleanly")
@@ -1330,7 +1398,7 @@ async def _call_gemma_ai_studio_polish_json(
     session = get_http_session()
     url = clean_url(
         f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
-        f"{model_id}:generateContent?key={GEMINI_API_KEY}"
+        f"{model_id}:generateContent"
     )
     payload = {
         "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
@@ -1346,7 +1414,7 @@ async def _call_gemma_ai_studio_polish_json(
         t0 = time.monotonic()
         try:
             async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
+                url, headers={"x-goog-api-key": GEMINI_API_KEY}, json=payload, timeout=aiohttp.ClientTimeout(total=timeout_sec)
             ) as resp:
                 status = resp.status
                 body_text = await resp.text()
@@ -2657,6 +2725,18 @@ def _split_polish_pages_into_chunks(
     return chunks
 
 
+def _scope_polish_map(result: dict[int, str], allowed: set[int], first_key: int) -> dict[int, str]:
+    """
+    Keeps only keys that belong to this chunk. A later chunk answering with any foreign key has
+    most likely renumbered from the start, so its whole map is rejected.
+    """
+    if not allowed:
+        return {}
+    if min(allowed) > first_key and any(k not in allowed for k in result):
+        return {}
+    return {k: v for k, v in result.items() if k in allowed}
+
+
 async def _polish_single_chunk_gemma_async(
     chunk_idx: int,
     total_chunks: int,
@@ -2682,6 +2762,13 @@ async def _polish_single_chunk_gemma_async(
         return {}, {}, "", 0.0
 
     chunk_tag = f"{req_id}-c{chunk_idx}/{total_chunks}" if total_chunks > 1 else req_id
+    own_bubbles = {b["i"] for p in chunk_pages for b in (p.get("b") or [])}
+    own_pages = {p.get("p", 1) for p in chunk_pages if p.get("sum")}
+
+    def _parse_own(raw: str) -> tuple[dict[int, str], dict[int, str]]:
+        s_map, b_map = _parse_polish_json_response(raw)
+        return _scope_polish_map(s_map, own_pages, 1), _scope_polish_map(b_map, own_bubbles, 0)
+
     ctx_parts = []
     if series_context_hint:
         ctx_parts.append(f"Series context: {series_context_hint[:450]}")
@@ -2706,7 +2793,7 @@ async def _polish_single_chunk_gemma_async(
             "- สำหรับหัวข้อแบนเนอร์ ป้ายตาราง หรือป้ายสีหน้าสั้นๆ (เช่น `基本情報`, `年齢`, `通常`, `嬉`, `怒`, `能力`, `必殺技`) ให้แปลเป็นภาษาไทยที่สั้น กระชับที่สุด (1-3 คำ) เพื่อไม่ให้ล้นกรอบป้าย\n"
             "- ใช้คำลงท้ายและสรรพนามให้ตรงเพศ บุคลิก และอารมณ์ฉากอย่างเคร่งครัด: ดูแท็กเพศใน `spk` (เช่น `Clerk (female)` ต้องใช้ `ค่ะ`/`คะ`/`นะคะ` ห้ามใช้ `ครับ`/`ผม`; `Store Owner (male)` ใช้ `ครับ`/กันเอง) ห้ามเปลี่ยนคำลงท้ายเพศหญิง (`ค่ะ`/`คะ`/`นะคะ`) ใน `draft` เป็นเพศชาย และสำหรับสรรพนาม `お前`/`てめぇ`/`アンタ` ในฉากตกใจ ทะเลาะ หรือต่อสู้ ให้ใช้ `แก` หรือ `นาย` ตามความห้วน/สนิท ห้ามอ่อนลงเป็น `เธอ` เด็ดขาด! นอกจากนี้ คำเปรียบเปรยอย่าง `メス` ที่ใช้กับคนให้แปลเป็นภาษาไทยธรรมชาติ (`ความเป็นหญิง`/`ผู้หญิง`/`เพศหญิง`) ห้ามแปลตรงตัวว่า `ตัวเมีย`/`เพศเมีย`\n"
             "- คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษรโดยห้ามแปลหรือทับศัพท์เป็นไทย ส่วนชื่อและนามสกุลตัวละครภาษาญี่ปุ่นทุกคนต้องสะกดด้วยพยัญชนะไทยชุดเดียวกันทุกหน้า (ห้ามสลับพยัญชนะไปมา เช่น ค/ก ระหว่างหน้า ห้ามสลับไปใช้ Romaji/อังกฤษ และห้ามตัดหางเสียงติดปากของตัวละคร/มาสคอตให้สั้นลง เช่น คำลงท้าย 2 พยางค์ต้องคงครบทั้ง 2 พยางค์ทุกช่อง)\n"
-            "- หากต้นฉบับ `src` มีอักษรญี่ปุ่น OCR เพี้ยนเล็กน้อย หรือ `draft` ขาดหายกลางประโยค ให้ดูบริบทช่องก่อนหน้าแล้วแปลให้ครบสมบูรณ์\n"
+            "- หากต้นฉบับ `src` มีอักษรญี่ปุ่น OCR เพี้ยนเล็กน้อย หรือ `draft` ขาดหายกลางประโยค ให้แปลให้ครบเฉพาะสิ่งที่มีใน `src` ห้ามเติมข้อเท็จจริง ชื่อ หรืออนุประโยคที่ไม่มีใน `src` หรือ `draft` (ถ้าไม่แน่ใจให้คง `draft` ไว้)\n"
             "- เกลา `sum` (บริบทของฉาก) ของแต่ละหน้าในชุดนี้ให้สั้น กระชับ เป็นภาษาไทยสะอาดตาด้วย"
         )
     else:
@@ -2718,7 +2805,7 @@ async def _polish_single_chunk_gemma_async(
             "- Preserve visually grounded physical actions and grammatical mood from `src` and `draft` (since `draft` saw the artwork directly): NEVER rewrite concrete physical actions (e.g. bending down, crouching, leaning, peeking) into unrelated abstract meanings, and preserve imperative/wishful forms rather than flattening them into plain statements.\n"
             "- Keep section banners, table labels, and expression tags concise (1-3 words) so they fit cleanly inside compact label boxes.\n"
             "- Preserve Japanese honorifics directly attached with a hyphen (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).\n"
-            "- If `src` has a minor OCR typo or `draft` is truncated/mistranslated, infer the true meaning from surrounding dialogue and complete it cleanly.\n"
+            "- If `src` has a minor OCR typo or `draft` is truncated/mistranslated, fix it only from what `src` says. NEVER add facts, names or clauses that are in neither `src` nor `draft`; when unsure keep `draft`.\n"
             f"- Also polish each page's 1-sentence `sum` into clean {target_lang_name}."
         )
 
@@ -2768,7 +2855,7 @@ async def _polish_single_chunk_gemma_async(
                         p.get("text", "") for p in r_parts
                         if p.get("text") and not p.get("thought", False)
                     ).strip()
-                    s_m, b_m = _parse_polish_json_response(raw_out_fl)
+                    s_m, b_m = _parse_own(raw_out_fl)
                     if len(b_m) >= min_accept:
                         return s_m, b_m, "gemini-flash-lite-polish", time.monotonic() - t_fb
                     api_log(
@@ -2784,7 +2871,7 @@ async def _polish_single_chunk_gemma_async(
             "gemma-4-26b-a4b-it", combined_prompt, req_id=chunk_tag, timeout_sec=12.0
         )
     if raw_out:
-        s_m, b_m = _parse_polish_json_response(raw_out)
+        s_m, b_m = _parse_own(raw_out)
         if len(b_m) >= min_accept:
             return s_m, b_m, "gemma-4-26b-a4b-it", el
         api_log(
@@ -2807,7 +2894,7 @@ async def _polish_single_chunk_gemma_async(
                 purpose=f"MangaPolish[{chunk_tag}]",
             )
             if cf_out:
-                s_m, b_m = _parse_polish_json_response(cf_out)
+                s_m, b_m = _parse_own(cf_out)
                 if len(b_m) >= min_accept:
                     return s_m, b_m, "cf-gemma-4-26b", time.monotonic() - t_cf
                 api_log(
@@ -2823,7 +2910,7 @@ async def _polish_single_chunk_gemma_async(
             "gemma-4-31b-it", combined_prompt, req_id=chunk_tag, timeout_sec=35.0
         )
     if raw_out_31:
-        s_m, b_m = _parse_polish_json_response(raw_out_31)
+        s_m, b_m = _parse_own(raw_out_31)
         if len(b_m) >= min_accept:
             return s_m, b_m, "gemma-4-31b-it", el_31
 
@@ -2903,12 +2990,23 @@ def _enforce_confirmed_kana_stammer_thai(
     return polished_txt
 
 
+_TH_QUESTION_WORD_REGEX = re.compile(
+    r"ไหม|มั้ย|มั๊ย|เหรอ|หรอ|หรือ|รึ|อะไร|ทำไม|ยังไง|อย่างไร|ใคร|ไหน|เท่าไ|กี่|เปล่า|ป่าว|บ้าง|หรือยัง"
+)
+# Casual questions often carry only a closing particle, e.g. จริงดิ, แน่นะ, ใช่ปะ
+_TH_QUESTION_ENDING_REGEX = re.compile(
+    r"(?:ดิ|ปะ|ป่ะ|ปล่ะ|ป้ะ|นะ|เนอะ|ล่ะ|อะ|อ่ะ|ง่ะ|มะ|ยัง)(?:คะ|ครับ|ค่ะ|จ๊ะ)?[\s!.…~ๆ\"'”)\]]*$"
+)
+
+
 def _is_stage1_severely_truncated_draft(src_txt: str, tr_txt: str, target_lang_name: str) -> bool:
     """Detects when Stage 1 dropped the main clause of a substantial Japanese question (e.g. Page 11 `#1`)."""
     if not src_txt or not tr_txt:
         return False
     s = src_txt.strip()
     t = tr_txt.strip()
+    if target_lang_name.lower() == "thai" and (_TH_QUESTION_WORD_REGEX.search(t) or _TH_QUESTION_ENDING_REGEX.search(t)):
+        return False
     jp_chars = len(re.findall(r"[\u3041-\u3096\u30A1-\u30FA\u4E00-\u9FFF]", s))
     if jp_chars >= 14 and s.endswith(("？", "?")) and ("?" not in t) and ("？" not in t) and len(t) <= max(16, int(jp_chars * 0.95)):
         return True
@@ -3092,7 +3190,7 @@ async def _polish_manga_translations_gemma_async(
       strict script, cleanliness, and zero-leak checks (saves ~6-12s on quick single-panel strips).
     - Always runs on multi-page batches (`> 1` page) and denser 1-page strips (`> 4` bubbles),
       splitting >22 bubbles into balanced concurrent chunks with cross-page `story_overview`.
-    - Per-chunk priority: AI Studio Gemma 4 (saves CF Neurons) -> Cloudflare Gemma 4 -> Flash-Lite text-only.
+    - Per-chunk priority: Gemini Flash-Lite text-only -> AI Studio Gemma 4 26B -> Cloudflare Gemma 4 -> AI Studio Gemma 4 31B.
     """
     if _should_skip_gemma_polish_for_simple_page(batch_results, target_lang_name):
         bubbles_p0, sum_p0 = batch_results[0]
@@ -3337,6 +3435,10 @@ async def _polish_manga_translations_gemma_async(
             used_models.append(m_name)
 
     wall_elapsed = time.monotonic() - wall_t0
+    if used_models and len(bubble_map) < len(flat_bubbles):
+        api_log(
+            f"MangaPolish [req={req_id}] -> {len(flat_bubbles) - len(bubble_map)} bubble(s) not returned; keeping Stage 1 drafts"
+        )
 
     # Apply polished results with per-bubble safety validation
     updated_bubbles = 0
@@ -3406,15 +3508,18 @@ async def _polish_manga_translations_gemma_async(
         if target_lang_name.lower() == "thai":
             for _rk, _rv in _build_katakana_proper_noun_glossary_for_thai(flat_bubbles).items():
                 _rescue_gloss.setdefault(_rk, _rv)
-        for b in still_broken:
+        nmt_slots = asyncio.Semaphore(4)
+
+        async def _rescue_one(b: dict) -> None:
+            nonlocal rescued
             src_q = (b.get("source_text") or "").strip()
             if not src_q:
-                continue
+                return
             _kata_codename_fix = _rescue_stuttered_katakana_codename(src_q, _rescue_gloss, target_lang_name)
             if _kata_codename_fix:
                 b["translated_text"] = _kata_codename_fix
                 rescued += 1
-                continue
+                return
             try:
                 gtrans_host = "translate." + "googleapis.com"
                 gt_url = (
@@ -3428,11 +3533,18 @@ async def _polish_manga_translations_gemma_async(
                         gt_data = await resp.json(content_type=None)
                         segs = [seg[0] for seg in (gt_data[0] or []) if seg and seg[0]]
                         cand = _sanitize_text_for_manga_font("".join(segs))
-                        if cand:
+                        if cand and _is_valid_target_script(cand, src_q, target_lang_name):
                             b["translated_text"] = cand
                             rescued += 1
             except Exception:
-                continue
+                return
+
+        async def _rescue_limited(b: dict) -> None:
+            async with nmt_slots:
+                await _rescue_one(b)
+
+        await asyncio.gather(*(_rescue_limited(b) for b in still_broken))
+
         if rescued:
             sample_dbg = "; ".join(
                 f"{(x.get('source_text') or '')[:24]}->{((x.get('translated_text') or ''))[:24]}"
@@ -3476,6 +3588,16 @@ def _normalize_and_validate_bubbles(
 ) -> list[dict]:
     valid = []
     preserve_english_only = bool(target_lang_name)
+    if preserve_english_only and target_lang_name.lower() != "english":
+        # An all-English page is a comic to translate, not a label to leave untouched
+        preserve_english_only = any(
+            isinstance(it, dict)
+            and it.get("should_translate") is not False
+            and _SOURCE_EAST_ASIAN_REGEX.search(str(
+                it.get("source_text") or it.get("original_text") or it.get("japanese_text") or it.get("source") or ""
+            ))
+            for it in raw_bubbles
+        )
 
     for idx, item in enumerate(raw_bubbles, 1):
         if not isinstance(item, dict):
@@ -3640,15 +3762,28 @@ def _parse_manga_pages_batch_json(
         if isinstance(raw_pages, list) and raw_pages:
             results = [([], "") for _ in range(expected_pages)]
             acc_per_page: list[set[int]] = [set() for _ in range(expected_pages)]
-            for idx, p_obj in enumerate(raw_pages):
-                if not isinstance(p_obj, dict):
+            entries = [p for p in raw_pages if isinstance(p, dict)]
+            page_nums: list[int] = []
+            for idx, p_obj in enumerate(entries):
+                try:
+                    page_nums.append(int(p_obj.get("page_index") or (idx + 1)))
+                except (TypeError, ValueError, OverflowError):
+                    page_nums.append(idx + 1)
+            # Right count but odd numbering (0-based, global): trust the order
+            positional = len(entries) == expected_pages and sorted(page_nums) != list(range(1, expected_pages + 1))
+            filled: set[int] = set()
+            for idx, p_obj in enumerate(entries):
+                p_idx = idx if positional else page_nums[idx] - 1
+                # Extra or repeated pages are invented; never let them replace a real page
+                if not (0 <= p_idx < expected_pages) or p_idx in filled:
                     continue
-                p_idx = int(p_obj.get("page_index") or (idx + 1)) - 1
-                if not (0 <= p_idx < expected_pages):
-                    p_idx = min(idx, expected_pages - 1)
+                filled.add(p_idx)
                 raw_p_bubs = p_obj.get("bubbles") or []
                 for rb in raw_p_bubs:
                     if isinstance(rb, dict) and rb.get("bubble_id") is not None:
+                        # An empty translation is an answer only when the model said not to translate
+                        if rb.get("should_translate") not in (False, "false") and not str(rb.get("translated_text") or "").strip():
+                            continue
                         try:
                             acc_per_page[p_idx].add(int(rb["bubble_id"]))
                         except Exception:
@@ -3802,7 +3937,7 @@ async def _invoke_manga_batch_single_model(
     label_prefix = f"MangaBatch({num_pages}p)"
     url = clean_url(
         f"{HTTPS}generativelanguage.googleapis.com/v1beta/models/"
-        f"{model_id}:generateContent?key={GEMINI_API_KEY}"
+        f"{model_id}:generateContent"
     )
     gen_cfg = {
         "temperature": 0.0,
@@ -3844,7 +3979,7 @@ async def _invoke_manga_batch_single_model(
         )
         try:
             async with session.post(
-                url, json=payload, timeout=aiohttp.ClientTimeout(total=req_t)
+                url, headers={"x-goog-api-key": GEMINI_API_KEY}, json=payload, timeout=aiohttp.ClientTimeout(total=req_t)
             ) as resp:
                 status = resp.status
                 body_text = await resp.text()
@@ -3869,7 +4004,11 @@ async def _invoke_manga_batch_single_model(
                 pass
 
         if status == 200:
-            data = json.loads(body_text)
+            try:
+                data = json.loads(body_text)
+            except ValueError:
+                api_log(f"{label_prefix} [req={req_id}] RESPONSE -> model={model_id} HTTP 200 invalid JSON body; trying next model")
+                break
             state.record_provider_call("gemma_ai_studio" if is_gemma else "gemini_flash")
             usage = data.get("usageMetadata") if isinstance(data, dict) else None
             cache_note = ""
@@ -3914,6 +4053,9 @@ async def _invoke_manga_batch_single_model(
                     f"but 0/{total_b} anchored bubbles ({elapsed:.2f}s); trying next model"
                 )
                 break
+
+            if total_b == 0 and total_cv == 0 and any(summ for _, summ in batch_results):
+                return batch_results, None
 
             api_log(
                 f"{label_prefix} [req={req_id}] RESPONSE -> model={model_id} HTTP 200 "
@@ -3981,10 +4123,11 @@ def _build_english_preservation_prompt_rule(target_lang_name: str) -> str:
         "  - FURIGANA / RUBY READING PRIORITY: Whenever small ruby kana (furigana) is printed beside/above a character's Kanji name or surname, "
         "ALWAYS transcribe it inline in `source_text` as `<คันจิ>(<ฟูริคานะ>)` FIRST, and read the character's name STRICTLY from that printed ruby kana (transcribing EVERY mora accurately into phonetic Thai matching your `speaker_or_note` — NEVER dropping syllables, NEVER using the Kanji's standalone dictionary reading, and NEVER translating the Kanji into a common noun/English word)!\n"
         "  - SHORTENED NICKNAME / KANA STAMMER REACTIONS: ONLY when a character reacts in shock or stammers with a `<1-3 kana prefix>…` that matches the opening moras of a character reading or codename listed in the CURRENT chapter roster, translate it as that name/codename's truncated stammer rather than an unrelated literal word; if NO active roster name starts with that prefix, translate the kana normally by its literal meaning!\n"
-        "  - PRESERVE EXISTING ENGLISH TEXT: If a badge contains ONLY English/Latin text, numbers, or Latin units "
+        "  - PRESERVE EXISTING ENGLISH TEXT: On a page that ALSO has Japanese/Chinese/Korean text, if a badge contains ONLY English/Latin text, numbers, or Latin units "
         "(e.g. `Character Profile`, `170cm`, `HP 100`, or a standalone Romaji name) with NO Japanese/East Asian text, set `\"should_translate\": false`, "
         "`\"source_text\": \"<exact English text>\"`, `\"translated_text\": \"\"` so the original crisp English typography stays untouched on the image! "
-        "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space.\n"
+        "If a single badge mixes Japanese + English (e.g. `<Japanese text> <English subtitle>`), translate ONLY the Japanese part and keep the English part verbatim with a clean space. "
+        "If the whole page is English (an English comic), translate its dialogue into Thai normally.\n"
         "  - CONTEXT-AWARE KATAKANA RULES (READ THE WHOLE PAGE/SHEET FIRST!):\n"
         "    * ENGLISH-ORIGIN KATAKANA CODENAMES, ALIASES & TECHNICAL TERMS -> CLEAN ENGLISH: Whenever a Katakana word/phrase is an English-origin codename, alias, title, or system/form/weapon/skill term (e.g. `ブースト` -> `Boost`, `オーバードライブ` -> `Overdrive`), ALWAYS render it as its clean, accurate English word consistently across EVERY bubble, banner, and page — NEVER garble multi-word English Katakana codenames into awkward Thai approximations! When a bubble uses only a shortened single-word Katakana alias of a multi-word codename, render ONLY that shortened English word rather than expanding it to the full codename! For native Japanese names ending in `-ei`, use smooth Thai `-เย์` (e.g. れい -> เรย์, けい -> เคย์, never truncated เร/เค). For mixed Kanji+Katakana compounds where the Katakana part is a TRUE English loanword, translate the Kanji part into Thai and keep ONLY that English loanword in English.\n"
         "    * NATIVE JAPANESE / NON-ENGLISH CHARACTER & PET NAMES IN KATAKANA -> CONSISTENT THAI: If a Katakana name is a native Japanese or non-English personal/pet name (NOT an English word), render it in CONSISTENT Thai phonetic spelling across EVERY bubble and page — NEVER romanize native Japanese names/words into Romaji inside Thai and NEVER turn a character's name into an unrelated common noun!\n"
@@ -3997,7 +4140,7 @@ def _split_pages_into_balanced_vision_batches(
     pages_list: list,
     max_per_batch: int = MAX_MANGA_VISION_BATCH_PAGES,
 ) -> list[list]:
-    """Splits pages into balanced Vision batches (`<=12` stays 1 batch; `20` -> `[10, 10]`)."""
+    """Splits pages into balanced Vision batches (`<=6` stays 1 batch; `10` -> `[5, 5]`)."""
     n = len(pages_list)
     if n == 0:
         return []
@@ -4089,8 +4232,8 @@ async def extract_and_translate_manga_pages_batch(
 ) -> tuple[list[tuple[list[dict], str]], list[list[dict]], bool]:
     """
     Auto Multi-Batch Manga Translation Orchestrator:
-    - `1..12` pages: runs `_extract_and_translate_manga_single_batch` directly (0 overhead).
-    - `13..24` pages: splits into balanced `<=12`-page Vision chunks (e.g. 20p -> 10 + 10),
+    - `1..6` pages: runs `_extract_and_translate_manga_single_batch` directly (0 overhead).
+    - 7+ pages: splits into balanced `<=6`-page Vision chunks (e.g. 10p -> 5 + 5),
       carrying forward character names & story summaries between batches and reclaiming RAM.
     """
     num_pages = len(pages_input)
@@ -4135,12 +4278,12 @@ async def extract_and_translate_manga_pages_batch(
             combined_prior_res, target_lang_name, degraded_flags=combined_prior_deg
         )
         base_ctx_no_dup = (
-            re.split(r"\n\n(?:Character names & codenames seen in earlier pages|Previous pages story context:)", series_context_hint, maxsplit=1)[0].strip()
+            re.split(r"(?:\A|\n\n)(?:Character names & codenames seen in earlier pages|Previous pages story context:)", series_context_hint, maxsplit=1)[0].strip()
             if prior_chapter_results
             else series_context_hint
         )
         chunk_ctx = (
-            f"{base_ctx_no_dup}\n\n{carry_hint}".strip()[:2000]
+            f"{base_ctx_no_dup[:1100]}\n\n{carry_hint}".strip()[:2000]
             if carry_hint
             else base_ctx_no_dup
         )
@@ -4225,9 +4368,14 @@ async def _extract_and_translate_manga_single_batch(
             req_id=req_id,
             progress_cb=progress_cb,
         )
-        return [(b, s)], [cv_list], False
+        if _LAST_SINGLE_DEGRADED.pop(req_id, False):
+            _LAST_BATCH_DEGRADED_PAGES[req_id] = [True]
+        unavailable = req_id in _LAST_SINGLE_UNAVAILABLE
+        _LAST_SINGLE_UNAVAILABLE.discard(req_id)
+        return [(b, s)], [cv_list], unavailable
 
-    if not GEMINI_API_KEY and not OPENROUTER_API_KEY:
+    from config import CF_ACCOUNT_ID, CF_API_TOKEN
+    if not GEMINI_API_KEY and not OPENROUTER_API_KEY and not (CF_ACCOUNT_ID and CF_API_TOKEN):
         return [([], "") for _ in range(num_pages)], [[] for _ in range(num_pages)], True
 
     if num_pages >= 9:
@@ -4266,12 +4414,18 @@ async def _extract_and_translate_manga_single_batch(
     )
     en_preserve_rule = _build_english_preservation_prompt_rule(target_lang_name)
 
-    manga_batch_instruction = f"""
+    thai_batch_name_rule = (
+        'When translating to Thai, ALWAYS write native Japanese character names (Kanji, Hiragana, and non-English Katakana) in Thai phonetic script inside `translated_text` (NEVER write native Japanese names in Romaji inside Thai dialogue, even if `speaker_or_note` uses Romaji!; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ), while English-origin Katakana codenames and aliases & system terms stay in clean English; place Thai kinship prefixes BEFORE the name (`<Name>姉`/`<Name>兄` -> `พี่<Name>`, NEVER `<Name>พี่`, NEVER duplicating both `พี่` and `เน่/เนะ`, and NEVER fusing `姉`/`兄` into `speaker_or_note` as part of the name!); '
+        if target_lang_name.lower() == "thai" else ""
+    )
+
+    def _batch_instruction(page_total: int) -> str:
+        return f"""
 You are a professional Manga, Manhwa, and Comic Localizer.
-You are given {num_pages} sequential manga / character-profile page image(s) (labeled PAGE 1 to PAGE {num_pages}).
+You are given {page_total} sequential manga / character-profile page image(s) (labeled PAGE 1 to PAGE {page_total}).
 Every enclosed speech bubble, rectangular narration/caption box, colored section banner, and table label has ALREADY been outlined in RED with a high-contrast RED/WHITE/BLACK NUMBERED BADGE (`1`, `2`, `3`, ...) at its top-right rim!
 {context_block}
-Analyze all {num_pages} page(s) in sequence so character names, titles/ranks, pronouns, and ongoing story stay consistent across every page,
+Analyze all {page_total} page(s) in sequence so character names, titles/ranks, pronouns, and ongoing story stay consistent across every page,
 and translate EVERY SINGLE foreign-language (Japanese, Chinese, Korean, or English) speech bubble, narration/caption box, section banner, table header, and expression label on EVERY page into natural, idiomatic {target_lang_name}.
 
 CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
@@ -4295,11 +4449,12 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER invent, guess, or borrow a character name from unrelated series or prompt examples! Only use a proper character name if it is explicitly written on the page (e.g. a nameplate/introduction box or spoken dialogue) or provided in Series / Post Context; otherwise label the speaker by visual role + gender (e.g. `Girl (female)`, `Boy (male)`, `Villain (male)`, `Talking Pig (male)`). Also note that a standalone nameplate box (e.g. a small vertical box next to a character showing their name + furigana) introduces THAT character — translate the nameplate as its own entry rather than attributing another character's speech bubble to it!
   - For generic/unnamed roles (e.g. Clerk, Store Owner, Student, Guard, Customer), ALWAYS tag their visually observed gender in `speaker_or_note` — e.g. `Clerk (female)`, `Store Owner (male)`, `Student (female)` — so downstream text proofreading NEVER flips their gender particle!
   - Spoken exclamations, mumbles, and whispers (`まずっ`, `くっ`, `あっ`, `ハァ…`, `ありゃ`) are DIALOGUE — attribute them to the speaking character (NEVER label spoken words as `SFX`).
-  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. When translating to Thai, ALWAYS write native Japanese character names (Kanji, Hiragana, and non-English Katakana) in Thai phonetic script inside `translated_text` (NEVER write native Japanese names in Romaji inside Thai dialogue, even if `speaker_or_note` uses Romaji!; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ), while English-origin Katakana codenames and aliases & system terms stay in clean English; place Thai kinship prefixes BEFORE the name (`<Name>姉`/`<Name>兄` -> `พี่<Name>`, NEVER `<Name>พี่`, NEVER duplicating both `พี่` and `เน่/เนะ`, and NEVER fusing `姉`/`兄` into `speaker_or_note` as part of the name!); preserve Japanese past tense (`〜た`/`〜てしまった`/`〜じまった`) strictly across page-turn flashback continuations.
+  - Keep character names, titles/ranks, and faction names 100% consistent across ALL pages using accurate Japanese phonetics. {thai_batch_name_rule}preserve Japanese past tense (`〜た`/`〜てしまった`/`〜じまった`) strictly across page-turn flashback continuations.
   - Match pronouns and politeness particles strictly to each speaker's visual gender and setting: in Thai, visually female characters (including female clerks, subordinates, guards, and attendants) must use female/neutral endings (`ค่ะ`, `คะ`, `นะคะ`, `นะ`, `ล่ะ`, `สิ`) — NEVER use male `ครับ`/`ผม` unless the speaker is clearly drawn as male!
+  - NEVER GUESS: if text is too small, blurred or cut off to read, set `"should_translate": false` with empty `source_text` and `translated_text`. Never invent words, names or plot. Copy artist and author names verbatim.
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
   - When translating to English, preserve Japanese honorifics attached directly with a hyphen and NO space (`-san`, `-kun`, `-chan`, `-sama`, `-sensei`, `-senpai`).
-4. Return ONLY valid JSON matching this exact structure for all {num_pages} page(s) (write `summary` in {target_lang_name}):
+4. Return ONLY valid JSON matching this exact structure for all {page_total} page(s) (write `summary` in {target_lang_name}):
 {{
   "pages": [
     {{
@@ -4320,6 +4475,8 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   ]
 }}
 """.strip()
+
+    manga_batch_instruction = _batch_instruction(num_pages)
 
     fallback_text_only_results = None
 
@@ -4365,7 +4522,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
         )
 
         start_idx = 0
-        # Dynamic Parallel Hedge on primary `gemini-3.5-flash-lite` -> races `gemini-3.1-flash-lite`!
+        # Dynamic parallel hedge: race the first two models of the active chain
         if (
             len(active_chain) >= 2
             and not active_chain[0][1]
@@ -4467,20 +4624,15 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                 sess_cf = get_http_session()
                 cf_any_ok = False
 
-                for sub_i, sub_entries in enumerate(cf_sub_chunks, 1):
+                async def _run_cf_sub(sub_i: int, sub_entries: list) -> None:
+                    nonlocal cf_any_ok
                     sub_n = len(sub_entries)
                     cf_content: list[dict] = []
                     for local_p, (orig_idx, (b64_i, fn_i, cv_c)) in enumerate(sub_entries, 1):
                         small_b64 = await asyncio.to_thread(_downscale_b64_jpeg_sync, b64_i, 960, 80)
                         cf_content.append({"type": "image_url", "image_url": {"url": f"data:{mime_type};base64,{small_b64}"}})
                         cf_content.append({"type": "text", "text": f"[Above: PAGE {local_p}/{sub_n} ({fn_i}, badges=1..{cv_c})]"})
-                    sub_inst = manga_batch_instruction.replace(
-                        f"You are given {num_pages} sequential",
-                        f"You are given {sub_n} sequential",
-                    ).replace(
-                        f"PAGE 1 to PAGE {num_pages}",
-                        f"PAGE 1 to PAGE {sub_n}",
-                    )
+                    sub_inst = _batch_instruction(sub_n)
                     cf_content.append({"type": "text", "text": sub_inst})
                     cf_payload = {
                         "model": CF_VISION_MODEL,
@@ -4518,6 +4670,8 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                                         cf_any_ok = True
                     except Exception as sub_err:
                         api_log(f"{label_prefix} [req={req_id}] Cloudflare sub-chunk {sub_i}/{len(cf_sub_chunks)} note ({type(sub_err).__name__})")
+
+                await asyncio.gather(*(_run_cf_sub(i, e) for i, e in enumerate(cf_sub_chunks, 1)))
 
                 if cf_any_ok:
                     cf_b = sum(len(b) for b, _ in cf_merged_results)
@@ -4648,7 +4802,7 @@ async def extract_and_translate_manga_bubbles(
 
     mime_type = "image/jpeg"
     context_block = (
-        f"\nSeries / Post Context & Character Roster:\n{series_context_hint[:1000]}\n"
+        f"\nSeries / Post Context & Character Roster:\n{series_context_hint[:2000]}\n"
         if series_context_hint else ""
     )
     if cv_bubbles:
@@ -4663,6 +4817,11 @@ async def extract_and_translate_manga_bubbles(
         badge_note = "no numbered badges (scan every panel and use bubble_id=null + box_2d for all dialogue/captions/whispers)"
 
     en_preserve_rule = _build_english_preservation_prompt_rule(target_lang_name)
+
+    thai_single_name_rule = (
+        " (when translating to Thai, ALWAYS write native Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji even if `speaker_or_note` uses Romaji, while keeping English-origin Katakana codenames and aliases in clean English; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male)."
+        if target_lang_name.lower() == "thai" else "."
+    )
 
     manga_system_instruction = f"""
 You are a professional Manga, Manhwa, and Comic Localizer.
@@ -4685,7 +4844,8 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
   - NEVER concatenate or repeat text that already belongs to numbered badges into an extra `bubble_id: null` summary entry, and NEVER shift a banner/title onto an adjacent paragraph's badge ID.
   - NEVER output non-vocal motion, impact, or background SFX / sound effects (e.g. ドーン, ザッ, シュゥゥ, モァァ, もぐ, ホワン, ガサ, グゥゥ, ドス, バタ, ガク, ムワァ, タプン, トスッ, ポスン, ムチッ, カチャッ, ガチャ, ぎゅっ, にま, べた, もじっ) as `box_2d`.
 3. Accurate Speaker Attribution, Names & Visual Gender:
-  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics (when translating to Thai, ALWAYS write native Japanese character names in Thai phonetic script inside `translated_text`, NEVER in Romaji even if `speaker_or_note` uses Romaji, while keeping English-origin Katakana codenames and aliases in clean English; render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท], NEVER ต, and つ [tsu] as สึ/ซึ); match Thai politeness/gender particles strictly to each speaker's visual gender (`ค่ะ`/`คะ`/`นะคะ` for visually female characters, never `ครับ`/`ผม` unless visually male).
+  - Identify the actual speaker visually; NEVER invent or borrow a character name from unrelated series or prompt examples (only use a proper name if explicitly written on the page or provided in Series / Post Context; otherwise use visual role + gender such as `Girl (female)`, `Clerk (female)`, `Store Owner (male)`, `Villain (male)`); attribute spoken whispers/exclamations (`まずっ`, `くっ`, `あっ`, `ハァ…`) to the speaking character (NEVER label them `SFX`); keep character names and franchise-specific terms consistent using accurate Japanese phonetics{thai_single_name_rule}
+  - NEVER GUESS: if text is too small, blurred or cut off to read, set `"should_translate": false` with empty `source_text` and `translated_text`. Never invent words, names or plot. Copy artist and author names verbatim.
   - PURE TARGET LANGUAGE & FONT-SAFE OUTPUT: Write EVERY `translated_text` and `summary` purely in natural, correctly spelled {target_lang_name} using ONLY standard {target_lang_name} script and ASCII punctuation (`...`, `~`, `-`, `"`, `'`, `!`, `?`) — convert Japanese brackets `「」『』` into standard `"..."` quotes, with no emojis or heart/music symbols, and no mixed romanized syllables for Japanese interjections inside Thai (e.g. render `えへへ` as `เอะเฮะ`, `…っ!!` as `...อ๊ะ!!`, `コイツ` as `ไอ้หมอนี่`).
 4. Return ONLY valid JSON matching this exact structure (write `summary` in {target_lang_name}):
 {{
@@ -4760,6 +4920,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
             )
         return False
 
+    splash_summary: str | None = None
     if GEMINI_API_KEY:
         api_log(
             f"MangaSingle/{MANGA_TRANSLATOR_VERSION} [req={req_id}] REQUEST -> Tier 1 Gemini ({filename}, {len(cv_bubbles)} CV bubbles, "
@@ -4806,7 +4967,9 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                         _raw_obj = json.loads(raw_json_str)
                         if isinstance(_raw_obj, dict) and isinstance(_raw_obj.get("bubbles"), list):
                             api_log(f"MangaSingle [req={req_id}] RESPONSE -> Tier 1 Gemini confirmed 0 dialogue bubbles (splash/art page)")
-                            return [], summary, cv_bubbles
+                            if len(cv_bubbles) < 3:
+                                return [], summary, cv_bubbles
+                            splash_summary = summary
                     except Exception:
                         pass
         except Exception as e:
@@ -4818,6 +4981,7 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
             mime_type,
             b64_img,
             response_mime_type="application/json",
+            max_output_tokens=8192,
             timeout_sec=35,
             purpose=f"MangaSingle[{req_id}]",
         )
@@ -4829,6 +4993,10 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
                 return bubbles, summary, cv_bubbles
     except Exception as e:
         api_log(f"MangaSingle [req={req_id}] Tier 2 AI Studio Gemma 4 warning: {e}")
+
+    # Several badges but Gemini saw no dialogue: one more tier had its say, accept the splash page
+    if splash_summary is not None and best_candidate is None:
+        return [], splash_summary, cv_bubbles
 
     # Tier 3: Cloudflare Gemma 4 Vision (fast & reliable single-page failover ahead of OpenRouter)
     try:
@@ -4942,6 +5110,9 @@ CRITICAL SET-OF-MARK (NUMBERED BADGE) & TRANSLATION RULES:
         )
         return b_bubs, b_sum, cv_bubbles
 
+    if len(_LAST_SINGLE_UNAVAILABLE) > 64:
+        _LAST_SINGLE_UNAVAILABLE.clear()
+    _LAST_SINGLE_UNAVAILABLE.add(req_id)
     return [], "", cv_bubbles
 
 
@@ -5274,7 +5445,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                             prior_results, target_lang_name, degraded_flags=prior_degraded
                         )
                         ch_ctx = (
-                            f"{series_context_hint}\n\n{carry_hint}".strip()[:2000]
+                            f"{series_context_hint[:1100]}\n\n{carry_hint}".strip()[:2000]
                             if carry_hint
                             else series_context_hint
                         )
@@ -5305,6 +5476,7 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                                     target_lang_name,
                                     series_context_hint=ch_ctx,
                                     req_id=ch_req_id,
+                                    **({"service_unavailable": True} if is_unavailable else {}),
                                 )
                         finally:
                             _LAST_BATCH_ACCOUNTED_BIDS.pop(ch_req_id, None)
@@ -5312,9 +5484,16 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
                         if not any(bubbles or summary for bubbles, summary in batch_results):
                             if not any_chapter_succeeded and total_chapters == 1:
+                                all_too_large = True
+                                for page_path, _fn in ch_pages:
+                                    if not await asyncio.to_thread(_page_source_too_large_sync, page_path):
+                                        all_too_large = False
+                                        break
                                 await _cleanup_status(
                                     replace_with=(
-                                        "ตอนนี้ฝั่งแปลหลายหน้าขัดข้องชั่วคราวค่ะ ลองใหม่อีกสักครู่นะคะ"
+                                        _PAGE_TOO_LARGE_NOTE
+                                        if all_too_large
+                                        else "ตอนนี้ฝั่งแปลหลายหน้าขัดข้องชั่วคราวค่ะ ลองใหม่อีกสักครู่นะคะ"
                                         if is_unavailable
                                         else "อ่านข้อความในภาพไม่ได้เลยค่ะ ลองเช็คดูหน่อยนะคะว่าภาพชัดพอไหม"
                                     )
@@ -5379,7 +5558,10 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                                 transcript_lines.append(f"-# *บริบทของฉาก: {clean_sum}*")
 
                             if not bubbles:
-                                transcript_lines.append("*(ไม่พบช่องคำพูดในหน้านี้)*")
+                                too_large = await asyncio.to_thread(_page_source_too_large_sync, page_path)
+                                transcript_lines.append(
+                                    f"*({_PAGE_TOO_LARGE_NOTE})*" if too_large else "*(ไม่พบช่องคำพูดในหน้านี้)*"
+                                )
                                 try:
                                     out_jpg_path = os.path.join(job_dir, f"out_p{global_idx:02d}.jpg")
                                     if await asyncio.to_thread(_copy_original_page_to_jpg_sync, page_path, out_jpg_path):
@@ -5456,10 +5638,12 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
 
                         reply_target = msg if ch_idx == 1 else None
                         if discord_files:
-                            if len(transcript_text) <= 1950:
+                            file_groups = _group_files_by_upload_size(discord_files)
+                            if len(file_groups) == 1 and len(transcript_text) <= 1950:
                                 await _send_or_reply(channel, reply_target, content=transcript_text, files=discord_files)
                             else:
-                                await _send_or_reply(channel, reply_target, files=discord_files)
+                                for g_i, group in enumerate(file_groups):
+                                    await _send_or_reply(channel, reply_target if g_i == 0 else None, files=group)
                                 await send_chunked_response(channel, transcript_text, reply_to=None)
                         else:
                             await send_chunked_response(channel, transcript_text, reply_to=reply_target)
@@ -5481,6 +5665,18 @@ async def process_manga_translation_request(ctx_or_message, user_prompt: str):
                             release_unused_memory()
                 finally:
                     await _cleanup_status()
+    except Exception as e:
+        api_log(f"MangaJob [req={req_id or 'pre'}] FAILED ({type(e).__name__}): {str(e)[:200]}")
+        if is_discord_cloudflare_1015(e):
+            raise
+        try:
+            await _send_or_reply(
+                channel,
+                msg,
+                content="ขอโทษนะคะ การแปลมังงะชุดนี้ติดขัดกลางทาง ลองส่งใหม่อีกครั้งได้เลยค่ะ",
+            )
+        except Exception:
+            pass
     finally:
         for df in discord_files:
             try:

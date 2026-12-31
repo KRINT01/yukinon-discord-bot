@@ -250,7 +250,10 @@ async def _send_or_reply(
         try:
             return await reply_to.reply(**kwargs, mention_author=False)
         except Exception:
-            pass
+            # The failed attempt consumed the file streams; rewind before sending again
+            for f in kwargs.get("files") or [kwargs.get("file")]:
+                if f is not None:
+                    f.reset(seek=True)
     return await target_channel.send(**kwargs)
 
 
@@ -262,7 +265,8 @@ async def send_chunked_response(
     target_channel = ctx_or_channel.channel if hasattr(ctx_or_channel, "channel") else ctx_or_channel
     if len(text) > 7500:
         summary_text, code_files = extract_named_code_files(text)
-        if code_files:
+        # Above Discord's 10-file cap, fall through to one .md so no code block is lost
+        if code_files and len(CODE_FENCE_BLOCK_REGEX.findall(normalize_markdown_code_fences(text))) <= 10:
             chunks = split_discord_message_smart(summary_text, max_len=1900)
             if len(chunks) <= 3:
                 for idx, chunk in enumerate(chunks):
@@ -273,12 +277,13 @@ async def send_chunked_response(
                         files=code_files if idx == len(chunks) - 1 else None,
                     )
                 return
-            code_files.insert(0, discord.File(io.StringIO(text), filename=filename_fallback))
+            # The .md holds the full text, so it replaces the last source file when at the cap
+            code_files = [discord.File(io.StringIO(text), filename=filename_fallback)] + code_files[:9]
             await _send_or_reply(
                 target_channel,
                 reply_to,
                 content="**ข้อความกับโค้ดยาวเกินไป ฉันแยกเป็นไฟล์แนบไว้ให้ด้านล่างแทนนะคะ:**",
-                files=code_files[:10],
+                files=code_files,
             )
             return
 
@@ -382,7 +387,7 @@ async def translate_prompt_to_english_for_flux(raw_prompt: str, is_anime_style: 
 
 async def generate_image_cloudflare_flux(user_prompt: str) -> tuple[bytes, str, str]:
     if not CF_ACCOUNT_ID or not CF_API_TOKEN:
-        raise RuntimeError("ยังไม่ได้ตั้งค่า `CF_ACCOUNT_ID` และ `CF_API_TOKEN` ใน Render Environment ค่ะ")
+        raise RuntimeError("Cloudflare credentials (CF_ACCOUNT_ID, CF_API_TOKEN) are not configured")
 
     raw_p = user_prompt.strip()
     selected_model = CF_IMAGE_MODEL
@@ -472,13 +477,20 @@ def build_yukino_image_caption(
     req_phrase = "ตามที่นายขอ" if is_owner_ctx else "ตามที่ขอ"
     variant = sum(ord(ch) for ch in (subject_text or "")) % 3
 
+    # The prompt is echoed back, so it must not be able to form an OT record footer
+    subject_text = (subject_text or "").replace("[OT_RECORD", "[OT-RECORD")
+    formatted_en_prompt = formatted_en_prompt.replace("[OT_RECORD", "[OT-RECORD")
+    # Discord rejects messages over 2000 characters
+    if len(subject_text or "") > 300:
+        subject_text = subject_text[:297] + "..."
+
     if CAT_TOPIC_REGEX.search(combined):
-        is_panda = bool(re.search(r"(แพนซัง|แพนด้า|pan-san|pansan|panda)", combined, re.IGNORECASE))
+        is_panda = bool(re.search(r"(แพนซัง|แพนด้า|\bpan-?san\b|\bpanda\b)", combined, re.IGNORECASE))
         fav_item = "แพนซัง" if is_panda else "แมว"
         cat_lines = (
-            f"ไม่ได้ตั้งใจใส่รายละเอียดมากเป็นพิเศษเพราะเป็น{fav_item}หรอกนะคะ... แค่วาดให้เรียบร้อย{req_phrase}เท่านั้นเองค่ะ (`{subject_text}`)",
-            f"ม-ไม่ใช่ว่าฉันชอบ{fav_item}อะไรขนาดนั้นหรอกนะคะ แค่ทำตามหน้าที่ของชมรมบริการเฉยๆ ค่ะ (`{subject_text}`)",
-            f"เสร็จแล้วค่ะ... เรื่อง{fav_item}น่ะ ฉันแค่วาดให้สมส่วนตามหลักความสมดุลของภาพเท่านั้นนะคะ (`{subject_text}`)",
+            f"วาดให้{req_phrase}แล้วค่ะ ที่ใส่ใจกว่าปกติหน่อย ไม่ได้เป็นเพราะ{fav_item}หรอกนะ (`{subject_text}`)",
+            f"ม-ไม่ได้ตื่นเต้นอะไรนะคะ ก็แค่{fav_item}เองค่ะ (`{subject_text}`)",
+            f"เสร็จแล้วค่ะ {fav_item}ตัวนี้... ก็ไม่เลวนะ (`{subject_text}`)",
         )
         return (
             f"{cat_lines[variant]}\n"
@@ -496,13 +508,15 @@ def build_yukino_image_caption(
     )
 
 
-async def send_generated_image_to_channel(channel, prompt_text: str, reply_to: discord.Message = None):
+async def send_generated_image_to_channel(
+    channel, prompt_text: str, reply_to: discord.Message = None, speaker_user=None
+):
     try:
         img_bytes, en_prompt_tag, clean_subj = await generate_image_cloudflare_flux(prompt_text)
         caption = build_yukino_image_caption(
             clean_subj,
             en_prompt_tag,
-            speaker_user=getattr(reply_to, "author", None),
+            speaker_user=speaker_user or getattr(reply_to, "author", None),
         )
         await _send_or_reply(
             channel,
@@ -511,7 +525,8 @@ async def send_generated_image_to_channel(channel, prompt_text: str, reply_to: d
             file=discord.File(io.BytesIO(img_bytes), filename="yukinon_flux.png"),
         )
     except Exception as e:
-        await _send_or_reply(channel, reply_to, content=f"ตอนนี้วาดรูปให้ไม่ได้ชั่วคราวค่ะ (`{e}`)")
+        api_log(f"Image send failed -> {type(e).__name__}: {str(e)[:200]}")
+        await _send_or_reply(channel, reply_to, content="ตอนนี้วาดรูปให้ไม่ได้ชั่วคราวค่ะ ลองใหม่อีกทีนะคะ")
 
 
 # ==============================================================================

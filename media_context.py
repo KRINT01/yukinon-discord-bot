@@ -4,10 +4,13 @@ import json
 import time
 import base64
 import asyncio
+import zipfile
+import functools
 from urllib.parse import urlparse, parse_qs, quote_plus
 
 import aiohttp
 import discord
+import requests
 from youtube_transcript_api import YouTubeTranscriptApi
 from youtube_transcript_api.proxies import GenericProxyConfig
 
@@ -72,6 +75,66 @@ MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB cap (supports standard Discord 
 MAX_EMBED_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB per embedded image cap for 512MB Render container
 MAX_BATCH_IMAGES = 24  # Total images collected/cached across 20-image X posts, threads & multi-links
 MAX_VISION_OCR_BATCH_SIZE = 12  # Max images per single Vision OCR call (1..12 stays 1 call; 13..24 auto-batches)
+MAX_DECODE_PIXELS = 40_000_000  # ~120 MB as RGB; larger bitmaps can exhaust the 512MB container
+MAX_MESSAGE_IMAGE_BYTES = 60 * 1024 * 1024  # total raw image bytes held for one message
+MAX_ZIP_UNCOMPRESSED_BYTES = 100 * 1024 * 1024  # .docx / .xlsx expanded size
+MAX_RECHECK_IMAGES = 4
+IMAGE_OCR_DEADLINE_SEC = 180.0  # shared by every image of one message
+YOUTUBE_HTTP_TIMEOUT_SEC = 10
+_GROQ_MAX_IMAGES = 2  # mirrors the frame cap in llm_providers.call_groq_multi_image_vision
+
+
+class _ImageTooLargeError(ValueError):
+    pass
+
+
+def _open_image_bounded(raw_bytes: bytes, max_dim: int):
+    """Opens an image as RGB, refusing bitmaps that would not fit in memory."""
+    from PIL import Image
+
+    img = Image.open(io.BytesIO(raw_bytes))
+    if img.format == "JPEG":
+        img.draft("RGB", (max_dim, max_dim))
+    width, height = img.size
+    if width * height > MAX_DECODE_PIXELS:
+        img.close()
+        raise _ImageTooLargeError(f"{width}x{height}")
+    return img.convert("RGB")
+
+
+def _neutralize_control_markers(text: str) -> str:
+    """Outside text must not forge the markers that other modules read as their own."""
+    if not text:
+        return ""
+    out = re.sub(r"<(/?)\s*untrusted_web_search_results", r"[\1untrusted_web_search_results", text, flags=re.IGNORECASE)
+    return re.sub(r"\[(SEARCH_HINT|OT_RECORD)", r"(\1", out, flags=re.IGNORECASE)
+
+
+def _check_zip_size(raw_bytes: bytes) -> None:
+    try:
+        with zipfile.ZipFile(io.BytesIO(raw_bytes)) as zf:
+            total = sum(i.file_size for i in zf.infolist())
+    except zipfile.BadZipFile:
+        return  # the document parser reports its own error
+    if total > MAX_ZIP_UNCOMPRESSED_BYTES:
+        raise ValueError(f"Document expands to {total // (1024 * 1024)} MB, which is too large to open.")
+
+
+def _with_unread_notice(out: str, total: int) -> str:
+    if total <= _GROQ_MAX_IMAGES:
+        return out
+    return (
+        f"[Notice: only the first {_GROQ_MAX_IMAGES} of {total} images were read. "
+        f"Images {_GROQ_MAX_IMAGES + 1}-{total} are unread: say so and do not describe them.]\n{out}"
+    )
+
+
+async def _within_deadline(coro, deadline: float, fallback):
+    try:
+        return await asyncio.wait_for(coro, timeout=max(1.0, deadline - time.monotonic()))
+    except asyncio.TimeoutError:
+        api_log("ImageOCR -> message deadline reached; skipping")
+        return fallback
 
 # Universal Gemini REST safetySettings so anime fanart / battle scenes / swimsuits are not silently blanked on HTTP 200
 _GEMINI_VISION_SAFETY_SETTINGS = [
@@ -100,7 +163,7 @@ DIRECT_IMAGE_URL_REGEX = re.compile(
 
 # Detects part/thread continuation markers on Part 1:
 _X_PART_1_SIGNAL_REGEX = re.compile(
-    r"(?:(?:^|[^\d０-９])[1１]\s*[/／]\s*(?:1[0-2]|１[０-２]|[2-9２-９])(?=$|[^\d０-９])|"
+    r"(?:(?:^|[^\d０-９])[1１]\s*[/／]\s*(?:1[0-2]|１[０-２]|[2-9２-９])(?=$|[^\d０-９])(?!\s*(?:scale|size|スケール|フィギュア))|"
     r"(?:^|[^\d０-９])[1１]\s*[〜～~–—−\-ー]\s*(?:1[0-2]|１[０-２]|[2-9２-９])(?=$|[^\d０-９])|"
     r"[①❶⑴]|(?:^|[\s(【\[（第])[1１]\s*話|その\s*[1１]|part\s*1\b|pt\.?\s*1\b|"
     r"前編|上巻|つづく|続く|続きます|リプに続|ツリーに続|→\s*$)",
@@ -124,7 +187,7 @@ _X_PAGE_RANGE_EXTRACT_REGEX = re.compile(
 _FULLWIDTH_DIGIT_TRANS = str.maketrans("０１２３４５６７８９", "0123456789")
 
 _BLIND_VERIFY_QUERY_REGEX = re.compile(
-    r"^(?:https?://\S+|@?[A-Za-z0-9_]{2,30}|\d{6,24}|@?[A-Za-z0-9_]{2,30}\s+\d{6,24})$",
+    r"^(?:https?://\S+|@[A-Za-z0-9_]{2,30}|[A-Za-z]*[0-9_][A-Za-z0-9_]*|\d{6,24}|@?[A-Za-z0-9_]{2,30}\s+\d{6,24})$",
     re.IGNORECASE,
 )
 _EMBEDDED_SOCIAL_STATUS_ID_REGEX = re.compile(r"\b\d{15,22}\b")
@@ -230,7 +293,7 @@ def _is_pure_sfx_query(q: str) -> bool:
     if not q:
         return True
     cleaned = re.sub(r"[\s\u3000!?…・ー「」『』（）()]+", " ", q).strip()
-    if len(cleaned) < 4:
+    if len(cleaned) < 2:
         return True
     tokens = [t for t in cleaned.split(" ") if t]
     if not tokens:
@@ -350,16 +413,28 @@ def _strip_vision_thought_blocks(text: str) -> str:
 def parse_xlsx_bytes_to_markdown(raw_bytes: bytes, max_chars: int = 25000) -> str:
     import openpyxl
 
+    _check_zip_size(raw_bytes)
     wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
     out_sections = []
+    notices = []
+    max_data_rows = 349
     for sheet_name in wb.sheetnames:
         ws = wb[sheet_name]
-        rows_iter = ws.iter_rows(values_only=True)
-        non_empty_rows = [
-            row for row in rows_iter if any(cell is not None and str(cell).strip() != "" for cell in row)
-        ]
+        non_empty_rows = []
+        total_rows = 0
+        for row in ws.iter_rows(values_only=True):
+            if not any(cell is not None and str(cell).strip() != "" for cell in row):
+                continue
+            total_rows += 1
+            if len(non_empty_rows) <= max_data_rows:
+                non_empty_rows.append(row)
         if not non_empty_rows:
             continue
+        if total_rows - 1 > max_data_rows:
+            notices.append(
+                f"[Spreadsheet Notice: sheet `{sheet_name}` shows the first {max_data_rows} of {total_rows - 1} data rows. "
+                f"The other rows were not read.]"
+            )
 
         def clean_cell(val):
             return (
@@ -374,12 +449,18 @@ def parse_xlsx_bytes_to_markdown(raw_bytes: bytes, max_chars: int = 25000) -> st
             "| " + " | ".join(header) + " |",
             "| " + " | ".join(["---"] * col_count) + " |",
         ]
-        for row in non_empty_rows[1:350]:
+        for row in non_empty_rows[1:]:
             padded = [clean_cell(row[i]) if i < len(row) else "" for i in range(col_count)]
             md_lines.append("| " + " | ".join(padded) + " |")
         out_sections.append("\n".join(md_lines))
     wb.close()
-    return "\n\n".join(out_sections)[:max_chars] if out_sections else "(Empty Excel workbook)"
+    if not out_sections:
+        return "(Empty Excel workbook)"
+    body = "\n\n".join(out_sections)
+    if len(body) > max_chars:
+        notices.append(f"[Spreadsheet Notice: output cut at {max_chars} characters; later rows or sheets are missing.]")
+    tail = "".join(f"\n{n}" for n in notices)
+    return body[: max(0, max_chars - len(tail))] + tail
 
 
 def parse_pdf_bytes(raw_bytes: bytes, max_chars: int = 32000) -> str:
@@ -389,23 +470,36 @@ def parse_pdf_bytes(raw_bytes: bytes, max_chars: int = 32000) -> str:
     total_pages = len(reader.pages)
     pages_text = []
     collected_chars = 0
+    empty_pages = []
+    last_page_read = 0
 
     for i, p in enumerate(reader.pages):
         txt = (p.extract_text() or "").strip()
+        last_page_read = i + 1
         if txt:
             block = f"--- Page {i + 1}/{total_pages} ---\n{txt}"
             pages_text.append(block)
             collected_chars += len(block)
             if collected_chars >= max_chars:
                 break
+        else:
+            empty_pages.append(i + 1)
 
-    joined = "\n\n".join(pages_text)[:max_chars]
+    full = "\n\n".join(pages_text)
+    notices = []
+    if empty_pages:
+        shown = ", ".join(str(n) for n in empty_pages[:20]) + (" ..." if len(empty_pages) > 20 else "")
+        notices.append(f"[PDF Notice: page(s) {shown} have no selectable text and were not read.]")
+    if len(full) > max_chars or last_page_read < total_pages:
+        notices.append(f"[PDF Notice: text cut at page {last_page_read} of {total_pages}; the rest was not read.]")
+    tail = "".join(f"\n{n}" for n in notices)
+    joined = full[: max(0, max_chars - len(tail))]
     if len(joined.strip()) < 60:
         return (
             f"[PDF Notice: This PDF has {total_pages} page(s), but contains almost no selectable text "
             f"(likely a scanned/image-only PDF). Ask the user to send page screenshots or export text if OCR is needed.]"
         )
-    return joined
+    return joined + tail
 
 
 async def extract_pdf_context_async(
@@ -466,12 +560,20 @@ async def extract_pdf_context_async(
 def parse_docx_bytes(raw_bytes: bytes, max_chars: int = 30000) -> str:
     import docx
 
+    _check_zip_size(raw_bytes)
     doc = docx.Document(io.BytesIO(raw_bytes))
-    parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
-    for table in doc.tables:
-        for row in table.rows:
-            parts.append("| " + " | ".join(c.text.replace("\n", " ").strip() for c in row.cells) + " |")
-    return "\n\n".join(parts)[:max_chars]
+    parts = []
+    for block in doc.iter_inner_content():  # paragraphs and tables in document order
+        if hasattr(block, "rows"):
+            for row in block.rows:
+                parts.append("| " + " | ".join(c.text.replace("\n", " ").strip() for c in row.cells) + " |")
+        elif block.text and block.text.strip():
+            parts.append(block.text.strip())
+    body = "\n\n".join(parts)
+    if len(body) <= max_chars:
+        return body
+    notice = f"\n[Document Notice: text cut at {max_chars} characters; the rest was not read.]"
+    return body[: max(0, max_chars - len(notice))] + notice
 
 
 def extract_key_stack_trace_windows(log_text: str, max_chars: int = 28000) -> str:
@@ -512,8 +614,9 @@ def extract_key_stack_trace_windows(log_text: str, max_chars: int = 28000) -> st
     return f"{head}\n\n... [ truncated intermediate trace frames ] ...\n\n{tail}"
 
 
-def format_code_or_log_attachment(text: str, is_log: bool, max_chars: int = 120000) -> str:
-    if is_log or STACK_TRACE_SIGNATURE_REGEX.search(text[:8000]):
+def format_code_or_log_attachment(text: str, is_log: bool, max_chars: int = 120000, is_source: bool = False) -> str:
+    # A source file that merely mentions `TypeError:` is still source code, not a log
+    if is_log or (not is_source and STACK_TRACE_SIGNATURE_REGEX.search(text[:8000])):
         return extract_key_stack_trace_windows(text, max_chars=28000)
 
     lines = text.splitlines()
@@ -557,7 +660,11 @@ def _normalize_image_dedup_key(url: str) -> str:
     if px_img_m:
         return f"pximg:{px_img_m.group(1)}"
     parsed = urlparse(cu)
-    return f"{parsed.netloc}{parsed.path}".lower()
+    key = f"{parsed.netloc}{parsed.path}".lower()
+    # The query can select a different image (`img.php?id=2`); Discord CDN queries are only expiry signatures
+    if parsed.query and not parsed.netloc.lower().endswith(("discordapp.com", "discordapp.net")):
+        key = f"{key}?{parsed.query}"
+    return key
 
 
 def _guess_image_filename_from_url(url: str, fallback_prefix: str = "embed_img") -> str:
@@ -896,7 +1003,11 @@ def _find_next_x_thread_children(
         cand_has_marker = bool(_X_NEXT_PART_CAPTION_REGEX.search(cand["text"]))
         cand_is_img_only = _is_image_only_or_minimal_reply(cand)
 
-        if not (same_conv_self_reply or cand_has_marker or cand_is_img_only):
+        # An unmarked photo post must be linked to the thread; time and author alone glue unrelated posts on
+        cand_linked_img = cand_is_img_only and bool(
+            cand_parent or (root_conv_id and cand.get("conversation_id") == root_conv_id)
+        )
+        if not (same_conv_self_reply or cand_has_marker or cand_linked_img):
             continue
 
         cand_ts = cand.get("created_timestamp") or 0
@@ -1301,7 +1412,8 @@ async def _fetch_bsky_post_info(handle: str, rkey: str) -> tuple[str, list[str]]
             record = post.get("record") or {}
             embed = post.get("embed") or {}
             img_urls = []
-            for img_obj in embed.get("images") or []:
+            # A quote post with media nests the images one level down (app.bsky.embed.recordWithMedia)
+            for img_obj in embed.get("images") or (embed.get("media") or {}).get("images") or []:
                 if isinstance(img_obj, dict) and img_obj.get("fullsize"):
                     img_urls.append(img_obj["fullsize"])
 
@@ -1381,6 +1493,9 @@ async def collect_embedded_images_and_metadata(
     resolved_social_api_post = False
 
     skipped_over_cap = 0
+    failed_urls: list[str] = []
+    downloaded_bytes = 0
+    skipped_over_budget = 0
 
     def _queue_img(u: str, referer: str = ""):
         nonlocal skipped_over_cap
@@ -1418,6 +1533,8 @@ async def collect_embedded_images_and_metadata(
                 metadata_sections.append(f"=== Embedded X (Twitter) Post Metadata & Caption ===\n{tw_meta}")
             for p_url in tw_photos:
                 _queue_img(p_url)
+            if not tw_meta and not tw_photos:
+                failed_urls.append(url)
             continue
 
         px_m = PIXIV_ILLUST_URL_REGEX.search(url)
@@ -1430,6 +1547,8 @@ async def collect_embedded_images_and_metadata(
                 metadata_sections.append(f"=== Embedded Pixiv Artwork Metadata & Caption ===\n{px_meta}")
             for p_url in px_photos:
                 _queue_img(p_url, referer=f"{HTTPS}www.pixiv.net/artworks/{illust_id}")
+            if not px_meta and not px_photos:
+                failed_urls.append(url)
             continue
 
         bsky_m = BSKY_POST_URL_REGEX.search(url)
@@ -1441,6 +1560,8 @@ async def collect_embedded_images_and_metadata(
                 metadata_sections.append(f"=== Embedded Bluesky Post Metadata & Caption ===\n{b_meta}")
             for p_url in b_photos:
                 _queue_img(p_url)
+            if not b_meta and not b_photos:
+                failed_urls.append(url)
             continue
 
         if DIRECT_IMAGE_URL_REGEX.match(url):
@@ -1449,7 +1570,9 @@ async def collect_embedded_images_and_metadata(
 
     # Only wait briefly for Discord native embeds if we still have no API-resolved images/meta and an unhandled URL exists
     if (not resolved_social_api_post and not candidate_image_urls) and all_urls and not message.embeds:
-        has_non_yt_unhandled = any((u not in handled_urls) and not extract_youtube_id(u) for u in all_urls)
+        has_non_yt_unhandled = any(
+            (u not in handled_urls or u in failed_urls) and not extract_youtube_id(u) for u in all_urls
+        )
         if has_non_yt_unhandled and getattr(message, "id", 0):
             for _wait_sec in (0.8, 0.9):
                 try:
@@ -1485,8 +1608,18 @@ async def collect_embedded_images_and_metadata(
         dl_sem = asyncio.Semaphore(6)
 
         async def _bounded_dl(img_u: str, ref: str):
+            nonlocal downloaded_bytes, skipped_over_budget
             async with dl_sem:
-                return await _download_remote_image_safe(img_u, referer=ref)
+                if downloaded_bytes >= MAX_MESSAGE_IMAGE_BYTES:
+                    skipped_over_budget += 1
+                    return None
+                got = await _download_remote_image_safe(img_u, referer=ref)
+                if got:
+                    if downloaded_bytes + len(got[0]) > MAX_MESSAGE_IMAGE_BYTES:
+                        skipped_over_budget += 1
+                        return None
+                    downloaded_bytes += len(got[0])
+                return got
 
         tasks = [
             _bounded_dl(img_u, ref)
@@ -1497,7 +1630,22 @@ async def collect_embedded_images_and_metadata(
             if isinstance(res, tuple) and len(res) == 2:
                 raw_b, fname = res
                 downloaded_images.append((raw_b, fname, img_u))
+            elif DIRECT_IMAGE_URL_REGEX.match(img_u) and img_u in handled_urls:
+                failed_urls.append(img_u)
 
+    if skipped_over_budget:
+        metadata_sections.append(f"[Image Limit Notice: {skipped_over_budget} image(s) were skipped to save memory and were not read.]")
+    # Say so when a link gave nothing at all, so the reply cannot invent what was behind it
+    if failed_urls:
+        nothing_loaded = not downloaded_images and not metadata_sections
+        embedded = {clean_url(e.url) for tm in target_msgs for e in (getattr(tm, "embeds", None) or []) if e.url}
+        for bad_url in failed_urls:
+            # A link that Discord embedded was still read, unless nothing at all came through
+            if not nothing_loaded and bad_url in embedded:
+                continue
+            metadata_sections.append(f"[Link Notice: could not load `{bad_url}`. Say so and do not guess its content.]")
+
+    metadata_sections = [_neutralize_control_markers(s) for s in metadata_sections]
     debug_log("web", "EmbedCollect", f"urls={len(all_urls)} social_api={resolved_social_api_post} embeds={len(getattr(target_msgs[0], 'embeds', None) or [])} meta={len(metadata_sections)} imgs={len(downloaded_images)} handled={len(handled_urls)}", preview="\n".join(metadata_sections))
     return downloaded_images, metadata_sections, handled_urls
 
@@ -1508,7 +1656,10 @@ def _fetch_youtube_transcript_only_sync(video_id: str) -> str:
         if YOUTUBE_PROXY_URL else None
     )
     try:
-        ytt_api = YouTubeTranscriptApi(proxy_config=proxy_cfg)
+        # requests has no default timeout; without one a stalled YouTube call hangs the whole reply
+        http_client = requests.Session()
+        http_client.request = functools.partial(http_client.request, timeout=YOUTUBE_HTTP_TIMEOUT_SEC)
+        ytt_api = YouTubeTranscriptApi(proxy_config=proxy_cfg, http_client=http_client)
         preferred_langs = ["th", "ja", "en", "en-US", "en-GB"]
         try:
             fetched = ytt_api.fetch(video_id, languages=preferred_langs)
@@ -1593,9 +1744,16 @@ async def fetch_youtube_context_async(
                 api_log(f"YouTube HTML metadata note ({video_id}): {type(e).__name__}")
         return loc_title, loc_author, loc_desc
 
-    (title, author, description), transcript_text = await asyncio.gather(
-        _fetch_meta(),
-        asyncio.to_thread(_fetch_youtube_transcript_only_sync, video_id),
+    async def _fetch_transcript() -> str:
+        try:
+            return await asyncio.wait_for(asyncio.to_thread(_fetch_youtube_transcript_only_sync, video_id), timeout=25)
+        except asyncio.TimeoutError:
+            api_log(f"YouTube transcript -> timed out ({video_id})")
+            return ""
+
+    (title, author, description), transcript_text = await asyncio.gather(_fetch_meta(), _fetch_transcript())
+    title, author, description, transcript_text = (
+        _neutralize_control_markers(s) for s in (title, author, description, transcript_text)
     )
 
     search_enrichment = ""
@@ -1627,7 +1785,7 @@ async def fetch_youtube_context_async(
         sections.append(f"Official Video Description:\n{description[:6000]}")
     if transcript_text:
         sections.append(f"Video Subtitles / Transcript:\n{transcript_text[:14000]}")
-    if search_enrichment:
+    if search_enrichment and 'status="no_results"' not in search_enrichment:
         sections.append(f"Supplemental Web Search Context:\n{search_enrichment}")
 
     return "\n\n".join(sections)[:max_chars]
@@ -1678,7 +1836,7 @@ async def _search_saucenao_async(raw_bytes: bytes, filename: str) -> str:
                 if pixiv_id and not any("pixiv.net" in u for u in ext_urls):
                     ext_urls.insert(0, f"{HTTPS}www.pixiv.net/artworks/{pixiv_id}")
 
-                info_parts = [f"Similarity: {sim:.1f}%"]
+                info_parts = [f"Similarity: {sim:.1f}%" + (" (low: possible match only, do not state as fact)" if sim < 80 else "")]
                 if title:
                     info_parts.append(f"Title/Source: {title}{f' ({part})' if part else ''}")
                 if material:
@@ -1705,7 +1863,7 @@ async def _search_iqdb_keyless_async(raw_bytes: bytes, filename: str) -> str:
     try:
         def _make_thumb(b: bytes) -> bytes:
             from PIL import Image
-            img = Image.open(io.BytesIO(b)).convert("RGB")
+            img = _open_image_bounded(b, 600)
             img.thumbnail((600, 600), Image.Resampling.BILINEAR)
             buf = io.BytesIO()
             img.save(buf, format="JPEG", quality=85)
@@ -1748,7 +1906,7 @@ async def _search_iqdb_keyless_async(raw_bytes: bytes, filename: str) -> str:
             api_log(f"ReverseImage (IQDB Keyless) -> {sim_pct}% match ({time.monotonic() - t0:.2f}s)")
             return (
                 f"=== IQDB Reverse Illustration Match ===\n"
-                f"- Similarity: {sim_pct}% | Source Archive URL: {match_url}\n"
+                f"- Similarity: {sim_pct}%{' (low: possible match only, do not state as fact)' if sim_pct < 85 else ''} | Source Archive URL: {match_url}\n"
                 f"- Detected Tags / Character / Series: {alt_tags}"
             )
     except Exception:
@@ -1811,7 +1969,7 @@ def _compress_image_for_vision_ocr_sync(
     raw_bytes: bytes, max_dim: int = 1280, quality: int = 90, high_sharpness: bool = False
 ) -> tuple[str, str, bool]:
     from PIL import Image, ImageStat
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    img = _open_image_bounded(raw_bytes, max_dim)
     try:
         resampler = Image.Resampling.LANCZOS if high_sharpness else Image.Resampling.BILINEAR
         img.thumbnail((max_dim, max_dim), resampler)
@@ -1843,7 +2001,7 @@ def encode_ocr_and_decision_thumb_sync(
     and the 512px low-res `PreRoute` thumbnail (`thumb_max_dim`, `thumb_quality`) + `is_color_image`.
     """
     from PIL import Image, ImageStat
-    img = Image.open(io.BytesIO(raw_bytes)).convert("RGB")
+    img = _open_image_bounded(raw_bytes, ocr_max_dim)
     try:
         img.thumbnail((ocr_max_dim, ocr_max_dim), Image.Resampling.BILINEAR)
         ocr_buf = io.BytesIO()
@@ -1919,8 +2077,9 @@ def _build_tailored_single_image_ocr_prompt(
     # Default / manga_comic / anime_fanart / meme_casual prompt
     return (
         f"{context_header}"
-        "Act like Google Lens and analyze this image thoroughly so Yukino Yukinoshita understands the exact subject, "
+        "Act like Google Lens and analyze this image thoroughly: the exact subject, "
         "franchise/character identity, visual story, speaker attribution, and source.\n"
+        "Mark every character or series name `confirmed`, `likely` or `unsure`; never present a guess as fact.\n"
         "Provide your output in 3 concise, well-structured sections:\n"
         "1. [Identification & Visual Context]:\n"
         " - First inspect persistent character design anchors closely: exact hair color/gradient/style (e.g., side ponytail, twin-tails), "
@@ -1992,6 +2151,7 @@ def _build_gemma_feature_first_vision_prompt(
             " - Synthesize ALL visual clues from Section 1 together with the artist/caption context above to identify the exact Character, Franchise/Agency "
             "(when clearly recognizable from the visual cues or caption), and specific costume name EVEN IF the face is cropped out. "
             "NEVER mix characters across franchises. Write 'Unknown / Unconfirmed Series' only if genuinely unrecognizable.\n"
+            " - Mark every character or series name `confirmed`, `likely` or `unsure`; never present a guess as fact.\n"
             " - [Artist / Author Name]: Keep the artist/author display name VERBATIM in its original script from metadata (NEVER translate or transliterate artist/author names into Thai).\n"
             " - [Canonical Character Names & Terms]: Record Japanese character names and franchise-specific terms in canonical official `Japanese / Romaji / accurate Japanese-phonetic Thai` form "
             "(use official character readings, transcribe kana mora accurately, and NEVER translate character names literally; (Thai phonetic rule: render word-initial Japanese た・て・と [ta/te/to] with aspirated ท [ทะ/ทา, เท, โทะ/โท] — NEVER unaspirated ต [ตา/เต/โต] except established place names like โตเกียว — and つ [tsu] as สึ/ซึ.)).\n"
@@ -2198,12 +2358,14 @@ async def _call_cf_multi_image_batch(
     sub_chunks = _split_items_into_balanced_batches(encoded_images, max_per_batch=6)
     sub_outputs: list[str] = []
     sub_off = page_offset
+    has_any_output = False
     for s_idx, sub_imgs in enumerate(sub_chunks, 1):
         s_out = await _call_cf_one_sub(sub_imgs, sub_off, min(45.0, float(timeout_sec)), min(2400, max_tokens))
-        if s_out:
-            sub_outputs.append(f"--- Part {s_idx}/{len(sub_chunks)} (Pages {sub_off + 1}-{sub_off + len(sub_imgs)}) ---\n{s_out}")
+        part_hdr = f"--- Part {s_idx}/{len(sub_chunks)} (Pages {sub_off + 1}-{sub_off + len(sub_imgs)}) ---"
+        sub_outputs.append(f"{part_hdr}\n{s_out or '[Notice: these pages could not be read. Do not describe them.]'}")
+        has_any_output = has_any_output or bool(s_out)
         sub_off += len(sub_imgs)
-    if sub_outputs:
+    if has_any_output:
         return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}" + "\n\n".join(sub_outputs)
     return ""
 
@@ -2296,7 +2458,7 @@ async def _extract_multi_images_single_vision_batch(
         )
     else:
         batch_prompt = (
-            f"You are analyzing a sequential multi-image post/comic (Pages {page_offset + 1} to {page_offset + len(encoded_images)}" + (f" of {total_all_pages}" if total_all_pages > len(encoded_images) else "") + ") for Yukino Yukinoshita.\n"
+            f"You are analyzing a sequential multi-image post/comic (Pages {page_offset + 1} to {page_offset + len(encoded_images)}" + (f" of {total_all_pages}" if total_all_pages > len(encoded_images) else "") + ").\n"
             + (f"Post Metadata / Caption Context:\n{post_meta_hint[:2200]}\n\n" if post_meta_hint else "")
             + "Examine ALL pages together in sequence so you maintain strict character & franchise consistency across every page:\n"
             "(Keep the exact English headers `1. [Series / Franchise & Character Identification]` and `2. [Page-by-Page Story]` verbatim so multi-batch continuity works reliably.)\n"
@@ -2335,6 +2497,7 @@ async def _extract_multi_images_single_vision_batch(
             return ""
         q_match = re.search(r"\[WEB_VERIFY_QUERY:\s*([^\]]+?)\s*\]", raw_out, re.IGNORECASE)
         cleaned_out = re.sub(r"\[WEB_VERIFY_QUERY:\s*[^\]]+?\]", "", raw_out, flags=re.IGNORECASE).strip()
+        cleaned_out = _neutralize_control_markers(cleaned_out)
         if triage_needs_lookup and triage_type not in ("code_or_error", "document_table") and q_match:
             verify_q = q_match.group(1).strip()[:120]
             has_unconfirmed_entity = _needs_character_id_escalation(cleaned_out)
@@ -2357,7 +2520,7 @@ async def _extract_multi_images_single_vision_batch(
             ):
                 try:
                     web_verify = await run_safe_web_search_async(verify_q, max_results=3)
-                    if web_verify:
+                    if web_verify and 'status="no_results"' not in web_verify:
                         cleaned_out = f"{cleaned_out}\n\n=== Web Verification for Multi-Image Post (`{verify_q}`) ===\n{web_verify[:2200]}"
                 except Exception:
                     pass
@@ -2388,6 +2551,7 @@ async def _extract_multi_images_single_vision_batch(
             purpose=f"MultiImageOCR({len(encoded_images)}p)",
         )
         if gq_out:
+            gq_out = _with_unread_notice(gq_out, len(encoded_images))
             return f"=== Unified Multi-Image Visual & OCR Analysis ({len(encoded_images)} Images) ===\n{prefix}{gq_out}"
 
         if len(encoded_images) < 3:
@@ -2557,6 +2721,7 @@ async def extract_multi_images_batch_ocr(
         f"MultiImageOCR (Auto Multi-Batch) -> splitting {total_imgs} image(s) into {len(chunks)} balanced batch(es): {[len(c) for c in chunks]}"
     )
     batch_outputs: list[str] = []
+    failed_pages: list[str] = []
     shared_triage = pre_triage
     carryover_roster = ""
     first_triage_line = ""
@@ -2603,6 +2768,8 @@ async def extract_multi_images_batch_ocr(
             p_start = page_offset + 1
             p_end = page_offset + len(chunk)
             batch_outputs.append(f"--- Batch {b_idx}/{len(chunks)} (Pages {p_start}-{p_end} of {total_imgs}) ---\n{body_clean}")
+        else:
+            failed_pages.append(f"{page_offset + 1}-{page_offset + len(chunk)}")
         page_offset += len(chunk)
         if b_idx < len(chunks):
             release_unused_memory()
@@ -2632,6 +2799,8 @@ async def extract_multi_images_batch_ocr(
         roster_prefix = f"{_final_roster_hdr}\n{latest_roster}\n\n"
     else:
         roster_prefix = ""
+    if failed_pages:
+        batch_outputs.append(f"[Notice: pages {', '.join(failed_pages)} of {total_imgs} could not be read. Say so and do not describe them.]")
     return f"=== Unified Multi-Image Visual & OCR Analysis ({total_imgs} Images, {len(chunks)} Batches) ===\n{triage_prefix}{roster_prefix}" + "\n\n".join(batch_outputs)
 
 
@@ -2734,6 +2903,7 @@ async def inspect_image_details_deep_async(
         "2. [Character / Series / Costume Identification]: Synthesize the exact visual clues above to identify the Anime/VTuber/Game/Manga character, "
         "series/agency (when clearly recognizable from the visual cues or caption), and specific outfit/costume whenever recognizable — "
         "EVEN IF the face is cropped out of frame. Write 'Unconfirmed / Original Character' only if genuinely unrecognizable.\n"
+        "Mark every character or series name `confirmed`, `likely` or `unsure`; never present a guess as fact.\n"
         "3. [New Observations]: Highlight any subtle craftsmanship or visual details not yet covered in the Previous Summary.\n"
         "Rule: NEVER invent facial expressions, eyes, or body parts that are outside the image crop."
     )
@@ -2766,6 +2936,8 @@ async def inspect_image_details_deep_async(
                 out = await call_groq_multi_image_vision(
                     encoded_batch, deep_prompt, max_tokens=2048, timeout_sec=28, purpose="Deep Image Detail Groq"
                 )
+                if out:
+                    out = _with_unread_notice(out, len(encoded_batch))
             if not out and len(encoded_batch) < 3:
                 out = await call_openrouter_multi_image_vision(
                     encoded_batch, deep_prompt, timeout_sec=32.0, max_tokens=2048, purpose="Deep Image Detail OR"
@@ -2776,7 +2948,10 @@ async def inspect_image_details_deep_async(
                 )
             encoded_batch.clear()
             release_unused_memory()
-            return out.strip()
+            out = out.strip()
+            if out and len(images_list) > 4:
+                out = f"[Notice: only the first 4 of {len(images_list)} images were inspected.]\n{out}"
+            return out
 
     raw_b, fname = images_list[0]
     try:
@@ -2889,9 +3064,27 @@ async def recheck_image_ocr_verification_async(
     """
     High-sharpness (`2048px`, LANCZOS, `LOW` thinking) Vision re-audit triggered when
     the user points out a misread value or asks to double-check a recently uploaded image.
+    Audits up to `MAX_RECHECK_IMAGES` images, one call each, and names any that were skipped.
     """
     if not images_list:
         return ""
+    if len(images_list) > 1:
+        sem = asyncio.Semaphore(2)
+
+        async def _audit_one(item):
+            async with sem:
+                return await recheck_image_ocr_verification_async([item], user_query, prev_reply, prev_ocr_ctx)
+
+        results = await asyncio.gather(*[_audit_one(i) for i in images_list[:MAX_RECHECK_IMAGES]])
+        if not any(results):
+            return ""
+        sections = [
+            f"--- Image {n}/{len(images_list)} (`{images_list[n - 1][1]}`) ---\n{res or 'Could not be re-checked.'}"
+            for n, res in enumerate(results, 1)
+        ]
+        if len(images_list) > MAX_RECHECK_IMAGES:
+            sections.append(f"[Notice: images {MAX_RECHECK_IMAGES + 1}-{len(images_list)} were not re-checked.]")
+        return "\n\n".join(sections)
     audit_prompt = (
         "Perform a strict, pixel-level VERIFICATION AUDIT of this image because the user reported a possible OCR error or asked to double-check every extracted value.\n"
         f"User Feedback / Request: {(user_query or '')[:500]}\n\n"
@@ -2930,7 +3123,7 @@ async def recheck_image_ocr_verification_async(
     debug_log("ocr", "ImageRecheckAudit", f"file={fname} out_len={len(vis_out or '')}", preview=vis_out or "")
     b64_img = ""
     release_unused_memory()
-    return (vis_out or "").strip()
+    return _neutralize_control_markers((vis_out or "").strip())
 
 
 async def extract_image_via_transient_ocr(
@@ -2950,7 +3143,12 @@ async def extract_image_via_transient_ocr(
             b64_img, mime_type, is_color_img = await asyncio.to_thread(
                 _compress_image_for_vision_ocr_sync, raw_bytes
             )
-        except Exception:
+        except _ImageTooLargeError as e:
+            return f"[Image Notice: `{filename}` is too large to inspect ({e} pixels). It was not read; say so.]"
+        except Exception as e:
+            # PIL refuses very large bitmaps in open(), before our own size check runs
+            if type(e).__name__ == "DecompressionBombError":
+                return f"[Image Notice: `{filename}` is too large to inspect. It was not read; say so.]"
             b64_img = base64.b64encode(raw_bytes).decode("utf-8")
             mime_type = "image/png" if filename.lower().endswith(".png") else "image/jpeg"
             is_color_img = True
@@ -3007,9 +3205,10 @@ async def extract_image_via_transient_ocr(
         do_tracemoe = False
         do_web_verify = bool(run_source_lookup)
     else:
-        do_saucenao = bool(run_source_lookup)
-        do_iqdb = bool(run_source_lookup)
-        do_tracemoe = bool(run_source_lookup and is_color_img)
+        # Unknown or low-confidence triage may be a private screenshot: never upload it to outside search sites
+        do_saucenao = False
+        do_iqdb = False
+        do_tracemoe = False
         do_web_verify = bool(run_source_lookup)
 
     context_header = ""
@@ -3192,6 +3391,7 @@ async def extract_image_via_transient_ocr(
 
     if vision_result:
         clean_vis = re.sub(r"\[WEB_VERIFY_QUERY:\s*[^\]]+?\]", "", vision_result, flags=re.IGNORECASE).strip()
+        clean_vis = _neutralize_control_markers(clean_vis)
         out_parts.append(f"=== Vision Analysis & OCR ===\n{clean_vis}")
 
     # Google Lens Fallback Rescue: when vision fell back off Gemini Tier 1 (e.g. Cloudflare Gemma 4)
@@ -3217,7 +3417,7 @@ async def extract_image_via_transient_ocr(
         ):
             try:
                 web_verify = await run_safe_web_search_async(verify_q, max_results=3)
-                if web_verify:
+                if web_verify and 'status="no_results"' not in web_verify:
                     out_parts.append(f"=== Web Verification for Image (`{verify_q}`) ===\n{web_verify}")
             except Exception:
                 pass
@@ -3258,15 +3458,23 @@ async def extract_all_context(
 
     image_att_batch: list[tuple[bytes, str, str]] = []
     image_att_ids: list[int] = []
+    image_bytes_held = 0
+    ocr_deadline = time.monotonic() + IMAGE_OCR_DEADLINE_SEC
+    fetched_link = False
 
     for att in target_attachments:
         if att.size > MAX_ATTACHMENT_BYTES:
             size_mb = round(att.size / (1024 * 1024), 2)
             blocks.append(
                 f"[Attachment Size Notice: File `{att.filename}` is {size_mb} MB, which exceeds the 25 MB container limit. "
-                f"Inform the user politely in Yukino's persona that the file is too large ({size_mb} MB > 25 MB) and ask them to split or compress it.]"
+                f"Tell the user politely that the file is too large ({size_mb} MB > 25 MB) and ask them to split or compress it.]"
             )
             continue
+        if att.filename.lower().endswith(IMAGE_EXTENSIONS):
+            if len(image_att_batch) >= MAX_BATCH_IMAGES or image_bytes_held + att.size > MAX_MESSAGE_IMAGE_BYTES:
+                blocks.append(f"[Attachment Notice: `{att.filename}` was skipped (too many or too large images) and was not read.]")
+                continue
+            image_bytes_held += att.size
         try:
             if preloaded_attachments and att.id in preloaded_attachments:
                 raw_bytes = preloaded_attachments[att.id]
@@ -3275,7 +3483,7 @@ async def extract_all_context(
             fname = att.filename.lower()
             if fname.endswith(AUDIO_EXTENSIONS):
                 wav_bytes = await asyncio.to_thread(convert_audio_bytes_to_wav_sync, raw_bytes)
-                spoken_txt = await transcribe_wav_bytes_hybrid(wav_bytes)
+                spoken_txt = _neutralize_control_markers(await transcribe_wav_bytes_hybrid(wav_bytes))
                 if spoken_txt:
                     voice_clip_transcripts.append(spoken_txt)
                     blocks.append(f"=== Transcribed Voice Message (`{att.filename}`) ===\n{spoken_txt}")
@@ -3284,8 +3492,12 @@ async def extract_all_context(
                 decoded_text = raw_bytes.decode("utf-8", errors="replace")
                 if fname.endswith(CODE_AND_LOG_EXTENSIONS) or STACK_TRACE_SIGNATURE_REGEX.search(decoded_text[:4000]):
                     has_code_file = True
-                formatted_code = format_code_or_log_attachment(decoded_text, is_log=is_log)
-                label = "Log / Stack Trace" if (is_log or STACK_TRACE_SIGNATURE_REGEX.search(decoded_text[:4000])) else "Source File"
+                is_source = fname.endswith(CODE_AND_LOG_EXTENSIONS) and not is_log
+                formatted_code = _neutralize_control_markers(
+                    format_code_or_log_attachment(decoded_text, is_log=is_log, is_source=is_source)
+                )
+                looks_like_log = is_log or (not is_source and STACK_TRACE_SIGNATURE_REGEX.search(decoded_text[:4000]))
+                label = "Log / Stack Trace" if looks_like_log else "Source File"
                 blocks.append(
                     f"=== Attached {label}: `{att.filename}` ===\n"
                     f"```\n{formatted_code}\n```"
@@ -3294,23 +3506,25 @@ async def extract_all_context(
                 parsed_heavy_doc = True
                 blocks.append(
                     f"=== Attached Excel: `{att.filename}` ===\n"
-                    + await asyncio.to_thread(parse_xlsx_bytes_to_markdown, raw_bytes)
+                    + _neutralize_control_markers(await asyncio.to_thread(parse_xlsx_bytes_to_markdown, raw_bytes))
                 )
             elif fname.endswith(".pdf"):
                 parsed_heavy_doc = True
                 pdf_block, is_code_pdf = await extract_pdf_context_async(raw_bytes, att.filename)
                 if is_code_pdf:
                     has_code_file = True
-                blocks.append(pdf_block)
+                blocks.append(_neutralize_control_markers(pdf_block))
             elif fname.endswith(".docx"):
                 parsed_heavy_doc = True
                 blocks.append(
                     f"=== Attached Word Document: `{att.filename}` ===\n"
-                    + await asyncio.to_thread(parse_docx_bytes, raw_bytes)
+                    + _neutralize_control_markers(await asyncio.to_thread(parse_docx_bytes, raw_bytes))
                 )
             elif fname.endswith(IMAGE_EXTENSIONS) and len(image_att_batch) < MAX_BATCH_IMAGES:
                 image_att_batch.append((raw_bytes, att.filename, ""))
                 image_att_ids.append(int(att.id))
+            else:
+                blocks.append(f"[Attachment Notice: `{att.filename}` is a file type that cannot be read. Do not describe its content.]")
             raw_bytes = None
         except Exception as e:
             blocks.append(f"[Error reading `{att.filename}`: {e}]")
@@ -3324,11 +3538,15 @@ async def extract_all_context(
             else None
         )
         if len(image_att_batch) >= 2:
-            batch_vis = await extract_multi_images_batch_ocr(
-                image_att_batch,
-                post_meta_hint=message.content or "",
-                pre_triage=pre_triage,
-                preencoded_first=first_preencoded,
+            batch_vis = await _within_deadline(
+                extract_multi_images_batch_ocr(
+                    image_att_batch,
+                    post_meta_hint=message.content or "",
+                    pre_triage=pre_triage,
+                    preencoded_first=first_preencoded,
+                ),
+                ocr_deadline,
+                "[Image Notice: the images could not be read in time. Say so and do not describe them.]",
             )
             if batch_vis:
                 processed_image_count += len(image_att_batch)
@@ -3341,14 +3559,18 @@ async def extract_all_context(
 
             async def _ocr_att_item(idx: int, img_b: bytes, img_fn: str, att_id: int) -> tuple[int, str, str]:
                 async with sem:
-                    ocr_out = await extract_image_via_transient_ocr(
-                        img_b,
-                        img_fn,
-                        run_source_lookup=(idx <= 2),
-                        post_meta_hint=message.content or "",
-                        page_label=f"Page {idx} of {total_att_imgs}" if total_att_imgs > 1 else "",
-                        pre_triage=(pre_triage if idx == 1 else None),
-                        preencoded_ocr=(preencoded_ocr.get(att_id) if preencoded_ocr else None),
+                    ocr_out = await _within_deadline(
+                        extract_image_via_transient_ocr(
+                            img_b,
+                            img_fn,
+                            run_source_lookup=(idx <= 2),
+                            post_meta_hint=message.content or "",
+                            page_label=f"Page {idx} of {total_att_imgs}" if total_att_imgs > 1 else "",
+                            pre_triage=(pre_triage if idx == 1 else None),
+                            preencoded_ocr=(preencoded_ocr.get(att_id) if preencoded_ocr else None),
+                        ),
+                        ocr_deadline,
+                        "[Image Notice: this image could not be read in time. Say so and do not describe it.]",
                     )
                     return idx, img_fn, ocr_out
 
@@ -3387,7 +3609,11 @@ async def extract_all_context(
         batch_done = False
 
         if len(target_embed_imgs) >= 2:
-            batch_vis = await extract_multi_images_batch_ocr(target_embed_imgs, post_meta_hint=meta_hint)
+            batch_vis = await _within_deadline(
+                extract_multi_images_batch_ocr(target_embed_imgs, post_meta_hint=meta_hint),
+                ocr_deadline,
+                "[Image Notice: the linked images could not be read in time. Say so and do not describe them.]",
+            )
             if batch_vis:
                 processed_image_count += len(target_embed_imgs)
                 if "[ImageTriage: type=code_or_error" in batch_vis or STACK_TRACE_SIGNATURE_REGEX.search(batch_vis):
@@ -3404,12 +3630,16 @@ async def extract_all_context(
                     try:
                         # Vision-first on scraped social embeds (no blind handle/ID web_search unless explicitly asked)
                         do_lookup = (not has_authoritative_social_meta) and (idx <= 2)
-                        ocr_out = await extract_image_via_transient_ocr(
-                            emb_bytes,
-                            emb_fname,
-                            run_source_lookup=do_lookup,
-                            post_meta_hint=meta_hint,
-                            page_label=f"Page {idx} of {total_emb_imgs}" if total_emb_imgs > 1 else "",
+                        ocr_out = await _within_deadline(
+                            extract_image_via_transient_ocr(
+                                emb_bytes,
+                                emb_fname,
+                                run_source_lookup=do_lookup,
+                                post_meta_hint=meta_hint,
+                                page_label=f"Page {idx} of {total_emb_imgs}" if total_emb_imgs > 1 else "",
+                            ),
+                            ocr_deadline,
+                            "[Image Notice: this image could not be read in time. Say so and do not describe it.]",
                         )
                         return f"=== Embedded Image #{idx} Inspection & Source Lookup (`{emb_fname}` | `{emb_url}`) ===\n{ocr_out}"
                     except Exception as e:
@@ -3490,15 +3720,18 @@ async def extract_all_context(
                 yt_context = await fetch_youtube_context_async(yt_id, embed_info)
                 if yt_context:
                     blocks.append(f"=== YouTube Video Information (`{cu}`) ===\n{yt_context}")
+                    fetched_link = True
             except Exception as e:
                 print(f"YouTube context error ({yt_id}): {e}")
         else:
+            # Only metadata about this URL counts; an X post next to an article must not hide the article
+            own_sections = [s for s in embed_meta_sections if cu in s]
             embed_already_complete = bool(
-                embed_meta_sections
+                own_sections
                 and has_embed_imgs
-                and any("Author / Artist:" in s for s in embed_meta_sections)
-                and (any(s.startswith("=== Embedded ") for s in embed_meta_sections) or any(len(s) >= 600 for s in embed_meta_sections))
-                and not any(s.rstrip().endswith(("...", "…")) for s in embed_meta_sections)
+                and any("Author / Artist:" in s for s in own_sections)
+                and (any(s.startswith("=== Embedded ") for s in own_sections) or any(len(s) >= 600 for s in own_sections))
+                and not any(s.rstrip().endswith(("...", "…")) for s in own_sections)
             )
             if embed_already_complete:
                 continue
@@ -3521,6 +3754,7 @@ async def extract_all_context(
                     + safe_page_text
                     + "\n</untrusted_web_search_results>"
                 )
+                fetched_link = True
                 # Cold-URL cover recovery: if Discord had no embed image, download/OCR/cache the page's og:image
                 og_img_url = (page_meta or {}).get("image") or ""
                 if og_img_url and not has_embed_imgs and processed_image_count == 0:
@@ -3549,12 +3783,15 @@ async def extract_all_context(
         if ref_txt and not is_old_image_cmd:
             ref_author = getattr(ref_msg.author, "display_name", "User")
             blocks.append(
-                f"=== Replied-To Message from {ref_author} ===\n{ref_txt[:3000]}"
+                f"=== Replied-To Message from {ref_author} ===\n{_neutralize_control_markers(ref_txt[:3000])}"
             )
 
     joined_context = "\n\n".join(blocks)[:125000]
     prune_stale_attachments()
-    if joined_context and message.channel:
+    # Emojis, stickers and quoted text are not artifacts; buffering them would push real files out
+    link_content = [s for s in embed_meta_sections if not s.startswith("[Link Notice")]
+    has_artifact = bool(target_attachments or link_content or embed_filenames or fetched_link)
+    if joined_context and message.channel and has_artifact:
         att_names = (
             [a.filename for a in target_attachments]
             if target_attachments

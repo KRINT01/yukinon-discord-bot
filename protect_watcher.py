@@ -4,8 +4,8 @@ UniFi Protect Phase 2 — Scheduled Bot Vision Watch Loop:
   - Layer 1: OpenCV (or Pillow fallback) luminance-normalized motion gate with top-12% OSD
     clock & bottom-right watermark masking, IR lighting-shift guard, and PTZ global-shift guard.
   - Layer 2: Periodic static sweep (non-PTZ outdoor cameras) comparing against saved baseline notes.
-  - Gemma 4 Vision structured JSON classifier (Google AI Studio 31B -> 26B with 8s timeout &
-    120s cooldown -> Cloudflare `@cf/google/gemma-4-26b-a4b-it` capped at 250 fallback calls/day).
+  - Gemma 4 Vision structured JSON classifier (Google AI Studio 26B -> 31B with 12s timeout &
+    cooldowns of 300s on 5xx, 90s on timeout, 60s on 429 -> Cloudflare `@cf/google/gemma-4-26b-a4b-it` capped at 250 fallback calls/day).
   - Anti-spam per-(camera, category) cooldown with human-count & severity escalation.
   - Strictly owner-only `!watch` commands and interactive Discord alert buttons.
   - All snapshots stay transient in RAM (never written to disk or channel attachment history).
@@ -34,14 +34,17 @@ from persona import is_owner_user, sanitize_yukino_output
 from unifi_protect import (
     GROUP_LABELS_TH,
     VALID_CAMERA_GROUPS,
-    _sanitize_inline_code,
     call_protect_gemma_vision_async,
+    chat_error_line,
     fetch_camera_snapshot_async,
     inspect_camera_snapshot_with_gemma_async,
+    is_channel_exposed,
     is_protect_configured,
     list_cameras_async,
+    private_reply_ctx,
     resolve_camera_target,
 )
+import unifi_protect
 
 VALID_WATCH_MODES = ("off", "home", "night", "away")
 VALID_WATCH_TARGETS = ("human", "foreign_object", "vehicle", "animal")
@@ -93,7 +96,19 @@ DEFAULT_WATCH_CONFIG = {
     "camera_settings": {},   # cam_id -> {schedule, interval_sec, sensitivity, cooldown_min, sweep_min, targets, overlay, zone}
     "ptz_cameras": {},       # cam_id -> bool
     "baseline_notes": {},    # cam_id -> list[str]
+    "schedules_once": {},    # group -> "HH.MM-HH.MM once@YYYY-MM-DD", on top of `schedules`
+    "snoozed_until": {},     # cam_id -> wall time.time()
+    "cf_used": {},           # {"date": "YYYY-MM-DD", "count": n} reserved CF fallback calls
 }
+
+# Vision retry delays after a failed check; after the last one only new motion retries
+VISION_RETRY_DELAYS_SEC = (0.0, 60.0, 180.0, 300.0)
+VISION_DEGRADED_AFTER_FAILS = 3
+SEND_RETRY_LIMIT = 3
+SKIP_NOTICE_AFTER_SEC = 300.0
+CAMERA_PROBLEM_AFTER_COUNT = 3
+ARMED_CAMERA_LIST_MAX_AGE_SEC = 60.0
+CF_RESERVE_BLOCK = 10
 
 _TIME_RANGE_RE = re.compile(
     r"^\s*(\d{1,2})[:.](\d{2})\s*(?:-|–|ถึง|to)\s*(\d{1,2})[:.](\d{2})\s*$",
@@ -137,6 +152,13 @@ _last_alert_state: dict[tuple[str, str], dict] = {}       # (cam_id, category) -
 _camera_snoozed_until: dict[str, float] = {}              # cam_id -> wall time.time()
 _camera_fail_backoff_until: dict[str, float] = {}         # cam_id -> monotonic ts
 _camera_consec_errors: dict[str, int] = {}
+_camera_blank_count: dict[str, int] = {}
+_camera_problem: dict[str, str] = {}                      # cam_id -> problem already reported
+_pending_vision: dict[str, dict] = {}                     # cam_id -> {"fails": int, "next": monotonic ts}
+_send_fail_count: dict[str, int] = {}
+_notices_sent: set[str] = set()                           # one-off monitoring notices
+_skip_state: dict = {"reason": "", "since": 0.0, "since_th": ""}
+_cf_restored_date: str = ""
 
 _daily_stats: dict = {
     "date": "",
@@ -426,7 +448,8 @@ def normalize_watch_config(raw: dict | None) -> dict:
         cfg["mode"] = mode
 
     try:
-        cfg["alert_channel_id"] = max(0, int(raw.get("alert_channel_id") or 0))
+        # -1 = owner cleared the channel, so the env fallback stays off too
+        cfg["alert_channel_id"] = max(-1, int(raw.get("alert_channel_id") or 0))
     except Exception:
         cfg["alert_channel_id"] = 0
 
@@ -557,6 +580,26 @@ def normalize_watch_config(raw: dict | None) -> dict:
                     clean_bn[s_cid] = cleaned[-10:]
         cfg["baseline_notes"] = clean_bn
 
+    if isinstance(raw.get("schedules_once"), dict):
+        for grp in VALID_CAMERA_GROUPS:
+            val = str(raw["schedules_once"].get(grp) or "").strip()
+            if val and is_valid_schedule_spec(val):
+                cfg["schedules_once"][grp] = normalize_schedule_spec(val)
+
+    if isinstance(raw.get("snoozed_until"), dict):
+        for cid, ts in raw["snoozed_until"].items():
+            try:
+                cfg["snoozed_until"][str(cid)] = float(ts)
+            except (TypeError, ValueError):
+                pass
+
+    cf_used = raw.get("cf_used")
+    if isinstance(cf_used, dict):
+        try:
+            cfg["cf_used"] = {"date": str(cf_used.get("date") or ""), "count": max(0, int(cf_used.get("count") or 0))}
+        except (TypeError, ValueError):
+            pass
+
     return cfg
 
 
@@ -579,6 +622,53 @@ async def save_watch_config(watch_cfg: dict) -> dict:
     full_cfg["watch"] = clean
     await save_protect_config(full_cfg)
     return clean
+
+
+async def update_watch_config(mutate) -> dict:
+    """
+    Applies one change to the latest saved config. There is no await between the read and the
+    assignment inside `save_protect_config`, so concurrent changes cannot be overwritten.
+    """
+    cfg = get_watch_config()
+    mutate(cfg)
+    return await save_watch_config(cfg)
+
+
+def _restore_snoozes(watch_cfg: dict) -> None:
+    now_wall = time.time()
+    for cid, until in (watch_cfg.get("snoozed_until") or {}).items():
+        if until > now_wall:
+            _camera_snoozed_until[cid] = max(until, _camera_snoozed_until.get(cid, 0.0))
+
+
+async def _set_snooze(cam_ids: list[str], until: float | None) -> None:
+    for cid in cam_ids:
+        if until is None:
+            _camera_snoozed_until.pop(cid, None)
+        else:
+            _camera_snoozed_until[cid] = until
+
+    def _apply(cfg: dict) -> None:
+        now_wall = time.time()
+        saved = {c: t for c, t in (cfg.get("snoozed_until") or {}).items() if t > now_wall}
+        for cid in cam_ids:
+            if until is None:
+                saved.pop(cid, None)
+            else:
+                saved[cid] = until
+        cfg["snoozed_until"] = saved
+
+    try:
+        await update_watch_config(_apply)
+    except Exception as e:
+        api_log(f"ProtectWatch -> could not persist snooze: {str(e)[:120]}")
+
+
+def _group_schedule_active(watch_cfg: dict, grp: str, sched: str, now_dt: datetime | None) -> bool:
+    once = (watch_cfg.get("schedules_once") or {}).get(grp)
+    if once and is_time_in_schedule(once, now_dt):
+        return True
+    return is_time_in_schedule(sched, now_dt)
 
 
 def is_camera_ptz(cam: dict, watch_cfg: dict) -> bool:
@@ -642,6 +732,11 @@ def prune_expired_once_schedules(watch_cfg: dict, now_dt: datetime | None = None
         if val and is_schedule_expired(val, dt):
             scheds[grp] = DEFAULT_WATCH_CONFIG["schedules"][grp]
             changed = True
+    once_map = watch_cfg.get("schedules_once") or {}
+    for grp in list(once_map.keys()):
+        if is_schedule_expired(once_map[grp], dt):
+            once_map.pop(grp, None)
+            changed = True
     return changed
 
 
@@ -679,28 +774,24 @@ def is_camera_armed_now(cam: dict, watch_cfg: dict, now_dt: datetime | None = No
     if mode == "home":
         if grp == "outdoor":
             sched = schedules.get("outdoor") or "22.00-06.00"
-            return is_time_in_schedule(sched, now_dt), f"home/outdoor({sched})"
+            return _group_schedule_active(watch_cfg, "outdoor", sched, now_dt), f"home/outdoor({sched})"
         if grp == "indoor":
             return False, "home/indoor=off"
         if ov == "on":
             sched = schedules.get("outdoor") or "22.00-06.00"
-            return is_time_in_schedule(sched, now_dt), "override=on"
+            return _group_schedule_active(watch_cfg, "outdoor", sched, now_dt), "override=on"
         return False, "unassigned"
 
     if mode == "night":
         if grp == "outdoor":
             sched = schedules.get("outdoor") or "22.00-06.00"
-            if sched == "off":
-                sched = "22.00-06.00"
-            return is_time_in_schedule(sched, now_dt), f"night/outdoor({sched})"
+            return _group_schedule_active(watch_cfg, "outdoor", sched, now_dt), f"night/outdoor({sched})"
         if grp == "indoor":
             sched = schedules.get("indoor") or "23.00-06.00"
-            if sched == "off":
-                sched = "23.00-06.00"
-            return is_time_in_schedule(sched, now_dt), f"night/indoor({sched})"
+            return _group_schedule_active(watch_cfg, "indoor", sched, now_dt), f"night/indoor({sched})"
         if ov == "on":
             sched = schedules.get("outdoor") or "22.00-06.00"
-            return is_time_in_schedule(sched, now_dt), "override=on"
+            return _group_schedule_active(watch_cfg, "outdoor", sched, now_dt), "override=on"
         return False, "unassigned"
 
     return False, "unknown_mode"
@@ -1016,7 +1107,7 @@ def _build_detection_prompt(
         '  "animal_detected": true/false,\n'
         '  "alert_categories": ["human" | "foreign_object" | "vehicle" | "animal"],\n'
         '  "severity": "none" | "low" | "medium" | "high",\n'
-        '  "summary_th": "สรุปสั้นๆ 1-2 ประโยคด้วยภาษาพูดธรรมชาติของยูกิโนะ (สุภาพ คมคาย ลงท้ายค่ะ/นะคะ ไม่ใช้ภาษาทางการแบบรายงาน รปภ. และไม่ใส่อิโมจิ เช่น มีคนเดินอยู่ใกล้ประตูรั้ว 1 คนค่ะ หรือ หน้าบ้านเรียบร้อยดี ไม่มีอะไรผิดปกติค่ะ)",\n'
+        '  "summary_th": "สรุปสั้นๆ 1-2 ประโยคถึงสิ่งที่เห็นในภาพนี้จริง ด้วยภาษาพูดธรรมชาติของยูกิโนะ (สุภาพ คมคาย ลงท้ายค่ะ/นะคะ ไม่ใช้ภาษาทางการแบบรายงาน รปภ. และไม่ใส่อิโมจิ)",\n'
         '  "objects_seen": ["short English/Thai tags of key visible non-human objects"],\n'
         '  "detections": [{"label": "human|foreign_object|vehicle|animal", "confidence": 0.0-1.0, "box_2d": [ymin, xmin, ymax, xmax]}] (0-1000 normalized tight bounding boxes for detected targets; empty [] if none)\n'
         "}"
@@ -1470,6 +1561,23 @@ def render_zone_preview_jpeg_sync(
     except Exception:
         return jpeg_bytes
 
+def _as_bool(value) -> bool:
+    return value is True or str(value).strip().lower() in ("true", "1")
+
+
+def _salvage_detection_flags(text: str) -> dict:
+    """Recovers the detection flags from a truncated reply; empty unless a target was detected."""
+    data: dict = {}
+    for key in ("human_detected", "foreign_object_detected", "vehicle_detected", "animal_detected"):
+        if re.search(rf'"{key}"\s*:\s*"?true\b', text, re.IGNORECASE):
+            data[key] = True
+    if data:
+        m_cnt = re.search(r'"human_count"\s*:\s*"?(\d+)', text)
+        if m_cnt:
+            data["human_count"] = int(m_cnt.group(1))
+    return data
+
+
 def parse_vision_detection_json(raw_text: str) -> dict:
     """Safely parses Gemma 4 Vision JSON detection output into a normalized dict."""
     default = {
@@ -1489,16 +1597,18 @@ def parse_vision_detection_json(raw_text: str) -> dict:
         return default
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", str(raw_text).strip(), flags=re.IGNORECASE)
     m = re.search(r"\{[\s\S]*\}", cleaned)
-    if not m:
-        return default
-    try:
-        data = json.loads(m.group(0))
-        if not isinstance(data, dict):
+    data = None
+    if m:
+        try:
+            data = json.loads(m.group(0))
+        except Exception:
+            data = None
+    if not isinstance(data, dict):
+        data = _salvage_detection_flags(cleaned)
+        if not data:
             return default
-    except Exception:
-        return default
 
-    human_det = bool(data.get("human_detected"))
+    human_det = _as_bool(data.get("human_detected"))
     try:
         human_cnt = max(0, int(data.get("human_count") or (1 if human_det else 0)))
     except Exception:
@@ -1506,9 +1616,9 @@ def parse_vision_detection_json(raw_text: str) -> dict:
     if human_cnt > 0:
         human_det = True
 
-    foreign_det = bool(data.get("foreign_object_detected"))
-    vehicle_det = bool(data.get("vehicle_detected"))
-    animal_det = bool(data.get("animal_detected"))
+    foreign_det = _as_bool(data.get("foreign_object_detected"))
+    vehicle_det = _as_bool(data.get("vehicle_detected"))
+    animal_det = _as_bool(data.get("animal_detected"))
 
     cats: list[str] = []
     raw_cats = data.get("alert_categories")
@@ -1550,9 +1660,31 @@ def parse_vision_detection_json(raw_text: str) -> dict:
 
 
 def _can_use_cf_background_budget(watch_cfg: dict) -> bool:
+    global _cf_restored_date
     _reset_daily_stats_if_needed()
+    today = _daily_stats["date"]
+    if _cf_restored_date != today:
+        _cf_restored_date = today
+        used = watch_cfg.get("cf_used") or {}
+        if used.get("date") == today:
+            _daily_stats["vision_cf"] = max(int(_daily_stats.get("vision_cf", 0)), int(used.get("count") or 0))
     cap = int(watch_cfg.get("cf_daily_cap", 250))
     return int(_daily_stats.get("vision_cf", 0)) < cap
+
+
+async def _reserve_cf_budget() -> None:
+    """Persists the CF count in blocks, so a restart never undercounts and saves stay rare."""
+    today = _daily_stats["date"]
+    used = int(_daily_stats["vision_cf"])
+    try:
+        saved = get_watch_config().get("cf_used") or {}
+        if saved.get("date") == today and int(saved.get("count") or 0) >= used:
+            return
+        await update_watch_config(
+            lambda c: c.update({"cf_used": {"date": today, "count": used + CF_RESERVE_BLOCK - 1}})
+        )
+    except Exception as e:
+        api_log(f"ProtectWatch -> could not persist CF count: {str(e)[:120]}")
 
 
 async def classify_camera_frame_async(
@@ -1584,7 +1716,8 @@ async def classify_camera_frame_async(
         jpeg_bytes,
         prompt,
         cam_name=cam["name"],
-        max_output_tokens=480,
+        max_output_tokens=800,
+        response_json=True,
         max_dim=1024,
         provider_mode=prov_mode,
         allow_cf_fallback=allow_cf,
@@ -1592,6 +1725,7 @@ async def classify_camera_frame_async(
     )
     if used_model.startswith("cf/"):
         _daily_stats["vision_cf"] += 1
+        await _reserve_cf_budget()
     else:
         _daily_stats["vision_google"] += 1
 
@@ -1691,15 +1825,43 @@ def _format_alert_embed(
     return embed
 
 
+_HUMAN_TAG_RE = re.compile(r"\b(?:person|people|human|man|men|woman|women|intruder)s?\b|บุคคล|คน", re.IGNORECASE)
+
+
+def _downscale_jpeg_sync(jpeg_bytes: bytes, max_dim: int = 1280) -> bytes:
+    """Shrinks the frame an alert view keeps in RAM (Vision only uses this size anyway)."""
+    try:
+        from PIL import Image
+
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            if max(im.size) <= max_dim:
+                return jpeg_bytes
+            rgb = im.convert("RGB")
+            rgb.thumbnail((max_dim, max_dim))
+            buf = io.BytesIO()
+            rgb.save(buf, format="JPEG", quality=82)
+            return buf.getvalue()
+    except Exception:
+        return jpeg_bytes
+
+
 class ProtectAlertView(discord.ui.View):
     """Owner-only interactive controls attached to every Phase 2 security alert."""
 
-    def __init__(self, cam: dict, alert_jpeg: bytes, detected_objects: list[str], summary_th: str = ""):
+    def __init__(
+        self,
+        cam: dict,
+        alert_jpeg: bytes,
+        detected_objects: list[str],
+        summary_th: str = "",
+        categories: list[str] | None = None,
+    ):
         super().__init__(timeout=1800)
         self.cam = dict(cam)
         self.alert_jpeg = alert_jpeg
         self.detected_objects = list(detected_objects or [])
         self.summary_th = summary_th
+        self.categories = list(categories or [])
         self.message: discord.Message | None = None
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -1722,40 +1884,45 @@ class ProtectAlertView(discord.ui.View):
     async def baseline_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer(ephemeral=True)
         try:
-            watch_cfg = get_watch_config()
-            bn_map = dict(watch_cfg.get("baseline_notes") or {})
-            cur_notes = list(bn_map.get(self.cam["id"]) or [])
-            non_human_objs = [
-                o for o in self.detected_objects
-                if not any(h in o.lower() for h in ("person", "human", "man", "woman", "people", "บุคคล", "คน"))
-            ]
-            note_text = ", ".join(non_human_objs[:4]) if non_human_objs else (self.summary_th[:90] or "normal scene object")
-            if note_text and note_text not in cur_notes:
-                cur_notes.append(note_text[:120])
-                bn_map[self.cam["id"]] = cur_notes[-10:]
-                watch_cfg["baseline_notes"] = bn_map
-                await save_watch_config(watch_cfg)
+            cam_id = self.cam["id"]
+            tags = [o for o in self.detected_objects if not _HUMAN_TAG_RE.search(o)]
+            if "human" in self.categories or not tags:
+                await interaction.followup.send(
+                    "ภาพนี้ฉันเลือกเองไม่ได้ว่าอะไรคือของปกติค่ะ ช่วยพิมพ์บอกเองนะคะ: "
+                    f"`!watch baseline {self.cam.get('index', self.cam['name'])} add <สิ่งของที่อยู่ประจำ>`",
+                    ephemeral=True,
+                )
+                return
+            note_text = ", ".join(tags[:4])[:120]
+
+            def _add_note(cfg: dict) -> None:
+                notes = list(cfg["baseline_notes"].get(cam_id) or [])
+                if note_text not in notes:
+                    notes.append(note_text)
+                cfg["baseline_notes"][cam_id] = notes[-10:]
+
+            await update_watch_config(_add_note)
             await interaction.followup.send(
                 f"จำสภาพปกติของกล้อง **`{self.cam['name']}`** ไว้ให้แล้วค่ะ: `{note_text}`\n"
-                "-# รอบหน้าฉันจะไม่เตือนเรื่องนี้อีกนะคะ (ดูหรือแก้ได้ที่ `!watch baseline`)",
+                "-# รอบหน้าฉันจะไม่นับสิ่งนี้เป็นของแปลกปลอมอีกนะคะ (ดูหรือแก้ได้ที่ `!watch baseline`)",
                 ephemeral=True,
             )
         except Exception as e:
-            await interaction.followup.send(f"บันทึกสภาพปกติไม่สำเร็จค่ะ: {e}", ephemeral=True)
+            await interaction.followup.send(f"บันทึกสภาพปกติไม่สำเร็จค่ะ {chat_error_line(e, 'WatchBaselineBtn')}", ephemeral=True)
 
     @discord.ui.button(label="ดูภาพล่าสุด", emoji="🔄", style=discord.ButtonStyle.primary)
     async def latest_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
         await interaction.response.defer()
         try:
             raw_b, meta = await fetch_camera_snapshot_async(self.cam["id"], high_quality=True)
-            self.alert_jpeg = raw_b
+            self.alert_jpeg = await asyncio.to_thread(_downscale_jpeg_sync, raw_b)
             ts = _now_bkk().strftime("%d/%m/%Y %H.%M.%S")
             await interaction.followup.send(
                 content=f"ภาพล่าสุดจากกล้อง **`#{self.cam.get('index', '?')} {self.cam['name']}`** (`{meta.get('width', 0)}×{meta.get('height', 0)}` | `{ts}`)",
                 file=discord.File(io.BytesIO(raw_b), filename="latest.jpg"),
             )
         except Exception as e:
-            await interaction.followup.send(f"ดึงภาพล่าสุดไม่สำเร็จค่ะ: {e}", ephemeral=True)
+            await interaction.followup.send(f"ดึงภาพล่าสุดไม่สำเร็จค่ะ {chat_error_line(e, 'WatchLatestBtn')}", ephemeral=True)
 
     @discord.ui.button(label="วิเคราะห์ละเอียด", emoji="🔍", style=discord.ButtonStyle.secondary)
     async def deep_inspect_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -1772,15 +1939,18 @@ class ProtectAlertView(discord.ui.View):
                 f"**รายละเอียดภาพจากกล้อง `{self.cam['name']}`**\n{report}"
             )
         except Exception as e:
-            await interaction.followup.send(f"วิเคราะห์ภาพไม่สำเร็จค่ะ: {e}", ephemeral=True)
+            await interaction.followup.send(f"วิเคราะห์ภาพไม่สำเร็จค่ะ {chat_error_line(e, 'WatchInspectBtn')}", ephemeral=True)
 
     @discord.ui.button(label="พักกล้องนี้ 30 นาที", emoji="🔕", style=discord.ButtonStyle.danger)
     async def snooze_btn(self, interaction: discord.Interaction, button: discord.ui.Button):
-        _camera_snoozed_until[self.cam["id"]] = time.time() + 1800.0
+        until = time.time() + 1800.0
+        _camera_snoozed_until[self.cam["id"]] = until
         await interaction.response.send_message(
             f"พักแจ้งเตือนกล้อง **`{self.cam['name']}`** ไว้ให้ 30 นาทีแล้วค่ะ (ยกเลิกได้ด้วย `!watch snooze {self.cam.get('index', self.cam['name'])} off`)",
             ephemeral=True,
         )
+        # Saved after the reply: the save uploads a backup and may exceed the interaction deadline
+        await _set_snooze([self.cam["id"]], until)
 
 
 # ==============================================================================
@@ -1809,6 +1979,8 @@ def _resolve_alert_channel_id(watch_cfg: dict) -> int:
     cid = int(watch_cfg.get("alert_channel_id") or 0)
     if cid > 0:
         return cid
+    if cid < 0:
+        return 0
     return int(getattr(config, "PROTECT_ALERT_CHANNEL_ID", 0) or 0)
 
 
@@ -1823,6 +1995,47 @@ async def _resolve_alert_channel_async(bot: discord.Client, watch_cfg: dict):
         except Exception:
             ch = None
     return ch
+
+
+def _mark_vision_failed(cam_id: str, now_mono: float) -> None:
+    fails = int((_pending_vision.get(cam_id) or {}).get("fails", 0)) + 1
+    delay = VISION_RETRY_DELAYS_SEC[fails - 1] if fails <= len(VISION_RETRY_DELAYS_SEC) else float("inf")
+    _pending_vision[cam_id] = {"fails": fails, "next": now_mono + delay}
+
+
+async def _send_notice(channel, text: str) -> bool:
+    try:
+        await channel.send(content=text)
+        return True
+    except Exception as e:
+        api_log(f"ProtectWatch -> failed to post notice: {format_discord_http_error_brief(e)}")
+        return False
+
+
+async def _report_camera_health(channel, cam: dict, problem: str) -> None:
+    """Posts one notice when a camera starts failing (`problem`) and one when it recovers (empty)."""
+    cid = cam["id"]
+    label = f"`#{cam.get('index', '?')} {cam['name']}`"
+    if problem and _camera_problem.get(cid) != problem:
+        text = {
+            "disconnected": f"กล้อง {label} หลุดการเชื่อมต่อ ตอนนี้ฉันเฝ้าให้ไม่ได้นะคะ",
+            "snapshot": f"ฉันดึงภาพจากกล้อง {label} ไม่ได้ติดต่อกันหลายรอบแล้วค่ะ ช่วยเช็คกล้องหน่อยนะคะ",
+            "blank": f"ภาพจากกล้อง {label} มืดสนิทหรือเรียบผิดปกติมาหลายรอบแล้วค่ะ เลนส์อาจถูกบังอยู่นะคะ",
+        }[problem]
+        if await _send_notice(channel, text):
+            _camera_problem[cid] = problem
+    elif not problem and cid in _camera_problem:
+        if await _send_notice(channel, f"กล้อง {label} กลับมาใช้งานได้แล้วค่ะ"):
+            _camera_problem.pop(cid, None)
+
+
+async def _notice_once(channel, key: str, active: bool, text: str, recovery: str = "") -> None:
+    if not active:
+        if recovery and key in _notices_sent and not await _send_notice(channel, recovery):
+            return
+        _notices_sent.discard(key)
+    elif key not in _notices_sent and await _send_notice(channel, text):
+        _notices_sent.add(key)
 
 
 async def evaluate_camera_once_async(
@@ -1858,7 +2071,7 @@ async def evaluate_camera_once_async(
         if err_cnt >= 3:
             _camera_fail_backoff_until[cid] = now_mono + 300.0
         debug_log("protect", "WatchSnapErr", f"cam={cam['name']} consec={err_cnt} err={str(e)[:100]}")
-        return {"cam": cam, "status": "snapshot_error", "error": str(e), "should_alert": False}
+        return {"cam": cam, "status": "snapshot_error", "error": e, "should_alert": False}
 
     motion_info = await asyncio.to_thread(
         analyze_motion_diff_sync,
@@ -1881,12 +2094,25 @@ async def evaluate_camera_once_async(
             f"cam={cam['name']} diff={motion_info['changed_pct']}% clear_diff={motion_info.get('clear_diff_pct', 0)}% -> skipped redundant Vision",
         )
 
+    # A snoozed camera keeps its frames up to date but spends no Vision quota
+    if not force_vision and time.time() < float(_camera_snoozed_until.get(cid, 0.0)):
+        return {"cam": cam, "status": "snoozed", "motion": motion_info, "should_alert": False}
+
+    status = motion_info["status"]
+    if status == "departure_clear":
+        _pending_vision.pop(cid, None)
+    pending = _pending_vision.get(cid)
+
     check_kind = ""
     if force_vision:
         check_kind = "manual"
     elif motion_info["has_motion"]:
         check_kind = "motion"
         _daily_stats["motion_triggers"] += 1
+    elif status == "baseline_init":
+        check_kind = "startup"
+    elif pending and status not in ("blank", "decode_error") and now_mono >= pending["next"]:
+        check_kind = "retry"
     elif (
         motion_info["status"] == "still"
         and grp == "outdoor"
@@ -1901,6 +2127,10 @@ async def evaluate_camera_once_async(
             check_kind = "static_sweep"
             _last_sweep_ts[cid] = now_mono
             _daily_stats["static_sweeps"] += 1
+
+    if status == "lighting_shift" and not force_vision:
+        # A floodlight often switches on as someone arrives: look once on the next frame
+        _pending_vision[cid] = {"fails": 0, "next": now_mono}
 
     if not check_kind:
         return {
@@ -1921,16 +2151,24 @@ async def evaluate_camera_once_async(
         )
     except Exception as e:
         api_log(f"ProtectWatch Vision error (cam={cam['name']}): {str(e)[:120]}")
+        if not force_vision:
+            _mark_vision_failed(cid, now_mono)
         return {
             "cam": cam,
             "status": "vision_error",
-            "error": str(e),
+            "error": e,
             "motion": motion_info,
             "should_alert": False,
         }
 
     watched_targets = set(eff["targets"])
     matched_cats = [c for c in detection.get("alert_categories") or [] if c in watched_targets]
+
+    if not force_vision:
+        if detection.get("parse_ok"):
+            _pending_vision.pop(cid, None)
+        else:
+            _mark_vision_failed(cid, now_mono)
 
     # Update empty-scene reference state from Vision verdict
     if detection.get("parse_ok"):
@@ -1982,8 +2220,10 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
     watch_cfg = get_watch_config()
     mode = str(watch_cfg.get("mode") or "off").lower()
     if mode == "off" or not is_protect_configured():
+        _skip_state.update({"reason": "", "since": 0.0, "since_th": ""})
         return {"skipped": "disabled"}
 
+    _restore_snoozes(watch_cfg)
     now_dt = _now_bkk()
     if prune_expired_once_schedules(watch_cfg, now_dt):
         try:
@@ -1993,26 +2233,61 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
             pass
 
     skip_reason = _should_skip_tick_for_resources()
+    degraded = False
     if skip_reason:
-        debug_log("protect", "WatchTickSkip", f"reason={skip_reason}")
-        return {"skipped": skip_reason}
+        if not _skip_state["reason"]:
+            _skip_state.update({"since": time.monotonic(), "since_th": now_dt.strftime("%H.%M")})
+        _skip_state["reason"] = skip_reason
+        # After a long pause, keep watching at one camera per tick instead of staying blind
+        degraded = (time.monotonic() - _skip_state["since"]) >= SKIP_NOTICE_AFTER_SEC
+        if not degraded:
+            debug_log("protect", "WatchTickSkip", f"reason={skip_reason}")
+            return {"skipped": skip_reason}
+    else:
+        _skip_state.update({"reason": "", "since": 0.0, "since_th": ""})
 
     alert_channel = await _resolve_alert_channel_async(bot, watch_cfg)
     if alert_channel is None:
         debug_log("protect", "WatchTickSkip", "reason=no_alert_channel")
         return {"skipped": "no_alert_channel"}
 
+    await _notice_once(
+        alert_channel,
+        "resource_skip",
+        degraded,
+        f"เครื่องติดงานหนักหรือ RAM สูงมาตั้งแต่ `{_skip_state['since_th']}` น. ฉันจะเฝ้าได้แค่รอบละกล้องจนกว่าจะหายนะคะ",
+    )
+
     try:
-        cams = await list_cameras_async(force_refresh=False)
+        cams = await list_cameras_async(
+            force_refresh=False, max_age_sec=ARMED_CAMERA_LIST_MAX_AGE_SEC, allow_stale=True
+        )
+        list_fails = int(unifi_protect._camera_list_cache.get("fail_count", 0))
     except Exception as e:
         api_log(f"ProtectWatch -> list_cameras failed: {str(e)[:120]}")
+        cams = None
+        list_fails = int(unifi_protect._camera_list_cache.get("fail_count", 0))
+    await _notice_once(
+        alert_channel,
+        "list_failed",
+        list_fails >= CAMERA_PROBLEM_AFTER_COUNT,
+        "ฉันติดต่อ UniFi Protect เพื่อดึงรายชื่อกล้องไม่ได้หลายรอบแล้วค่ะ การเฝ้าระวังอาจไม่ครบนะคะ",
+        recovery="ติดต่อ UniFi Protect ได้อีกครั้งแล้วค่ะ",
+    )
+    if cams is None:
         return {"skipped": "list_failed"}
 
-    armed_cams = [
-        c for c in cams
-        if c.get("state") == "CONNECTED" and is_camera_armed_now(c, watch_cfg, now_dt)[0]
-    ]
+    armed_all = [c for c in cams if is_camera_armed_now(c, watch_cfg, now_dt)[0]]
+    armed_cams = []
+    for c in armed_all:
+        if c.get("state") == "CONNECTED":
+            armed_cams.append(c)
+            if _camera_problem.get(c["id"]) == "disconnected":
+                await _report_camera_health(alert_channel, c, "")
+        else:
+            await _report_camera_health(alert_channel, c, "disconnected")
     if not armed_cams:
+        _notices_sent.discard("vision_degraded")
         return {"armed": 0, "polled": 0, "alerts": 0}
 
     now_mono = time.monotonic()
@@ -2027,6 +2302,8 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
             return {"armed": len(armed_cams), "polled": 0, "alerts": 0}
     else:
         due_cams = armed_cams
+    if degraded:
+        due_cams = sorted(due_cams, key=lambda c: _last_poll_ts.get(c["id"], 0.0))[:1]
 
     _daily_stats["ticks"] += 1
     _daily_stats["last_tick_th"] = now_dt.strftime("%H.%M.%S")
@@ -2040,13 +2317,32 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
             await asyncio.sleep(stagger_sec)
         _last_poll_ts[cam["id"]] = time.monotonic()
         res = await evaluate_camera_once_async(cam, watch_cfg, force_vision=False, enforce_cf_cap=True)
+        status = res.get("status")
+        motion_status = (res.get("motion") or {}).get("status")
+        if status == "snapshot_error":
+            if _camera_consec_errors.get(cam["id"], 0) >= CAMERA_PROBLEM_AFTER_COUNT:
+                await _report_camera_health(alert_channel, cam, "snapshot")
+        elif motion_status == "blank":
+            _camera_blank_count[cam["id"]] = _camera_blank_count.get(cam["id"], 0) + 1
+            if _camera_blank_count[cam["id"]] >= CAMERA_PROBLEM_AFTER_COUNT:
+                await _report_camera_health(alert_channel, cam, "blank")
+        elif status != "backoff":
+            _camera_blank_count.pop(cam["id"], None)
+            await _report_camera_health(alert_channel, cam, "")
+        await _notice_once(
+            alert_channel,
+            "vision_degraded",
+            # Only armed cameras are re-checked, so only their failures can ever clear
+            any(
+                _pending_vision.get(c["id"], {}).get("fails", 0) >= VISION_DEGRADED_AFTER_FAILS
+                for c in armed_cams
+            ),
+            "ตอนนี้ฉันวิเคราะห์ภาพจากกล้องไม่ได้ติดต่อกันหลายรอบค่ะ ช่วงนี้อาจพลาดการแจ้งเตือน ลองเช็คภาพเองด้วยนะคะ",
+        )
         if res.get("should_alert") and res.get("jpeg_bytes"):
             fire_cats = res["fire_categories"]
             det = res["detection"]
             eff = res.get("effective_settings") or get_effective_camera_settings(cam, watch_cfg)
-            record_alert_emitted(cam["id"], fire_cats, int(det.get("human_count") or 0))
-            _daily_stats["alerts_sent"] += 1
-            alerts_sent += 1
             try:
                 emb = _format_alert_embed(
                     cam,
@@ -2058,9 +2354,10 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
                 )
                 view = ProtectAlertView(
                     cam,
-                    res["jpeg_bytes"],
+                    await asyncio.to_thread(_downscale_jpeg_sync, res["jpeg_bytes"]),
                     det.get("objects_seen") or [],
                     summary_th=det.get("summary_th") or "",
+                    categories=res.get("matched_categories") or fire_cats,
                 )
                 attach_bytes = res["jpeg_bytes"]
                 if eff["overlay"]:
@@ -2076,18 +2373,38 @@ async def run_watch_tick_async(bot: discord.Client, *, respect_per_camera_interv
                         matched_categories=fire_cats,
                         fallback_motion_box_2d=fb_box,
                     )
-                sent_msg = await alert_channel.send(
-                    embed=emb,
-                    file=discord.File(io.BytesIO(attach_bytes), filename="alert.jpg"),
-                    view=view,
-                )
+                try:
+                    sent_msg = await alert_channel.send(
+                        embed=emb,
+                        file=discord.File(io.BytesIO(attach_bytes), filename="alert.jpg"),
+                        view=view,
+                    )
+                except Exception as e:
+                    api_log(f"ProtectWatch -> alert send failed, retrying: {format_discord_http_error_brief(e)}")
+                    await asyncio.sleep(1.0)
+                    sent_msg = await alert_channel.send(
+                        embed=emb,
+                        file=discord.File(io.BytesIO(res["jpeg_bytes"]), filename="alert.jpg"),
+                        view=view,
+                    )
                 view.message = sent_msg
+                record_alert_emitted(cam["id"], fire_cats, int(det.get("human_count") or 0))
+                _send_fail_count.pop(cam["id"], None)
+                _daily_stats["alerts_sent"] += 1
+                alerts_sent += 1
                 api_log(
                     f"ProtectWatch ALERT -> cam='{cam['name']}' cats={fire_cats} "
                     f"model={res.get('used_model')} ch={alert_channel.id}"
                 )
             except Exception as e:
                 api_log(f"ProtectWatch -> failed to post alert for '{cam['name']}': {format_discord_http_error_brief(e)}")
+                # The scene may now read as "still", so queue a bounded re-check
+                _send_fail_count[cam["id"]] = _send_fail_count.get(cam["id"], 0) + 1
+                if _send_fail_count[cam["id"]] <= SEND_RETRY_LIMIT:
+                    _pending_vision[cam["id"]] = {"fails": 0, "next": time.monotonic() + 30.0}
+                else:
+                    # Give up on this event; the next one gets its own re-checks
+                    _send_fail_count.pop(cam["id"], None)
 
     return {"armed": len(armed_cams), "polled": len(due_cams), "alerts": alerts_sent}
 
@@ -2195,6 +2512,7 @@ def _format_camera_watch_detail(cam: dict, watch_cfg: dict) -> str:
 def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
     _reset_daily_stats_if_needed()
     now_dt = _now_bkk()
+    _restore_snoozes(watch_cfg)
     ch_id = _resolve_alert_channel_id(watch_cfg)
     ch_str = f"<#{ch_id}>" if ch_id else "⚠️ ยังไม่ได้ตั้ง (พิมพ์ `!watch channel here` ในห้องส่วนตัว)"
     mode = watch_cfg["mode"]
@@ -2241,6 +2559,11 @@ def _format_watch_status_message(watch_cfg: dict, cams: list[dict]) -> str:
         f"- **ค่ากลาง (Global):** รอบตรวจ `{watch_cfg['interval_sec']}s` | ความไว `{watch_cfg['sensitivity']}` | คูลดาวน์ `{watch_cfg['cooldown_min']}m` | กรอบตรวจจับ `{'on' if watch_cfg.get('overlay', True) else 'off'}` | Static Sweep: {sw_txt}",
         f"- **Vision Provider:** `{watch_cfg['provider']}` (CF Fallback วันนี้ `{st['vision_cf']}/{watch_cfg['cf_daily_cap']}` | Google `{st['vision_google']}`)",
     ]
+    once_map = watch_cfg.get("schedules_once") or {}
+    if once_map:
+        lines.append("- **เวลาเพิ่มครั้งเดียว:** " + " | ".join(f"{g} `{v}`" for g, v in once_map.items()))
+    if _skip_state["reason"]:
+        lines.append(f"- ⚠️ **ตรวจได้ไม่เต็มที่ตั้งแต่ `{_skip_state['since_th']}` น.:** `{_skip_state['reason']}`")
     if custom_cam_list:
         lines.append(f"- **กล้องที่ตั้งค่าเฉพาะตัว:** {', '.join(custom_cam_list)} (ดูรายละเอียด: `!watch cam <เลข>`)")
     if ptz_list:
@@ -2271,7 +2594,8 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
         return
 
     if not is_protect_configured():
-        await ctx.send("ยังไม่ได้ใส่ `UNIFI_API_KEY` ใน Environment Variables เลยนะคะ")
+        api_log("ProtectWatch -> UNIFI_API_KEY is not set")
+        await ctx.send("ยังไม่ได้ตั้งค่ากุญแจ UniFi เลยค่ะ ช่วยใส่ในการตั้งค่าของบอทก่อนนะคะ")
         return
 
     watch_cfg = get_watch_config()
@@ -2287,22 +2611,17 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
 
     if sub in ("channel", "ch", "alertchannel"):
         arg0 = rest[0].lower() if rest else "here"
+        pub_warning = "\n-# หมายเหตุ: ห้องนี้คนอื่นยังมองเห็นได้นะคะ ถ้าจะรับภาพกล้องแนะนำให้ใช้ห้องส่วนตัวค่ะ"
         if arg0 in ("clear", "off", "none", "reset"):
-            watch_cfg["alert_channel_id"] = 0
+            watch_cfg["alert_channel_id"] = -1
             await save_watch_config(watch_cfg)
-            await ctx.send("ยกเลิกห้องรับแจ้งเตือนที่ตั้งไว้ให้แล้วค่ะ")
+            await ctx.send("ยกเลิกห้องรับแจ้งเตือนให้แล้วค่ะ จนกว่าจะตั้งใหม่ฉันจะไม่ส่งแจ้งเตือนนะคะ")
             return
         if arg0 in ("here", "this", "นี้"):
             watch_cfg["alert_channel_id"] = int(ctx.channel.id)
             await save_watch_config(watch_cfg)
-            pub_note = ""
-            guild = getattr(ctx, "guild", None)
-            if guild is not None and hasattr(ctx.channel, "permissions_for"):
-                try:
-                    if ctx.channel.permissions_for(guild.default_role).read_messages:
-                        pub_note = "\n-# หมายเหตุ: ห้องนี้สมาชิกอื่นในเซิร์ฟเวอร์ยังมองเห็นได้นะคะ ถ้าจะรับภาพกล้องแนะนำให้ปิดสิทธิ์ @everyone หรือใช้ห้องส่วนตัวค่ะ"
-                except Exception:
-                    pass
+            exposed = is_channel_exposed(ctx.channel, getattr(ctx, "guild", None), ctx.author)
+            pub_note = pub_warning if exposed else ""
             await ctx.send(
                 f"ต่อไปถ้าเจออะไรผิดปกติ ฉันจะแจ้งเตือนในห้อง <#{ctx.channel.id}> นะคะ\n"
                 f"-# คำสั่ง `!cam` กับ `!watch` ยังพิมพ์ใช้จากห้องอื่นได้ตามปกติค่ะ{pub_note}"
@@ -2310,9 +2629,23 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             return
         m_ch = re.search(r"(\d{15,22})", arg0)
         if m_ch:
-            watch_cfg["alert_channel_id"] = int(m_ch.group(1))
-            await save_watch_config(watch_cfg)
-            await ctx.send(f"ต่อไปฉันจะส่งแจ้งเตือนไปที่ห้อง <#{watch_cfg['alert_channel_id']}> นะคะ")
+            new_id = int(m_ch.group(1))
+            target = await _resolve_alert_channel_async(getattr(ctx, "bot", None), {"alert_channel_id": new_id})
+            guild = getattr(target, "guild", None)
+            allowed = getattr(config, "ALLOWED_GUILD_IDS", None)
+            usable = guild is not None and (not allowed or guild.id in allowed)
+            if usable:
+                try:
+                    perms = target.permissions_for(guild.me)
+                    usable = bool(perms.send_messages and perms.attach_files)
+                except Exception:
+                    usable = False
+            if not usable:
+                await ctx.send("ห้องนั้นฉันใช้ไม่ได้ค่ะ ต้องเป็นห้องในเซิร์ฟเวอร์ที่อนุญาต และฉันต้องมีสิทธิ์ส่งข้อความกับแนบไฟล์นะคะ")
+                return
+            await update_watch_config(lambda c: c.update({"alert_channel_id": new_id}))
+            pub_note = pub_warning if is_channel_exposed(target, guild, ctx.author) else ""
+            await ctx.send(f"ต่อไปฉันจะส่งแจ้งเตือนไปที่ห้อง <#{new_id}> นะคะ{pub_note}")
             return
         await ctx.send("ใช้ `!watch channel here` ในห้องส่วนตัวที่ต้องการรับแจ้งเตือน หรือ `!watch channel <#channel>` นะคะ")
         return
@@ -2354,7 +2687,11 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             await ctx.send("รูปแบบเวลาไม่ถูกต้องค่ะ ใส่เป็น `HH.MM-HH.MM [daily|weekdays|weekends|mon,wed,fri|once]` (เช่น `08.00-05.30 once`), `24h`, หรือ `off` นะคะ")
             return
         norm_spec = normalize_schedule_spec(raw_spec)
-        watch_cfg["schedules"][grp] = norm_spec
+        if " once@" in norm_spec:
+            watch_cfg["schedules_once"][grp] = norm_spec
+        else:
+            watch_cfg["schedules"][grp] = norm_spec
+            watch_cfg["schedules_once"].pop(grp, None)
         await save_watch_config(watch_cfg)
         await ctx.send(f"ตั้งเวลาเฝ้ากล้องกลุ่ม **{GROUP_LABELS_TH[grp]}** เป็น **`{norm_spec}`** ให้แล้วค่ะ")
         return
@@ -2370,13 +2707,14 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             try:
                 cams = await list_cameras_async(force_refresh=False)
             except Exception as e:
-                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ: {e}")
+                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ {chat_error_line(e, 'WatchCommand')}")
                 return
         cam_obj, err = resolve_camera_target(rest[0], cams)
         if cam_obj is None:
             await ctx.send(err)
             return
 
+        watch_cfg = get_watch_config()  # re-read: other changes may have landed during the listing
         cid = cam_obj["id"]
         cam_lbl = f"`#{cam_obj['index']} {cam_obj['name']}`"
         if len(rest) == 1:
@@ -2535,6 +2873,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             return
 
         if prop in ("zone", "roi"):
+            ctx = private_reply_ctx(ctx)
             if prop_args:
                 raw_z = " ".join(prop_args).strip().lower()
                 if raw_z in ("off", "clear", "full", "all", "none", "reset", "default"):
@@ -2607,12 +2946,13 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             try:
                 cams = await list_cameras_async(force_refresh=False)
             except Exception as e:
-                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ: {e}")
+                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ {chat_error_line(e, 'WatchCommand')}")
                 return
             cam_obj, err = resolve_camera_target(rest[0], cams)
             if cam_obj is None:
                 await ctx.send(err)
                 return
+            watch_cfg = get_watch_config()
             ptz_map = dict(watch_cfg.get("ptz_cameras") or {})
             ptz_map[cam_obj["id"]] = is_on
             watch_cfg["ptz_cameras"] = ptz_map
@@ -2724,12 +3064,13 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             try:
                 cams = await list_cameras_async(force_refresh=False)
             except Exception as e:
-                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ: {e}")
+                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ {chat_error_line(e, 'WatchCommand')}")
                 return
             cam_obj, err = resolve_camera_target(rest[0], cams)
             if cam_obj is None:
                 await ctx.send(err)
                 return
+            watch_cfg = get_watch_config()
             bn_map = dict(watch_cfg.get("baseline_notes") or {})
             notes = list(bn_map.get(cam_obj["id"]) or [])
             if len(rest) == 1:
@@ -2766,7 +3107,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             try:
                 cams = await list_cameras_async(force_refresh=False)
             except Exception as e:
-                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ: {e}")
+                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ {chat_error_line(e, 'WatchCommand')}")
                 return
             target_tok = rest[0].lower()
             dur_tok = rest[1].lower() if len(rest) >= 2 else "30"
@@ -2778,8 +3119,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                     return
                 targets_c = [c_obj]
             if dur_tok in ("off", "0", "clear", "resume", "ยกเลิก"):
-                for c in targets_c:
-                    _camera_snoozed_until.pop(c["id"], None)
+                await _set_snooze([c["id"] for c in targets_c], None)
                 lbl = "ทุกกล้อง" if target_tok == "all" else f"`#{targets_c[0]['index']} {targets_c[0]['name']}`"
                 await ctx.send(f"ยกเลิกการพักแจ้งเตือนของ {lbl} ให้แล้วค่ะ")
                 return
@@ -2788,18 +3128,18 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                 return
             mins = max(1, min(720, int(dur_tok)))
             until_ts = time.time() + mins * 60.0
-            for c in targets_c:
-                _camera_snoozed_until[c["id"]] = until_ts
+            await _set_snooze([c["id"] for c in targets_c], until_ts)
             lbl = "ทุกกล้อง" if target_tok == "all" else f"`#{targets_c[0]['index']} {targets_c[0]['name']}`"
             await ctx.send(f"พักแจ้งเตือนของ {lbl} ไว้ให้ **{mins} นาที** แล้วค่ะ")
         return
 
     if sub in ("check", "test", "scan"):
+        ctx = private_reply_ctx(ctx)
         async with ctx.typing():
             try:
                 cams = await list_cameras_async(force_refresh=False)
             except Exception as e:
-                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ: {e}")
+                await ctx.send(f"ดึงรายชื่อกล้องไม่สำเร็จค่ะ {chat_error_line(e, 'WatchCommand')}")
                 return
             q = " ".join(rest).strip()
             target_cams: list[dict] = []
@@ -2825,7 +3165,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                 res = await evaluate_camera_once_async(c, watch_cfg, force_vision=True, enforce_cf_cap=False)
                 if res.get("status") in ("snapshot_error", "vision_error"):
                     await ctx.send(
-                        f"ตรวจกล้อง `{c['name']}` ไม่ได้ค่ะ: `{_sanitize_inline_code(res.get('error', ''), 120)}`"
+                        f"ตรวจกล้อง `{c['name']}` ไม่ได้ค่ะ {chat_error_line(res.get('error'), 'WatchCheck')}"
                     )
                     return
                 det = res["detection"]
@@ -2835,7 +3175,11 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
                         c, det, matched, check_kind="manual_check", used_model=res["used_model"], motion_info=res.get("motion")
                     )
                     view = ProtectAlertView(
-                        c, res["jpeg_bytes"], det.get("objects_seen") or [], summary_th=det.get("summary_th") or ""
+                        c,
+                        await asyncio.to_thread(_downscale_jpeg_sync, res["jpeg_bytes"]),
+                        det.get("objects_seen") or [],
+                        summary_th=det.get("summary_th") or "",
+                        categories=matched,
                     )
                     attach_bytes = res["jpeg_bytes"]
                     eff_c = res.get("effective_settings") or get_effective_camera_settings(c, watch_cfg)
@@ -2871,7 +3215,7 @@ async def handle_watch_command(ctx, raw_args: str = "") -> None:
             for c in target_cams:
                 res = await evaluate_camera_once_async(c, watch_cfg, force_vision=True, enforce_cf_cap=False)
                 if res.get("status") in ("snapshot_error", "vision_error"):
-                    rows.append(f"- 🔴 `#{c['index']} {c['name']}` — `{_sanitize_inline_code(res.get('error', ''), 80)}`")
+                    rows.append(f"- 🔴 `#{c['index']} {c['name']}` — {chat_error_line(res.get('error'), 'WatchCheck')}")
                     continue
                 det = res["detection"]
                 matched = res["matched_categories"]

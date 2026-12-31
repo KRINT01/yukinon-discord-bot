@@ -408,6 +408,8 @@ def _scrub_debug_text(text: str) -> str:
         SAUCENAO_API_KEY,
         UNIFI_API_KEY,
         UNIFI_CONSOLE_ID,
+        DDGS_PROXY,
+        YOUTUBE_PROXY_URL,
     ):
         if secret and len(secret) >= 8 and secret in s:
             s = s.replace(secret, "[REDACTED]")
@@ -952,6 +954,30 @@ def load_temp_image_cache(
         return None
 
 
+_last_disk_prune_at = 0.0
+
+# Per-user request ceiling so one person cannot drain the free-tier quotas (0 disables)
+USER_RATE_LIMIT_PER_MIN = max(0, int(os.getenv("USER_RATE_LIMIT_PER_MIN", "20") or "20"))
+_user_request_times: dict[int, deque] = {}
+
+
+def allow_user_request(user_id: int) -> bool:
+    """Sliding one-minute window per user. Records the request when it is allowed."""
+    if USER_RATE_LIMIT_PER_MIN <= 0:
+        return True
+    now = time.monotonic()
+    if len(_user_request_times) > 1024:
+        for uid in [u for u, q in _user_request_times.items() if not q or now - q[-1] >= 60.0]:
+            del _user_request_times[uid]
+    times = _user_request_times.setdefault(user_id, deque())
+    while times and now - times[0] >= 60.0:
+        times.popleft()
+    if len(times) >= USER_RATE_LIMIT_PER_MIN:
+        return False
+    times.append(now)
+    return True
+
+
 def prune_stale_attachments(ttl_sec: int = 1800):
     """Evicts cached channel attachments older than ttl_sec (default 30 mins) and stale /tmp image caches."""
     now = time.time()
@@ -963,7 +989,11 @@ def prune_stale_attachments(ttl_sec: int = 1800):
             empty_cids.append(cid)
     for cid in empty_cids:
         channel_last_attachment.pop(cid, None)
-    prune_temp_image_cache()
+    # The disk scan runs on the event loop, so throttle it (saves still prune immediately)
+    global _last_disk_prune_at
+    if now - _last_disk_prune_at >= 60.0:
+        _last_disk_prune_at = now
+        prune_temp_image_cache()
 
 
 def get_cached_channel_attachments(

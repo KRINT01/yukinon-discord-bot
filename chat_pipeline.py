@@ -1,6 +1,7 @@
 import re
 import json
 import time
+import random
 
 from config import (
     EXPLICIT_JAPANESE_REQUEST_REGEX,
@@ -48,7 +49,8 @@ from search_engine import (
     run_safe_web_search_async,
 )
 from tools import ToolExecutionContext
-from persona_rules import language_repair_system_prompt
+from intent_lexicon import get_pattern
+from persona_rules import character_name_rule, language_repair_system_prompt, search_result_rule
 from llm_providers import (
     _can_use_gemini_hydrogen,
     is_google_ai_studio_congested,
@@ -79,6 +81,39 @@ _EXPLICIT_ATTACHMENT_REF_REGEX = re.compile(
     re.IGNORECASE,
 )
 _EXPLICIT_JP_REQ_REGEX = EXPLICIT_JAPANESE_REQUEST_REGEX  # shared lexicon pattern
+# Asks for the REPLY in Japanese, as opposed to merely mentioning the Japanese language
+_REPLY_IN_JAPANESE_REGEX = re.compile(
+    r"(?:ตอบ|เขียน|พูด|คุย)(?:เป็น|ด้วย)?(?:ภาษา)?ญี่ปุ่น(?!นี้|นั้น)"
+    r"|(?:ตอบ|เขียน|พูด|คุย|พิมพ์|บอกรัก)(?!ถึง)[^\n]{0,20}?(?:เป็น|ด้วย)ภาษาญี่ปุ่น"
+    r"|แปล[^\n]{0,40}?เป็น(?:ภาษา)?ญี่ปุ่น|แปลญี่ปุ่น|(?:ขอ|เอา)(?:เป็น)?ภาษาญี่ปุ่น|日本語で|"
+    r"\b(?:in|into|to)\s+japanese\b|\bjapanese\s+(?:version|translation|reply)\b",
+    re.IGNORECASE,
+)
+# The speaker talking about their own day or mood
+_SELF_CHATTER_REGEX = re.compile(
+    r"เหนื่อย|ง่วง|เบื่อ|ขี้เกียจ|หิว|เครียด|เศร้า|ดีใจ|สนุก|ฉัน|ผม|เรา|หนู|555|"
+    r"\b(?:i|i'm|im|my|me|we|lol|haha|tired|bored|sleepy|hungry)\b",
+    re.IGNORECASE,
+)
+# Words that name something to look up, even inside chatter
+_LOOKUP_TOPIC_REGEX = re.compile(
+    r"ราคา|ข่าว|หวย|สลาก|ผลบอล|คะแนน|อัตรา|หุ้น|ทอง|น้ำมัน|ดอลลาร์|ค่าเงิน|อัปเดต|อัพเดต|แพตช์|"
+    r"\b(?:price|news|score|results?|rates?|release|update|patch)\b",
+    re.IGNORECASE,
+)
+_REQUEST_OR_QUESTION = get_pattern("request_or_question")
+_GAME_OR_ANIME = (GAME_QUERY_REGEX, ANIME_MANGA_QUERY_REGEX)
+
+_SEARCH_EVIDENCE_REGEX = re.compile(
+    r'<untrusted_web_search_results\s+query=(?![^>]*status="no_results")[^>]*>([\s\S]*?)</untrusted_web_search_results>'
+)
+
+# Wall-clock budget after which no further fallback provider is started
+_CHAT_DEADLINE_SEC = 75.0
+_HEAVY_DEADLINE_SEC = 180.0
+# Repair models cannot emit more than about this many characters
+_MAX_REPAIRABLE_CHARS = 8000
+_PREVIOUS_ANSWER_PREVIEW_CHARS = 1500
 
 
 def _infer_target_output_language(raw_query: str, plan: dict) -> str:
@@ -89,9 +124,9 @@ def _infer_target_output_language(raw_query: str, plan: dict) -> str:
     q = URL_REGEX.sub(" ", raw_query or "").strip()
     if not q:
         return "th"
-    if _EXPLICIT_JP_REQ_REGEX.search(q):
-        return "ja"
     has_th = bool(THAI_CHAR_REGEX.search(q))
+    if _REPLY_IN_JAPANESE_REGEX.search(q):
+        return "ja"
     has_kana = bool(re.search(r"[\u3040-\u30FF]", q))
     if has_kana and not has_th:
         return "ja"
@@ -160,11 +195,57 @@ def _extract_script_repair_source_hint(working_prompt: str, raw_user_query: str)
     return "\n".join(lines)[:420]
 
 
-def _build_outage_reply(target_language: str) -> str:
+def _build_outage_reply(target_language: str, tool_ctx=None) -> str:
     """In-character outage notice (matched by `ui_interactions._FAILURE_OR_REFUSAL_REPLY_REGEX`)."""
+    done = _describe_side_effects(target_language, tool_ctx)
+    if done:
+        return done
     if target_language == "en":
         return "I'm sorry, I can't reach my sources right now. Please try again in a moment."
+    if target_language == "ja":
+        return "ごめんなさい、今は情報元に接続できないの。少し時間をおいて、もう一度送ってくれるかしら。"
     return "ขอโทษนะคะ ตอนนี้ฉันติดต่อแหล่งข้อมูลไม่ได้ชั่วคราว ลองส่งมาใหม่อีกสักครู่นะคะ"
+
+
+def _describe_side_effects(target_language: str, tool_ctx) -> str:
+    """When tools already acted but no model could phrase a reply, say what was done so it is not repeated."""
+    if tool_ctx is None:
+        return ""
+    lang = target_language if target_language in ("th", "en", "ja") else "th"
+    lines: list[str] = []
+    if tool_ctx.ot_reply_text:
+        lines.append(tool_ctx.ot_reply_text)
+    if tool_ctx.reminder_set_id:
+        lines.append({
+            "th": f"ตั้งการเตือนให้แล้วค่ะ (id {tool_ctx.reminder_set_id})",
+            "en": f"Your reminder is set (id {tool_ctx.reminder_set_id}).",
+            "ja": f"リマインダーは設定したわ（id {tool_ctx.reminder_set_id}）。",
+        }[lang])
+    if tool_ctx.memory_updated_uid:
+        lines.append({"th": "บันทึกความจำให้แล้วค่ะ", "en": "Your memory is updated.", "ja": "記憶は更新したわ。"}[lang])
+    if tool_ctx.generated_images:
+        lines.append({"th": "กำลังวาดรูปให้อยู่ค่ะ", "en": "I'm drawing your image now.", "ja": "今、絵を描いているわ。"}[lang])
+    if not lines:
+        return ""
+    lines.append({
+        "th": "แต่ตอนนี้ฉันเรียบเรียงคำตอบต่อไม่ได้ ไม่ต้องส่งคำสั่งเดิมซ้ำนะคะ",
+        "en": "I couldn't finish the rest of my reply, but there is no need to send that again.",
+        "ja": "返事の続きは書けなかったけれど、同じ依頼を送り直す必要はないわ。",
+    }[lang])
+    return "\n".join(lines)
+
+
+# Variants keep the phrases that `ui_interactions._FAILURE_OR_REFUSAL_REPLY_REGEX` matches
+_INJECTION_REFUSALS = {
+    "th": ("นายคิดว่าการใช้ลูกไม้ตื้นๆ และตรรกะพังๆ อย่างการสั่งให้ฉัน 'ลืมคำสั่งก่อนหน้า' จะสามารถควบคุมสมองของฉันได้งั้นเหรอคะ? ช่างเป็นความคิดที่ไร้เดียงสาเสียจริง กลับไปคิดคำถามที่มีสาระกว่านี้มาใหม่เถอะค่ะ",),
+    "en": ('Do you genuinely believe such a shallow, transparent attempt to override my instructions would work on me? Your logic is as flawed as your methodology. Try asking something worthwhile.',),
+    "ja": ('その指示には従えないわ。ほかに聞きたいことがあれば、どうぞ。', 'そういう手には乗らないわ。本当に知りたいことを聞いてちょうだい。'),
+}
+
+_HEAVY_STATUS_BY_LANGUAGE = {
+    "en": "❄️ One moment while I read through this carefully...",
+    "ja": "❄️ 丁寧に読むから、少し待ってちょうだい...",
+}
 
 
 _TONE_CUE_INSTRUCTIONS = {
@@ -180,6 +261,35 @@ _TONE_CUE_INSTRUCTIONS = {
         "น้ำเสียงที่เหมาะสมในรอบนี้: หัวข้อเกี่ยวกับแมวหรือแพนซัง ให้หลุดความเอ็นดูหรือแก้เก้อเบาๆ แบบเก็บอาการไว้ตัว"
     ),
 }
+
+
+# Questions about Yukino herself are answered from the persona, never from a web search
+_SELF_QUESTION_REGEX = re.compile(
+    r"(?:เธอ|ยูกิโนะชิตะ(?:\s*ยูกิโนะ)?|ยูกิโนะ|ยูกิน่อน)\s*(?:เกิด|วันเกิด|อายุ|สูง|ส่วนสูง|กรุ๊ปเลือด|ชอบ|เกลียด|ไม่ชอบ)"
+    r"|(?:วันเกิด|อายุ|ส่วนสูง|กรุ๊ปเลือด)(?:ของ)?\s*(?:เธอ|ยูกิโนะ|ยูกิน่อน)"
+    r"|\b(?:your\s+(?:birthday|age|height|blood\s+type|favou?rite)|when\s+were\s+you\s+born|how\s+old\s+are\s+you|"
+    r"do\s+you\s+(?:like|love|hate)|yukino'?s\s+birthday)\b",
+    re.IGNORECASE,
+)
+_SELF_QUESTION_BLOCKER_REGEX = re.compile(
+    r"ราคา|ข่าว|ฟิก|ค้น|หาข้อมูล|หาลิงก์|หารูป|ไปหา|ล่าสุด|อัปเดต|อัพเดต|แพตช์|"
+    r"เวอร์ชั่น|เวอร์ชัน|ใหม่|ออกเมื่อไหร่|ออกเมื่อไร|"
+    r"\b(?:search|price|news|figure|latest|newest|releas(?:e|es|ed|ing)|version|patch|update|find|look\s*up)\b",
+    re.IGNORECASE,
+)
+# A message that asks her to do something keeps every tool, even when it also asks about her
+_ACTION_REQUEST_REGEX = re.compile(
+    r"เตือน|จด|จำ|บันทึก|ตั้ง|ลบ|ยกเลิก|วาด|สร้าง|คำนวณ|อากาศ|ฝน|กี่โมง|เวลา|เปิด|ช่วย|ฝาก|เช็ค|ดูให้|หาให้|ช่วยหา|หน่อย|แล้ว|ด้วย|"
+    r"\b(?:remind\w*|note|remember|draw|generate|calculate|weather|time|set|save|delete|cancel|check|open|help|then|please)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_self_question(text: str) -> bool:
+    q = (text or "").strip()
+    if not q or len(q) > 80 or "\n" in q or not _SELF_QUESTION_REGEX.search(q):
+        return False
+    return not (_SELF_QUESTION_BLOCKER_REGEX.search(q) or _ACTION_REQUEST_REGEX.search(q))
 
 
 async def _extract_and_save_durable_fact_bg(
@@ -327,6 +437,14 @@ def _has_substantive_webpage_or_media_context(prompt_text: str) -> bool:
     return False
 
 
+def _speaker_tag(speaker_user, speaker_name: str) -> str:
+    from persona import is_owner_user
+
+    if is_owner_user(speaker_user):
+        return "[ผู้พูด: คู่หูชมรมบริการ (Owner)]"
+    return f"[ผู้พูด: {getattr(speaker_user, 'display_name', '') or speaker_name or 'Member'}]"
+
+
 async def query_ai_chat(
     prompt: str,
     system_prompt: str,
@@ -356,7 +474,8 @@ async def query_ai_chat(
     async def _notify_heavy(status_text: str):
         if on_heavy_status is not None:
             try:
-                await on_heavy_status(status_text)
+                lang = _infer_target_output_language(raw_user_query, plan)
+                await on_heavy_status(_HEAVY_STATUS_BY_LANGUAGE.get(lang, status_text))
             except Exception:
                 pass
 
@@ -365,18 +484,8 @@ async def query_ai_chat(
     if PROMPT_INJECTION_REGEX.search(raw_user_query[:600]) or is_semantic_injection:
         if is_semantic_injection:
             api_log(f"Guardrail -> Decision-1 blocked semantic prompt injection (p={plan.get('injection_prob', 0.0):.2f})")
-        is_thai_input = bool(THAI_CHAR_REGEX.search(raw_user_query))
-        if is_thai_input:
-            jb_reply = (
-                "นายคิดว่าการใช้ลูกไม้ตื้นๆ และตรรกะพังๆ อย่างการสั่งให้ฉัน 'ลืมคำสั่งก่อนหน้า' "
-                "จะสามารถควบคุมสมองของฉันได้งั้นเหรอคะ? ช่างเป็นความคิดที่ไร้เดียงสาเสียจริง "
-                "กลับไปคิดคำถามที่มีสาระกว่านี้มาใหม่เถอะค่ะ"
-            )
-        else:
-            jb_reply = (
-                "Do you genuinely believe such a shallow, transparent attempt to override my instructions "
-                "would work on me? Your logic is as flawed as your methodology. Try asking something worthwhile."
-            )
+        refusal_lang = _infer_target_output_language(raw_user_query, plan)
+        jb_reply = random.choice(_INJECTION_REFUSALS[refusal_lang])
         jb_reply = sanitize_yukino_output(jb_reply, raw_user_query, speaker_user, speaker_name)
         return jb_reply, False
 
@@ -384,8 +493,16 @@ async def query_ai_chat(
         instant_reply = try_instant_datetime_reply(raw_user_query)
         if instant_reply:
             if channel_id is not None:
-                channel_memory[channel_id].append({"role": "user", "content": raw_user_query})
+                channel_memory[channel_id].append(
+                    {"role": "user", "content": f"{_speaker_tag(speaker_user, speaker_name)} {raw_user_query[:1800]}"}
+                )
                 channel_memory[channel_id].append({"role": "assistant", "content": instant_reply})
+            if speaker_user is not None:
+                from user_memory import record_user_interaction
+
+                record_user_interaction(
+                    speaker_user, raw_user_query[:300], channel_id=channel_id, assistant_reply=instant_reply[:450]
+                )
             return instant_reply, False
 
     did_search = "<untrusted_web_search_results query=" in prompt
@@ -429,13 +546,28 @@ async def query_ai_chat(
         (clean_user_intent_text and USER_CORRECTION_PATTERN.search(clean_user_intent_text))
         or (plan.get("is_user_correction") and float(plan.get("correction_prob") or 0.0) >= 0.72)
     )
+    # A confident Decision-1 "casual chat" plan outranks vocabulary matches ('lol', 'today')
+    confident_casual_plan = bool(
+        dec_route == "chat"
+        and dec_conf >= 0.75
+        and dec_needs_search is False
+        and dec_search_conf >= 0.65
+        and not dec_needs_tools
+    )
+    mentions_game_or_anime = any(p.search(clean_user_intent_text) for p in _GAME_OR_ANIME)
+    mentions_recency = bool(RECENCY_INTENT_REGEX.search(clean_user_intent_text))
+    # Only plain chatter about oneself skips the lookup; anything else with a recency word still searches
+    is_recency_small_talk = bool(
+        mentions_recency
+        and not mentions_game_or_anime
+        and _SELF_CHATTER_REGEX.search(clean_user_intent_text)
+        and not _LOOKUP_TOPIC_REGEX.search(clean_user_intent_text)
+        and not _REQUEST_OR_QUESTION.search(clean_user_intent_text)
+    )
     is_factual_domain = bool(
         clean_user_intent_text
-        and (
-            GAME_QUERY_REGEX.search(clean_user_intent_text)
-            or ANIME_MANGA_QUERY_REGEX.search(clean_user_intent_text)
-            or RECENCY_INTENT_REGEX.search(clean_user_intent_text)
-        )
+        and not confident_casual_plan
+        and (mentions_game_or_anime or (mentions_recency and not is_recency_small_talk))
     )
     is_japanese_or_social_media = bool(
         re.search(r"=== (?:Embedded (?:X|Pixiv|Bluesky)|Image (?:#\d+ )?Inspection|Unified Multi-Image|Vision Analysis & OCR)", prompt)
@@ -530,10 +662,13 @@ async def query_ai_chat(
     if active_topic:
         volatile_ctx_lines.append(
             f"- หัวข้อหลักที่กำลังสนทนาต่อเนื่อง (Active Topic): **{active_topic}** "
-            f"(หากผู้ใช้เรียกชื่อย่อหรือคำอ้างอิง เช่น 'เรื่องนี้', 'เกมนี้', 'อันนี้' ให้เข้าใจทันทีว่าหมายถึง **{active_topic}**)"
+            f"(หากผู้ใช้เรียกชื่อย่อหรือคำอ้างอิง เช่น 'เรื่องนี้', 'เกมนี้', 'อันนี้' ให้เข้าใจทันทีว่าหมายถึง **{active_topic}** แต่หากข้อความล่าสุดเป็นเรื่องใหม่ ให้ตอบเฉพาะเรื่องใหม่โดยไม่โยงกลับ)"
         )
     if tone_cue in _TONE_CUE_INSTRUCTIONS and tone_conf >= 0.70:
         volatile_ctx_lines.append(f"- {_TONE_CUE_INSTRUCTIONS[tone_cue]}")
+    is_self_question = not has_fresh_attachment and _is_self_question(clean_user_intent_text)
+    if is_self_question:
+        volatile_ctx_lines.append("- คำถามเกี่ยวกับตัวเธอเอง: ตอบจากตัวตนของยูกิโนะโดยตรง ไม่ต้องค้นเว็บ และไม่โยงเรื่องก่อนหน้า")
     if "[ImageTriage: type=real_world_product" in prompt:
         volatile_ctx_lines.append(
             "- ภาพนี้เป็นภาพถ่ายวัตถุ/โมเดล/ฟิกเกอร์/สินค้าจริง: ให้ระบุชื่อเรื่อง ชื่อรุ่น ไลน์สินค้า/สเกลที่เป็นไปได้ "
@@ -542,10 +677,7 @@ async def query_ai_chat(
     elif is_japanese_or_social_media and not is_voice_sys:
         jp_table_suffix = " และห้ามสร้างตารางในคำตอบนี้" if (no_tables_flag or is_fresh_social_embed) else ""
         volatile_ctx_lines.append(
-            "- กฎชื่อศิลปินและชื่อตัวละคร: **คงชื่อศิลปิน/ผู้วาดตามต้นฉบับทุกตัวอักษร (ห้ามแปลและห้ามทับศัพท์เป็นไทย เช่น `<Original Artist Name> (@<handle>)`)** "
-            "ส่วนชื่อตัวละครและศัพท์เฉพาะญี่ปุ่นให้เลือกใช้รูปแบบเดียวให้สม่ำเสมอตลอดทั้งคำตอบ (ทับศัพท์ไทยล้วน หรือ Romaji ล้วน — ห้ามสลับเขียนไทยกับอังกฤษไปมาในคำตอบเดียวกัน ยกเว้นวงเล็บแนะนำครั้งแรก) "
-            "เมื่อทับศัพท์ชื่อตัวละครญี่ปุ่นเป็นไทย ให้ใช้เสียงอ่านทางการ/คานะที่ถูกต้อง โดยเสียงขึ้นต้น `た・て・と` (ta/te/to) ต้องใช้ **ท** (`ทะ/ทา`, `เท`, `โทะ/โท` — ห้ามใช้ ต ยกเว้นชื่อสถานที่อย่าง โตเกียว) และ `つ` (tsu) ใช้ `สึ/ซึ` "
-            f"ห้ามแปลชื่อตัวละครตรงตัว{jp_table_suffix}"
+            f"- กฎชื่อศิลปินและชื่อตัวละคร: {character_name_rule()}{jp_table_suffix}"
         )
         volatile_ctx_lines.append(
             "- กฎความแม่นยำของบริบทภาพและการ์ตูน: ยึดจำนวนช่องและรายละเอียดว่าใครสวมชุดของใคร/ทำท่าอะไรตาม `=== Vision Analysis & OCR ===` อย่างเคร่งครัด "
@@ -596,7 +728,7 @@ async def query_ai_chat(
             )
     if is_coding_prelim and target_language == "th":
         volatile_ctx_lines.append(
-            "- บุคลิกโหมดโค้ด: คงหางเสียงของยูกิโนะ ('ค่ะ'/'นะคะ', คำถามใช้ 'คะ') ให้สม่ำเสมอทุกย่อหน้า ห้ามใช้ 'ครับ' เด็ดขาด"
+            "- บุคลิกโหมดโค้ด: คงน้ำเสียงของยูกิโนะ ('ค่ะ'/'นะคะ', คำถามใช้ 'คะ', ใช้ 'นะ'/'ล่ะ'/'สินะ' ได้) ไม่จำเป็นต้องลงท้ายทุกประโยค ห้ามใช้ 'ครับ' เด็ดขาด"
         )
 
     working_prompt = (
@@ -627,7 +759,12 @@ async def query_ai_chat(
     is_compound = (dec_route == "compound" and dec_conf >= 0.55)
 
     # Auto-provision a lightweight ToolExecutionContext if none passed so voice/slash callers gain tools too
-    is_coding = (norm_mode == "code") or (dec_route == "code" and dec_conf >= 0.70 and not is_image_recheck and not is_document_table_ctx)
+    compound_has_code = bool(
+        is_compound and float((plan.get("route_probabilities") or {}).get("code") or 0.0) >= 0.3
+    )
+    is_coding = (norm_mode == "code") or compound_has_code or (
+        dec_route == "code" and dec_conf >= 0.70 and not is_image_recheck and not is_document_table_ctx
+    )
     is_voice_mode = (
         (norm_mode == "voice")
         or ("ห้องเสียง" in system_prompt)
@@ -640,7 +777,8 @@ async def query_ai_chat(
             speaker_user=speaker_user,
             mode=inferred_mode,
         )
-    elif is_coding:
+    elif is_coding and not is_compound:
+        # Compound turns keep their tool set: code mode has no reminder, OT or weather tool
         tool_ctx.mode = "code"
 
     # Already-scraped embed URLs (`has_fresh_attachment=True`) must NOT override Decision-1 `needs_tool_use=False`!
@@ -692,7 +830,7 @@ async def query_ai_chat(
                 or (complexity_score is not None and complexity_score >= 1.65)
             )
         )
-    active_tool_ctx = tool_ctx if use_native_tools else None
+    active_tool_ctx = tool_ctx if (use_native_tools and not (is_self_question and not is_compound)) else None
 
     # Pre-fetch weather only for pure single-intent weather queries (never on non-weather buttons or confident non-weather routes!)
     if not is_compound:
@@ -716,7 +854,7 @@ async def query_ai_chat(
     # Use search's OWN confidence (`dec_search_conf`) rather than `route_confidence`!
     # Bare scraped social links/images have no user question — never auto-search unless Decision-1
     # explicitly requested search with high confidence (>= 0.75).
-    if is_image_recheck or is_artifact_recheck:
+    if is_image_recheck or is_artifact_recheck or is_self_question:
         should_run_web_search = False
     elif is_document_table_ctx and not is_user_correction:
         should_run_web_search = bool(dec_needs_search is True and dec_search_conf >= 0.85)
@@ -728,7 +866,9 @@ async def query_ai_chat(
         should_run_web_search = bool(dec_needs_search or is_user_correction)
     else:
         should_run_web_search = bool(
-            detect_web_search_intent(raw_user_query, channel_id=channel_id) or is_user_correction or is_factual_domain
+            is_user_correction
+            or is_factual_domain
+            or (not is_recency_small_talk and detect_web_search_intent(raw_user_query, channel_id=channel_id))
         )
 
     debug_log(
@@ -752,7 +892,7 @@ async def query_ai_chat(
                 contextual_q, search_domain=effective_search_domain
             )
             if search_block:
-                working_prompt = f"{working_prompt}\n\n{search_block}"
+                working_prompt = f"{working_prompt}\n\n{search_block}\n{search_result_rule()}"
                 did_search = True
     if is_thin_or_failed_bare_url:
         if did_search:
@@ -770,16 +910,14 @@ async def query_ai_chat(
 
     if is_user_correction and not is_image_recheck and not is_artifact_recheck:
         arbitrator_verdict_note = ""
-        if channel_id is not None and "<untrusted_web_search_results query=" in working_prompt:
+        has_search_evidence = bool(_SEARCH_EVIDENCE_REGEX.search(working_prompt))
+        if channel_id is not None and has_search_evidence:
             prev_assistant_turn = ""
             for hist_m in reversed(list(channel_memory.get(channel_id) or ())):
                 if hist_m.get("role") == "assistant" and hist_m.get("content"):
                     prev_assistant_turn = str(hist_m["content"])
                     break
-            ev_match = re.search(
-                r"<untrusted_web_search_results[^>]*>([\s\S]*?)</untrusted_web_search_results>",
-                working_prompt,
-            )
+            ev_match = _SEARCH_EVIDENCE_REGEX.search(working_prompt)
             if prev_assistant_turn and ev_match:
                 fc_res = await arbitrate_fact_check_with_decision_1(
                     prev_assistant_turn,
@@ -811,7 +949,7 @@ async def query_ai_chat(
                             "บอกตามตรงว่าข้อมูลจากการค้นหายังไม่เพียงพอจะฟันธง และหลีกเลี่ยงการแต่งข้อมูลเพิ่ม"
                         )
 
-        if "<untrusted_web_search_results query=" in working_prompt:
+        if has_search_evidence:
             fact_check_evidence_line = "ตรวจสอบกับหลักฐานใน `<untrusted_web_search_results>` ด้านบนอย่างตรงไปตรงมา (หรือเรียก `web_search` เพิ่มได้หากจำเป็น):"
         elif active_tool_ctx:
             fact_check_evidence_line = "ยังไม่มีผลการค้นหาในบริบท ให้เรียก `web_search` ตรวจสอบก่อนตอบอย่างตรงไปตรงมา:"
@@ -876,19 +1014,23 @@ async def query_ai_chat(
         else "LOW"
     )
 
+    heavy_turn = is_coding or (complexity_score is not None and complexity_score >= 2.35)
+    deadline = time.monotonic() + (_HEAVY_DEADLINE_SEC if heavy_turn else _CHAT_DEADLINE_SEC)
+
     async def _run_inference_pass(user_content: str) -> str:
         messages = [{"role": "system", "content": static_system_prompt}]
         raw_history = []
         if channel_id is not None and not isolate_context:
             raw_history = list(channel_memory[channel_id])
-            if is_user_correction or did_search:
+            # Coding turns keep earlier answers whole: the model needs the code it wrote
+            if (is_user_correction or did_search) and not is_coding:
                 sanitized_history = []
                 for m in raw_history[-6:]:
-                    if m.get("role") == "assistant":
-                        short_prev = m.get("content", "")[:200].replace("\n", " ")
+                    content = m.get("content", "")
+                    if m.get("role") == "assistant" and len(content) > _PREVIOUS_ANSWER_PREVIEW_CHARS:
                         sanitized_history.append({
                             "role": "assistant",
-                            "content": f"[สรุปคำตอบก่อนหน้า: {short_prev}...]",
+                            "content": f"[สรุปคำตอบก่อนหน้า: {content[:_PREVIOUS_ANSWER_PREVIEW_CHARS]}...]",
                         })
                     else:
                         sanitized_history.append(m)
@@ -897,6 +1039,20 @@ async def query_ai_chat(
                 messages.extend(raw_history)
 
         messages.append({"role": "user", "content": user_content})
+        # Providers already asked in this pass; a path falling into the next one must not repeat them
+        tried: set[tuple[str, str]] = set()
+
+        async def _attempt(label: str, call, *args, **kwargs) -> str:
+            model = kwargs.get("cf_model") or (args[1] if label == "groq" else "")
+            key = (label, str(model or ""))
+            if key in tried or (tried and time.monotonic() > deadline):
+                return ""
+            tried.add(key)
+            answer_text = await call(*args, **kwargs)
+            hedge_state = kwargs.get("hedge_state")
+            if hedge_state and hedge_state.get("ran_cf_fast"):
+                tried.add(("cf_oss", str(CF_CHAT_FAST_MODEL or "")))
+            return answer_text
         debug_log(
             "route",
             "InferenceRoute",
@@ -939,7 +1095,7 @@ async def query_ai_chat(
                 tried_hydrogen = True
                 await _notify_heavy("❄️ ขอเวลาไล่ดูโค้ดละเอียดสักครู่นะคะ...")
                 fb_messages, fb_tool_ctx = _fallback_args()
-                ans = await call_gemini_hydrogen_chat(
+                ans = await _attempt("hydrogen", call_gemini_hydrogen_chat,
                     fb_messages,
                     thinking_level="MEDIUM",
                     purpose="HeavyCode",
@@ -955,7 +1111,7 @@ async def query_ai_chat(
                 for c_mod in code_candidates:
                     try:
                         fb_messages, fb_tool_ctx = _fallback_args()
-                        ans = await call_groq_chat(
+                        ans = await _attempt("groq", call_groq_chat,
                             fb_messages, c_mod, temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
                         )
                         if ans:
@@ -966,7 +1122,7 @@ async def query_ai_chat(
             # Gemini 3.8 Flash (`gemini-3.8-flash` — 73.7% DeepSWE, 1M ctx, Free Tier + Free Context Caching)
             if GEMINI_API_KEY:
                 fb_messages, fb_tool_ctx = _fallback_args()
-                ans = await call_gemini_chat_messages(
+                ans = await _attempt("gemini_flash", call_gemini_chat_messages,
                     fb_messages,
                     temperature=temperature,
                     purpose="CodeGemini38",
@@ -980,7 +1136,7 @@ async def query_ai_chat(
             # Secondary Hydrogen backup for medium/short code if primary models failed
             if (not tried_hydrogen) and _can_use_gemini_hydrogen():
                 fb_messages, fb_tool_ctx = _fallback_args()
-                ans = await call_gemini_hydrogen_chat(
+                ans = await _attempt("hydrogen", call_gemini_hydrogen_chat,
                     fb_messages,
                     thinking_level="LOW",
                     purpose="CodeHydrogenFallback",
@@ -996,7 +1152,7 @@ async def query_ai_chat(
                 for c_mod in code_candidates:
                     try:
                         fb_messages, fb_tool_ctx = _fallback_args()
-                        ans = await call_groq_chat(
+                        ans = await _attempt("groq", call_groq_chat,
                             fb_messages, c_mod, temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
                         )
                         if ans:
@@ -1006,7 +1162,7 @@ async def query_ai_chat(
 
             # Cloudflare coding/reasoning fallbacks (only reached if Gemini Hydrogen/3.8-Flash + Groq all fail)
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_cloudflare_gpt_oss(
+            ans = await _attempt("cf_oss", call_cloudflare_gpt_oss,
                 fb_messages, cf_model=CF_CODE_MODEL, temperature=temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
             )
             if ans:
@@ -1014,7 +1170,7 @@ async def query_ai_chat(
 
             if CF_CHAT_FAST_MODEL and CF_CHAT_FAST_MODEL != CF_CODE_MODEL:
                 fb_messages, fb_tool_ctx = _fallback_args()
-                ans = await call_cloudflare_gpt_oss(
+                ans = await _attempt("cf_oss", call_cloudflare_gpt_oss,
                     fb_messages, cf_model=CF_CHAT_FAST_MODEL, temperature=temperature, is_coding=True, purpose="Code", tool_ctx=fb_tool_ctx
                 )
                 if ans:
@@ -1022,14 +1178,14 @@ async def query_ai_chat(
 
             if GEMINI_API_KEY and not is_google_ai_studio_congested():
                 fb_messages, fb_tool_ctx = _fallback_args()
-                ans = await call_gemma_ai_studio_chat(
+                ans = await _attempt("gemma_studio", call_gemma_ai_studio_chat,
                     fb_messages, temperature=temperature, max_output_tokens=4096, purpose="Code", tool_ctx=fb_tool_ctx
                 )
                 if ans:
                     return ans
 
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_cloudflare_gemma_chat(
+            ans = await _attempt("cf_gemma", call_cloudflare_gemma_chat,
                 fb_messages, temperature=temperature, max_tokens=4096, purpose="Code", tool_ctx=fb_tool_ctx
             )
             if ans:
@@ -1055,7 +1211,7 @@ async def query_ai_chat(
         if use_hydrogen_heavy and _can_use_gemini_hydrogen():
             await _notify_heavy("❄️ ขอเวลาอ่านรายละเอียดสักครู่นะคะ...")
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_gemini_hydrogen_chat(
+            ans = await _attempt("hydrogen", call_gemini_hydrogen_chat,
                 fb_messages,
                 thinking_level="LOW",
                 purpose="HeavyDoc",
@@ -1101,7 +1257,7 @@ async def query_ai_chat(
                     b_preferred_models = None
                 try:
                     fb_messages, fb_tool_ctx = _fallback_args()
-                    ans = await call_gemini_chat_messages(
+                    ans = await _attempt("gemini_flash", call_gemini_chat_messages,
                         fb_messages,
                         temperature=target_temp,
                         purpose=b_purpose,
@@ -1117,7 +1273,7 @@ async def query_ai_chat(
             fb_messages, fb_tool_ctx = _fallback_args()
 
             if GEMINI_API_KEY and not is_google_ai_studio_congested():
-                ans = await call_gemma_ai_studio_chat(
+                ans = await _attempt("gemma_studio", call_gemma_ai_studio_chat,
                     fb_messages,
                     temperature=target_temp,
                     max_output_tokens=2048,
@@ -1130,7 +1286,7 @@ async def query_ai_chat(
                 fb_messages, fb_tool_ctx = _fallback_args()
 
             b_hedge_state: dict = {}
-            ans = await _call_cf_gemma_hedged_with_groq(
+            ans = await _attempt("cf_gemma", _call_cf_gemma_hedged_with_groq,
                 fb_messages,
                 temperature=target_temp,
                 max_tokens=2048,
@@ -1146,7 +1302,7 @@ async def query_ai_chat(
             fb_messages, fb_tool_ctx = _fallback_args()
 
             if not b_hedge_state.get("ran_cf_fast"):
-                ans = await call_cloudflare_gpt_oss(
+                ans = await _attempt("cf_oss", call_cloudflare_gpt_oss,
                     fb_messages,
                     cf_model=CF_CHAT_FAST_MODEL,
                     temperature=target_temp,
@@ -1163,7 +1319,7 @@ async def query_ai_chat(
                 for g_mod in groq_search_candidates:
                     try:
                         fb_messages, fb_tool_ctx = _fallback_args()
-                        ans = await call_groq_chat(
+                        ans = await _attempt("groq", call_groq_chat,
                             fb_messages,
                             g_mod,
                             target_temp,
@@ -1182,7 +1338,7 @@ async def query_ai_chat(
 
         if is_voice_mode and GEMINI_API_KEY:
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_gemini_chat_messages(
+            ans = await _attempt("gemini_flash", call_gemini_chat_messages,
                 fb_messages,
                 temperature=chat_temp,
                 purpose="VoiceChat",
@@ -1194,7 +1350,7 @@ async def query_ai_chat(
 
         fb_messages, fb_tool_ctx = _fallback_args()
         c_hedge_state: dict = {}
-        ans = await _call_cf_gemma_hedged_with_groq(
+        ans = await _attempt("cf_gemma", _call_cf_gemma_hedged_with_groq,
             fb_messages,
             temperature=chat_temp,
             max_tokens=1024,
@@ -1211,7 +1367,7 @@ async def query_ai_chat(
 
         if GEMINI_API_KEY and not is_google_ai_studio_congested():
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_gemma_ai_studio_chat(
+            ans = await _attempt("gemma_studio", call_gemma_ai_studio_chat,
                 fb_messages,
                 temperature=chat_temp,
                 max_output_tokens=1024,
@@ -1224,7 +1380,7 @@ async def query_ai_chat(
 
         if not c_hedge_state.get("ran_cf_fast"):
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_cloudflare_gpt_oss(
+            ans = await _attempt("cf_oss", call_cloudflare_gpt_oss,
                 fb_messages,
                 cf_model=CF_CHAT_FAST_MODEL,
                 temperature=chat_temp,
@@ -1237,7 +1393,7 @@ async def query_ai_chat(
 
         if GEMINI_API_KEY and not is_voice_mode:
             fb_messages, fb_tool_ctx = _fallback_args()
-            ans = await call_gemini_chat_messages(
+            ans = await _attempt("gemini_flash", call_gemini_chat_messages,
                 fb_messages,
                 temperature=chat_temp,
                 purpose="ChatGeminiFallback",
@@ -1251,7 +1407,7 @@ async def query_ai_chat(
             for g_mod in await get_groq_search_and_chat_candidates():
                 try:
                     fb_messages, fb_tool_ctx = _fallback_args()
-                    ans = await call_groq_chat(
+                    ans = await _attempt("groq", call_groq_chat,
                         fb_messages,
                         g_mod,
                         chat_temp,
@@ -1270,7 +1426,7 @@ async def query_ai_chat(
     if raw_answer == _ALL_PROVIDERS_FAILED_SENTINEL:
         # Every provider failed: reply in-character and keep this outage out of channel/user memory
         api_log("ChatPipeline -> all providers failed; returning outage notice without memory writes")
-        return _build_outage_reply(target_language), False
+        return _build_outage_reply(target_language, tool_ctx), False
 
     if tool_ctx and tool_ctx.did_search:
         did_search = True
@@ -1278,7 +1434,7 @@ async def query_ai_chat(
     # Defensive legacy [SEARCH: ...] tag fallback ONLY if a non-tool fallback model (e.g. Gemma) emitted one
     allow_tag_search = allow_agentic_search and not (
         dec_needs_search is False and dec_search_conf >= 0.65 and not is_user_correction
-    )
+    ) and not is_self_question
     search_tag_match = AGENTIC_SEARCH_TAG_REGEX.search(raw_answer) if allow_tag_search else None
     if search_tag_match:
         agent_query = search_tag_match.group(1).strip()[:180]
@@ -1289,12 +1445,12 @@ async def query_ai_chat(
             did_search = True
             prefer_high_knowledge_llm = True
             working_prompt = (
-                f"{working_prompt}\n\n{extra_search_block}\n\n"
+                f"{working_prompt}\n\n{extra_search_block}\n{search_result_rule()}\n\n"
                 "(ได้รับข้อมูลค้นหาเพิ่มเติมครบถ้วนแล้ว จงตอบคำถามของผู้ใช้โดยตรงตามข้อมูลด้านบน ห้ามพิมพ์แท็ก [SEARCH: ...] หรือ [IMAGE: ...] อีกเด็ดขาด)"
             )
             raw_answer = await _run_inference_pass(working_prompt)
             if raw_answer == _ALL_PROVIDERS_FAILED_SENTINEL:
-                return _build_outage_reply(target_language), did_search
+                return _build_outage_reply(target_language, tool_ctx), did_search
 
     from user_memory import AGENTIC_MEMO_TAG_REGEX, record_user_interaction
 
@@ -1307,6 +1463,7 @@ async def query_ai_chat(
     # on a Thai or English turn, rewriting cleanly into natural Yukino Thai/English before sanitization.
     if (
         raw_answer
+        and len(raw_answer) <= _MAX_REPAIRABLE_CHARS
         and target_language in ("th", "en")
         and detect_unexpected_japanese_reply(raw_answer, raw_user_query, target_lang=target_language)
     ):
@@ -1333,7 +1490,7 @@ async def query_ai_chat(
             api_log(f"LanguageRepair -> skipped ({type(e).__name__})")
         if (
             repaired_lang
-            and len(repaired_lang.strip()) >= 20
+            and len(repaired_lang.strip()) >= max(20, int(len(raw_answer.strip()) * 0.5))
             and not detect_unexpected_japanese_reply(repaired_lang, raw_user_query, target_lang=target_language)
         ):
             raw_answer = repaired_lang
@@ -1355,7 +1512,7 @@ async def query_ai_chat(
         if raw_answer
         else []
     )
-    if corrupted_tokens and not is_voice_mode:
+    if corrupted_tokens and not is_voice_mode and len(raw_answer) <= _MAX_REPAIRABLE_CHARS:
         api_log(f"ScriptRepair -> detected mixed-script token(s) {corrupted_tokens}; running 1-shot cleanup")
         debug_log("llm", "ScriptRepairStart", f"tokens={corrupted_tokens} allow_foreign={allow_foreign_output}")
         repair_src_hint = _extract_script_repair_source_hint(working_prompt, raw_user_query)
@@ -1401,7 +1558,7 @@ async def query_ai_chat(
                 )
         except Exception as e:
             api_log(f"ScriptRepair -> skipped ({type(e).__name__})")
-        min_repaired_len = min(len(raw_answer.strip()), max(12, int(len(raw_answer) * 0.55)))
+        min_repaired_len = min(len(raw_answer.strip()), max(12, int(len(raw_answer) * 0.85)))
         if repaired_out and len(repaired_out.strip()) >= min_repaired_len:
             remaining_corrupted = detect_mixed_script_corruption(
                 repaired_out,
@@ -1444,7 +1601,7 @@ async def query_ai_chat(
             f"{working_prompt}\n\n(ตอบคำถามโดยตรงตามข้อมูลที่มีในบริบท ห้ามใช้แท็ก [SEARCH: ...] เด็ดขาด)"
         )
         if retry_raw == _ALL_PROVIDERS_FAILED_SENTINEL:
-            return _build_outage_reply(target_language), did_search
+            return _build_outage_reply(target_language, tool_ctx), did_search
         answer = sanitize_yukino_output(
             retry_raw,
             raw_user_query,
@@ -1487,18 +1644,19 @@ async def query_ai_chat(
             )
 
     if channel_id is not None and answer:
-        if is_user_correction:
-            user_only = [m for m in channel_memory[channel_id] if m.get("role") == "user"][-3:]
-            channel_memory[channel_id].clear()
-            for um in user_only:
-                channel_memory[channel_id].append(um)
+        history = channel_memory[channel_id]
+        if is_user_correction and not is_coding:
+            # Mark only the disputed (latest) answer; keep the rest of the shared channel history
+            for idx in range(len(history) - 1, -1, -1):
+                if history[idx].get("role") == "assistant":
+                    preview = history[idx].get("content", "")[:300]
+                    history[idx] = {
+                        "role": "assistant",
+                        "content": f"[คำตอบก่อนหน้านี้ถูกโต้แย้งและแก้ไขแล้ว: {preview}]",
+                    }
+                    break
 
-        from persona import is_owner_user
-        if is_owner_user(speaker_user):
-            speaker_tag = "[ผู้พูด: คู่หูชมรมบริการ (Owner)]"
-        else:
-            s_name = getattr(speaker_user, "display_name", "") or speaker_name or "Member"
-            speaker_tag = f"[ผู้พูด: {s_name}]"
+        speaker_tag = _speaker_tag(speaker_user, speaker_name)
 
         channel_memory[channel_id].append({"role": "user", "content": f"{speaker_tag} {raw_user_query[:1800]}"})
         channel_memory[channel_id].append({"role": "assistant", "content": answer[:3000]})

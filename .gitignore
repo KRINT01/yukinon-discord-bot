@@ -1,2 +1,8 @@
-/__pycache__
-/tests/__pycache__
+__pycache__/
+.venv/
+.env
+.env.*
+!.env.example
+user_profiles.json
+user_profiles.json.tmp
+user_profiles.json.corrupt

@@ -86,6 +86,7 @@ from config import (
     save_temp_image_cache,
     prune_stale_attachments,
     close_http_session,
+    allow_user_request,
     is_discord_cloudflare_1015,
     format_discord_http_error_brief,
 )
@@ -99,6 +100,7 @@ from persona import (
     CODE_SYSTEM_PROMPT,
     YUKIPEDIA_SYSTEM_PROMPT,
 )
+from persona_rules import character_name_rule
 from user_memory import (
     restore_user_profiles_from_discord,
     backup_user_profiles_to_discord,
@@ -156,6 +158,7 @@ from voice_engine import (
     clear_voice_scribe_session,
     register_voice_sink,
     unregister_voice_sink,
+    _ACTIVE_VOICE_SINKS,
 )
 from ui_interactions import (
     CodeReviewActionView,
@@ -168,6 +171,8 @@ from ui_interactions import (
     should_attach_interactive_view,
     has_valid_extracted_context,
     is_failure_or_refusal_reply,
+    is_dm_user_allowed,
+    defuse_ot_markers,
 )
 from tools import ToolExecutionContext, TOOL_SPECS
 from discord_tables import format_markdown_tables_for_discord
@@ -190,6 +195,9 @@ from protect_watcher import (
 )
 
 OT_REPORT_CHANNEL_ID = int(os.getenv("OT_REPORT_CHANNEL_ID", "0") or "0")
+RESTORE_WAIT_SEC = 30.0
+RATE_LIMIT_NOTICE = "ส่งมาถี่เกินไปแล้วค่ะ เว้นสักครู่แล้วค่อยลองใหม่นะคะ"
+DM_NOT_ALLOWED_NOTICE = "ข้อความส่วนตัวเปิดให้เฉพาะสมาชิกของเซิร์ฟเวอร์ที่ได้รับสิทธิ์ค่ะ"
 
 
 class _HeavyStatusTracker:
@@ -645,10 +653,11 @@ async def _resolve_ot_report_dm_channel(uid_str: str, prof: dict):
 
 @tasks.loop(minutes=15)
 async def monthly_ot_auto_report_task():
-    if not bot.is_ready():
+    if not bot.is_ready() or not state.profiles_restored:
         return
     now_th = datetime.now(ZoneInfo("Asia/Bangkok"))
-    if now_th.day != 1 or now_th.hour < 9:
+    # Days 2-7 catch up after downtime on day 1; the per-user month mark prevents duplicates
+    if now_th.day > 7 or (now_th.day == 1 and now_th.hour < 9):
         return
 
     prev_year, prev_month, prev_month_label = get_previous_month_info(now_th)
@@ -657,52 +666,70 @@ async def monthly_ot_auto_report_task():
     for uid_str, prof in list(user_profiles.items()):
         if uid_str == META_KEY or not isinstance(prof, dict):
             continue
-        if not is_user_ot_auto_report_enabled(prof):
-            continue
-        if get_user_last_ot_report_ym(prof) == ym_key:
-            continue
-
-        ot_logs = prof.get("ot_logs") or []
-        has_prev_month_data = any(
-            (pk := _parse_stored_ot_date(e.get("date", ""))) is not None
-            and pk[0] == prev_year
-            and pk[1] == prev_month
-            for e in ot_logs
-        )
-        # Do nothing for users who have no OT entries for the previous month
-        if not has_prev_month_data:
-            continue
-
-        target_channel, is_dm_dest = await _resolve_ot_report_dm_channel(uid_str, prof)
-        if not target_channel:
-            continue
-
-        # At-most-once per user: persisted right before sending so restarts never resend duplicate DMs
-        await mark_user_ot_report_sent(uid_str, ym_key)
-        summary_md = build_monthly_ot_summary_markdown(
-            ot_logs, prev_year, prev_month, auto_report_enabled=True
-        )
-        report_text = f"📅 **[สรุปยอด OT ประจำเดือน{prev_month_label} — รายงานอัตโนมัติวันที่ 1 ของเดือนใหม่]**\n{summary_md}"
-        if len(report_text) <= 7500:
-            report_text = format_markdown_tables_for_discord(report_text)
-
         try:
-            await send_chunked_response(target_channel, report_text)
-            api_log(f"OT Auto-Report -> sent {ym_key} to uid={uid_str[-4:]} ({'DM' if is_dm_dest else 'OwnerChannel'})")
-        except discord.Forbidden:
-            # User closed server DMs: fallback to OT_REPORT_CHANNEL_ID only for Owner; never leak others publicly
-            if is_dm_dest and prof.get("is_owner") and OT_REPORT_CHANNEL_ID:
-                fallback_ch = bot.get_channel(OT_REPORT_CHANNEL_ID)
-                if fallback_ch is not None:
-                    try:
-                        await send_chunked_response(fallback_ch, report_text)
-                        api_log(f"OT Auto-Report -> DM closed for owner; sent {ym_key} to OT_REPORT_CHANNEL_ID")
-                        continue
-                    except Exception:
-                        pass
-            api_log(f"OT Auto-Report -> skipped uid={uid_str[-4:]} (DMs disabled)")
+            await _send_monthly_ot_report(uid_str, prof, prev_year, prev_month, prev_month_label, ym_key)
         except Exception as e:
-            api_log(f"OT Auto-Report -> send note uid={uid_str[-4:]} ({type(e).__name__}: {str(e)[:100]})")
+            api_log(f"OT Auto-Report -> failed uid={uid_str[-4:]} ({type(e).__name__}: {str(e)[:100]})")
+
+
+async def _send_monthly_ot_report(
+    uid_str: str, prof: dict, prev_year: int, prev_month: int, prev_month_label: str, ym_key: str
+) -> None:
+    if not is_user_ot_auto_report_enabled(prof):
+        return
+    last_ym = get_user_last_ot_report_ym(prof)
+    if last_ym == ym_key:
+        return
+
+    ot_logs = prof.get("ot_logs") or []
+    has_prev_month_data = any(
+        (pk := _parse_stored_ot_date(e.get("date", ""))) is not None
+        and pk[0] == prev_year
+        and pk[1] == prev_month
+        for e in ot_logs
+    )
+    # Do nothing for users who have no OT entries for the previous month
+    if not has_prev_month_data:
+        return
+
+    target_channel, is_dm_dest = await _resolve_ot_report_dm_channel(uid_str, prof)
+    if not target_channel:
+        return
+
+    summary_md = build_monthly_ot_summary_markdown(
+        ot_logs, prev_year, prev_month, auto_report_enabled=True
+    )
+    report_text = f"📅 **[สรุปยอด OT ประจำเดือน{prev_month_label} — รายงานอัตโนมัติต้นเดือน]**\n{summary_md}"
+    if len(report_text) <= 7500:
+        report_text = format_markdown_tables_for_discord(report_text)
+
+    # At-most-once per user: persisted right before sending so restarts never resend duplicate DMs
+    await mark_user_ot_report_sent(uid_str, ym_key)
+    try:
+        await send_chunked_response(target_channel, report_text)
+        api_log(f"OT Auto-Report -> sent {ym_key} to uid={uid_str[-4:]} ({'DM' if is_dm_dest else 'OwnerChannel'})")
+    except discord.Forbidden:
+        # User closed server DMs: fallback to OT_REPORT_CHANNEL_ID only for Owner; never leak others publicly
+        if is_dm_dest and prof.get("is_owner") and OT_REPORT_CHANNEL_ID:
+            fallback_ch = bot.get_channel(OT_REPORT_CHANNEL_ID)
+            if fallback_ch is not None:
+                try:
+                    await send_chunked_response(fallback_ch, report_text)
+                    api_log(f"OT Auto-Report -> DM closed for owner; sent {ym_key} to OT_REPORT_CHANNEL_ID")
+                    return
+                except Exception:
+                    pass
+        api_log(f"OT Auto-Report -> skipped uid={uid_str[-4:]} (DMs disabled)")
+    except Exception as e:
+        # Transient failure: clear the mark so a later tick retries
+        await mark_user_ot_report_sent(uid_str, last_ym)
+        api_log(f"OT Auto-Report -> send failed, will retry uid={uid_str[-4:]} ({type(e).__name__})")
+
+
+@monthly_ot_auto_report_task.error
+async def _monthly_ot_auto_report_error(error: BaseException):
+    api_log(f"OT Auto-Report -> loop error ({type(error).__name__}); restarting")
+    monthly_ot_auto_report_task.restart()
 
 
 @tasks.loop(seconds=30)
@@ -768,43 +795,72 @@ class YukinonBot(commands.Bot):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.web_runner = None
-        self._shutdown_flushed = False
+        self._flush_task = None
+        self._restore_running = False
+        self._restore_done = asyncio.Event()
         self._cf1015_backoff_note = ""
         self._shutdown_event = None
         self._sigterm_registered = False
 
     async def _flush_state_before_shutdown(self, reason: str = "Shutdown") -> None:
         """
-        Gracefully finalizes any active in-RAM Voice Scribe sessions and force-flushes
-        dirty `user_profiles.json` to `#yukinon-memory` before Render stops the container.
+        Flushes dirty `user_profiles.json` to `#yukinon-memory`, then saves any active Voice Scribe
+        transcripts, before Render stops the container. Concurrent callers share one flush.
         """
-        if self._shutdown_flushed:
+        if self._flush_task is None:
+            self._flush_task = asyncio.create_task(self._run_shutdown_flush(reason))
+        await asyncio.shield(self._flush_task)
+
+    async def _run_shutdown_flush(self, reason: str) -> None:
+        api_log(f"Graceful Shutdown ({reason}) -> flushing dirty user profiles & active Scribe sessions...")
+        # No reminder may be dequeued and saved after the final flush
+        if reminder_dispatch_task.is_running():
+            task = reminder_dispatch_task.get_task()
+            reminder_dispatch_task.cancel()
+            # Let it requeue and save the unsent reminders; wait() never cancels it a second time
+            if task is not None:
+                await asyncio.wait({task}, timeout=6.0)
+
+        # 1. Profiles first: Render's grace period is short and this is the only durable copy
+        await self._flush_dirty_profiles()
+
+        # 2. Save raw transcripts in parallel (no LLM summary, which would not finish in time)
+        active = [gid for gid in list(voice_scribe_sessions.keys()) if is_voice_scribe_active(gid)]
+        if active:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(
+                        *(self._save_scribe_transcript(gid) for gid in active), return_exceptions=True
+                    ),
+                    timeout=10.0,
+                )
+            except Exception as e:
+                api_log(f"Graceful Shutdown Scribe note: {type(e).__name__}")
+
+        await self._flush_dirty_profiles()
+
+    async def _save_scribe_transcript(self, gid: int) -> None:
+        sess = voice_scribe_sessions.get(gid)
+        if not sess:
             return
-        self._shutdown_flushed = True
-        api_log(f"Graceful Shutdown ({reason}) -> flushing active Scribe sessions & dirty user profiles...")
+        sink = _ACTIVE_VOICE_SINKS.get(gid)
+        if sink is not None:
+            try:
+                await sink.flush_pending_utterances(timeout_sec=4.0)
+            except Exception as e:
+                api_log(f"Graceful Shutdown Scribe flush note: {type(e).__name__}")
+        sess["stopping"] = True
+        entries = sorted(sess.get("entries") or [], key=lambda x: x["ts"])
+        channel = sess.get("text_channel")
+        if entries and channel is not None:
+            transcript = "\n".join(f"[{e['time_str']}] {e['speaker']}: {e['text']}" for e in entries)
+            await channel.send(
+                "📝 ระบบกำลังรีสตาร์ท จึงหยุดจดและแนบบันทึกคำพูดไว้ให้ค่ะ (ยังไม่ได้สรุป)",
+                file=discord.File(io.BytesIO(transcript.encode("utf-8")), filename="scribe_transcript.txt"),
+            )
+        clear_voice_scribe_session(gid)
 
-        # 1. Finalize active Voice Scribe sessions (bounded to 10s so SIGTERM completes cleanly)
-        for gid in list(voice_scribe_sessions.keys()):
-            if is_voice_scribe_active(gid):
-                guild = self.get_guild(gid)
-                if guild is not None:
-                    try:
-                        await asyncio.wait_for(
-                            stop_voice_scribe_session(
-                                guild,
-                                triggered_by=reason,
-                                speak_ack=False,
-                                reason=f"รีสตาร์ทระบบอัตโนมัติ ({reason})",
-                            ),
-                            timeout=10.0,
-                        )
-                    except Exception as e:
-                        api_log(f"Graceful Shutdown Scribe note (guild={gid}): {type(e).__name__}")
-                        clear_voice_scribe_session(gid)
-                else:
-                    clear_voice_scribe_session(gid)
-
-        # 2. Force-flush any dirty user_profiles.json edits to #yukinon-memory
+    async def _flush_dirty_profiles(self) -> None:
         if has_dirty_user_profiles() and self.is_ready():
             try:
                 await asyncio.wait_for(backup_user_profiles_to_discord(force=True), timeout=6.0)
@@ -888,8 +944,7 @@ class YukinonBot(commands.Bot):
         unload_paradee_tts(reason="shutdown")
         if monthly_ot_auto_report_task.is_running():
             monthly_ot_auto_report_task.cancel()
-        if reminder_dispatch_task.is_running():
-            reminder_dispatch_task.cancel()
+        # reminder_dispatch_task is stopped by the flush above; cancelling again would cut its save
         cancel_all_protect_peeks()
         stop_protect_watcher()
         await close_http_session()
@@ -909,12 +964,36 @@ bot = YukinonBot(
 state.bot = bot
 
 
+async def _wait_for_profile_restore() -> None:
+    """Holds incoming requests until the startup restore ends, so a profile write never races it."""
+    if state.profiles_restored or bot.ws is None:
+        return
+    try:
+        await asyncio.wait_for(bot._restore_done.wait(), timeout=RESTORE_WAIT_SEC)
+    except asyncio.TimeoutError:
+        api_log("Profile restore still running -> handling request anyway")
+
+
+async def _refuse_request(channel, author, is_dm: bool) -> bool:
+    """DM allowlist and per-user rate limit. Sends the notice and returns True when refused."""
+    if is_dm and not await is_dm_user_allowed(bot, author):
+        await channel.send(DM_NOT_ALLOWED_NOTICE)
+        return True
+    if not is_owner_user(author) and not allow_user_request(author.id):
+        await channel.send(RATE_LIMIT_NOTICE)
+        return True
+    return False
+
+
 @bot.check
 async def verify_allowed_guild(ctx):
-    if not ALLOWED_GUILD_IDS or ctx.guild is None or ctx.guild.id in ALLOWED_GUILD_IDS:
-        return True
-    await ctx.send("เซิร์ฟเวอร์นี้ยังไม่ได้เปิดสิทธิ์ให้ฉันใช้งานนะคะ")
-    return False
+    if ALLOWED_GUILD_IDS and ctx.guild is not None and ctx.guild.id not in ALLOWED_GUILD_IDS:
+        await ctx.send("เซิร์ฟเวอร์นี้ยังไม่ได้เปิดสิทธิ์ให้ฉันใช้งานนะคะ")
+        return False
+    if await _refuse_request(ctx, ctx.author, ctx.guild is None):
+        return False
+    await _wait_for_profile_restore()
+    return True
 
 
 @bot.event
@@ -925,7 +1004,8 @@ async def on_command_error(ctx, error):
         await ctx.send(f"ยังพิมพ์ข้อมูลไม่ครบนะคะ (ขาด `{error.param.name}`)")
         return
     if isinstance(error, commands.BadArgument):
-        await ctx.send(f"รูปแบบข้อมูลไม่ถูกต้องนะคะ (`{error}`)")
+        api_log(f"PrefixCommand BadArgument -> {str(error)[:160]}")
+        await ctx.send("รูปแบบข้อมูลไม่ถูกต้องนะคะ")
         return
     orig = getattr(error, "original", error)
     cmd_name = getattr(getattr(ctx, "command", None), "name", "unknown")
@@ -950,11 +1030,19 @@ async def on_error(event_method, *args, **kwargs):
 @bot.event
 async def on_ready():
     # Guard against Discord gateway reconnects so unsaved in-RAM profile updates are never overwritten!
-    if not state.profiles_restored:
-        await restore_user_profiles_from_discord(bot)
-        state.profiles_restored = True
-    else:
+    if state.profiles_restored:
         api_log("Discord Gateway reconnected (on_ready) -> preserved in-RAM user profiles.")
+    elif not bot._restore_running:
+        bot._restore_running = True
+        try:
+            await restore_user_profiles_from_discord(bot)
+            state.profiles_restored = True
+        except Exception as e:
+            # Tasks below still start; they wait for a later on_ready to restore successfully
+            api_log(f"Profile restore failed -> {type(e).__name__}: {str(e)[:120]}")
+        finally:
+            bot._restore_running = False
+            bot._restore_done.set()
     if not monthly_ot_auto_report_task.is_running():
         monthly_ot_auto_report_task.start()
     if not reminder_dispatch_task.is_running():
@@ -1013,6 +1101,9 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
                     )
                 else:
                     clear_voice_scribe_session(guild.id)
+                # The summary can take a while; stay if someone came back meanwhile
+                if any(not m.bot for m in vc.channel.members):
+                    return
                 if hasattr(vc, "stop_listening"):
                     try:
                         vc.stop_listening()
@@ -1182,6 +1273,7 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
             )
         finally:
             await heavy_tracker.cleanup()
+        answer = defuse_ot_markers(answer, tool_ctx)
 
         view = (
             build_contextual_suggestion_view(
@@ -1192,7 +1284,8 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
                 source_message=msg,
                 decision_plan=dec_plan,
             )
-            if should_attach_interactive_view(
+            # No guide or summary buttons for a subject the search could not find
+            if 'status="no_results"' not in search_block and should_attach_interactive_view(
                 effective_query,
                 answer,
                 did_search=bool(did_search or search_block),
@@ -1207,6 +1300,18 @@ async def process_yukipedia_request(ctx_or_message, raw_prompt: str = ""):
         )
 
 
+def _own_role_ids(guild) -> set[int]:
+    """The bot's integration role shares its name, so members often mention it instead of the user."""
+    if guild is None or bot.user is None:
+        return set()
+    return {r.id for r in guild.roles if r.tags and r.tags.bot_id == bot.user.id}
+
+
+def _strip_bot_mentions(text: str, own_role_ids: set[int]) -> str:
+    patterns = [rf"<@!?{bot.user.id}>"] + [rf"<@&{rid}>" for rid in own_role_ids]
+    return re.sub("|".join(patterns), "", text).strip()
+
+
 @bot.event
 async def on_message(message: discord.Message):
     if message.author.bot or (message.guild and ALLOWED_GUILD_IDS and message.guild.id not in ALLOWED_GUILD_IDS):
@@ -1216,7 +1321,8 @@ async def on_message(message: discord.Message):
         return
     is_dm = message.guild is None
     is_ai_chan = message.channel.id in AI_CHANNEL_IDS
-    is_mentioned = bot.user in message.mentions
+    own_role_ids = _own_role_ids(message.guild)
+    is_mentioned = bot.user in message.mentions or any(r.id in own_role_ids for r in message.role_mentions)
     is_ot_trigger = is_ot_command_text(
         message.content,
         channel_id=message.channel.id,
@@ -1228,14 +1334,17 @@ async def on_message(message: discord.Message):
     ref_msg = await resolve_referenced_message(message) if message.reference else None
     is_reply = bool(ref_msg and bot.user and ref_msg.author.id == bot.user.id)
     has_audio = any(a.filename.lower().endswith(AUDIO_EXTENSIONS) for a in message.attachments)
-    if not (is_dm or is_ai_chan or is_mentioned or is_reply or has_audio or is_ot_trigger or is_mem_trigger or is_rem_trigger):
+    if not (is_dm or is_ai_chan or is_mentioned or is_reply or is_ot_trigger or is_mem_trigger or is_rem_trigger):
         return
+    if await _refuse_request(message.channel, message.author, is_dm):
+        return
+    await _wait_for_profile_restore()
 
-    clean_prompt = re.sub(rf"<@!?{bot.user.id}>", "", message.content).strip()
+    clean_prompt = _strip_bot_mentions(message.content, own_role_ids)
     clean_prompt = CUSTOM_EMOJI_REGEX.sub(r":\1:", clean_prompt).strip()
 
     if not clean_prompt and ref_msg and ref_msg.content and (not bot.user or ref_msg.author.id != bot.user.id):
-        inherited = re.sub(rf"<@!?{bot.user.id}>", "", ref_msg.content).strip()
+        inherited = _strip_bot_mentions(ref_msg.content, own_role_ids)
         inherited = CUSTOM_EMOJI_REGEX.sub(r":\1:", inherited).strip()
         if re.match(r"^!(?:manga|translate|tl)\b", inherited, re.IGNORECASE):
             lang_arg = re.sub(r"^!(?:manga|translate|tl)\s*", "", inherited, flags=re.IGNORECASE).strip()
@@ -1555,8 +1664,8 @@ async def on_message(message: discord.Message):
                 user_request = (
                     f"{clean_prompt}\n"
                     "(ผู้ใช้ส่งลิงก์นี้มาให้ เล่าเหตุการณ์และบริบทของโพสต์โดยเชื่อมโยงแคปชัน ชื่อผู้วาด และบทสนทนาในภาพเป็นย่อหน้าสนทนาต่อเนื่อง "
-                    "แปลบทพูดสำคัญให้เป็นธรรมชาติ คงชื่อผู้วาด/ศิลปินตามต้นฉบับทุกตัวอักษรโดยไม่แปลหรือทับศัพท์เป็นไทย (เช่น `<Original Artist Name> (@<handle>)`) "
-                    "ใช้ชื่อตัวละครและชื่อเฉพาะให้ครบทุกพยางค์ตาม Canonical Names (หากมีชื่อภาษาญี่ปุ่นให้เขียนเป็นอักษรไทยให้ครบพยางค์ ส่วนชื่อหรือฉายาภาษาอังกฤษให้คงเป็นภาษาอังกฤษตามต้นฉบับ) ไม่ต้องวางลิงก์โพสต์ซ้ำ แล้วแทรกความเห็นส่วนตัวสั้นๆ ลงไปอย่างเป็นธรรมชาติโดยไม่ตั้งหัวข้อและไม่จบด้วยคำถามชวนคุย)"
+                    f"แปลบทพูดสำคัญให้เป็นธรรมชาติ {character_name_rule()} "
+                    "ไม่ต้องวางลิงก์โพสต์ซ้ำ แล้วแทรกความเห็นส่วนตัวสั้นๆ ลงไปอย่างเป็นธรรมชาติโดยไม่ตั้งหัวข้อและไม่จบด้วยคำถามชวนคุย)"
                 )
             elif has_valid_link_ctx:
                 user_request = (
@@ -1624,6 +1733,7 @@ async def on_message(message: discord.Message):
             )
         finally:
             await heavy_tracker.cleanup()
+        answer = defuse_ot_markers(answer, tool_ctx)
 
         use_reply = should_reply_to_message(
             user_request,
@@ -1641,10 +1751,9 @@ async def on_message(message: discord.Message):
             and CF_API_TOKEN
             and re.search(r"(รูป|ภาพ|วาด|เจน|สร้าง|image|picture|draw|art|photo)", clean_prompt, re.IGNORECASE)
         ):
-            await send_generated_image_to_channel(
-                message.channel, img_tag_match.group(1).strip(), reply_to=message
-            )
-            return
+            # Queue the image and keep the text, buttons, reactions and voice reply
+            tool_ctx.generated_images.append(img_tag_match.group(1).strip())
+            answer = AGENTIC_IMAGE_TAG_REGEX.sub("", answer, count=1).strip()
 
         action_view = None
         if tool_ctx.reminder_set_id:
@@ -1702,11 +1811,52 @@ async def sync_app_commands(ctx, scope: str = "guild"):
             synced = await bot.tree.sync()
             await ctx.send(f"❄️ ซิงค์ Global Commands เรียบร้อยแล้วค่ะ (`{len(synced)}` รายการ)")
     except Exception as e:
-        await ctx.send(f"ซิงค์คำสั่งติดขัดนิดหน่อยค่ะ (`{type(e).__name__}: {e}`)")
+        api_log(f"Command Sync failed -> {format_discord_http_error_brief(e)}")
+        await ctx.send(f"ซิงค์คำสั่งติดขัดนิดหน่อยค่ะ (`{type(e).__name__}`)")
+
+
+_voice_join_locks: dict[int, asyncio.Lock] = {}
+
+
+def _can_move_voice_bot(ctx) -> bool:
+    """Moving the bot needs room control, unless its current room has no humans."""
+    vc = ctx.guild.voice_client
+    if not vc or not vc.is_connected() or _can_control_voice_room(ctx):
+        return True
+    return not any(not m.bot for m in vc.channel.members)
 
 
 async def _connect_bot_to_voice_channel(ctx, target_channel, greet: bool = True):
     """Shared voice connection helper with DAVE E2EE + registered SilenceGatedVoiceSink."""
+    async with _voice_join_locks.setdefault(ctx.guild.id, asyncio.Lock()):
+        vc = ctx.guild.voice_client
+        if vc and vc.is_connected() and vc.channel == target_channel:
+            return vc
+        return await _connect_voice_locked(ctx, target_channel, greet)
+
+
+def _start_listening(guild, text_channel, vc, restarts_left: int = 3) -> None:
+    """Attaches a fresh voice sink; if the receive loop dies with an error, attaches a new one."""
+    sink = SilenceGatedVoiceSink(guild, text_channel, vc=vc)
+    register_voice_sink(guild.id, sink)
+    loop = asyncio.get_running_loop()
+
+    def _restart():
+        if vc.is_connected() and not vc.is_listening():
+            _start_listening(guild, text_channel, vc, restarts_left - 1)
+
+    def _after(error=None):
+        # Called from the receive thread; a normal stop_listening() passes no error
+        if error is None:
+            return
+        api_log(f"Voice receive stopped -> {type(error).__name__}: {str(error)[:160]}")
+        if restarts_left > 0:
+            loop.call_soon_threadsafe(loop.call_later, 2.0, _restart)
+
+    vc.listen(sink, after=_after)
+
+
+async def _connect_voice_locked(ctx, target_channel, greet: bool):
     from voice_engine import _KNOWN_VOICE_USER_IDS
     for m in target_channel.members:
         _KNOWN_VOICE_USER_IDS.add(int(m.id))
@@ -1741,9 +1891,7 @@ async def _connect_bot_to_voice_channel(ctx, target_channel, greet: bool = True)
     await asyncio.sleep(1.5)
 
     if HAS_VOICE_RECV and hasattr(vc, "listen"):
-        sink = SilenceGatedVoiceSink(ctx.guild, ctx.channel, vc=vc)
-        register_voice_sink(ctx.guild.id, sink)
-        vc.listen(sink)
+        _start_listening(ctx.guild, ctx.channel, vc)
 
     conn = getattr(vc, "_connection", None)
     dave_sess = getattr(conn, "dave_session", None)
@@ -1771,13 +1919,20 @@ async def join_voice(ctx):
         await ctx.send("ต้องเข้าไปอยู่ในห้องเสียงก่อนนะคะ ถึงจะเรียกฉันเข้าไปได้")
         return
     target_channel = ctx.author.voice.channel
+    vc = ctx.guild.voice_client
+    if vc and vc.is_connected() and vc.channel == target_channel:
+        await ctx.send("ฉันอยู่ในห้องเสียงนี้แล้วค่ะ")
+        return
+    if not _can_move_voice_bot(ctx):
+        await ctx.send("ตอนนี้ฉันอยู่อีกห้องที่มีคนใช้อยู่ค่ะ ต้องมีสิทธิ์จัดการห้องเสียงถึงจะย้ายฉันได้นะคะ")
+        return
     print(f"[Voice Join] Command invoked by {ctx.author} for channel '{target_channel.name}'", flush=True)
     try:
         await _connect_bot_to_voice_channel(ctx, target_channel, greet=True)
     except Exception as e:
         print(f"[Voice Join Error] {type(e).__name__}: {e}", flush=True)
         await ctx.send(
-            f"เข้าห้องเสียงไม่ได้ชั่วคราวค่ะ (`{type(e).__name__}: {e}`) "
+            "เข้าห้องเสียงไม่ได้ชั่วคราวค่ะ "
             "แต่ยังส่งไฟล์เสียงในแชทให้ฉันตอบกลับได้ตามปกตินะคะ"
         )
 
@@ -1797,6 +1952,9 @@ async def scribe_command(ctx, *, args: str = ""):
         if not is_voice_scribe_active(ctx.guild.id):
             await ctx.send("ตอนนี้ยังไม่ได้เปิดโหมดจดบันทึกในห้องเสียงค่ะ")
             return
+        if not _can_control_voice_room(ctx):
+            await ctx.send("ต้องอยู่ในห้องเสียงเดียวกับฉันหรือมีสิทธิ์จัดการห้องเสียงถึงจะสั่งหยุดจดประชุมได้นะคะ")
+            return
         await stop_voice_scribe_session(
             ctx.guild,
             fallback_text_channel=ctx.channel,
@@ -1813,8 +1971,12 @@ async def scribe_command(ctx, *, args: str = ""):
         try:
             await _connect_bot_to_voice_channel(ctx, ctx.author.voice.channel, greet=False)
         except Exception as e:
-            await ctx.send(f"เข้าห้องเสียงเพื่อเริ่มจดให้ไม่ได้ชั่วคราวค่ะ (`{type(e).__name__}: {e}`)")
+            api_log(f"Scribe voice join failed -> {type(e).__name__}: {str(e)[:160]}")
+            await ctx.send("เข้าห้องเสียงเพื่อเริ่มจดให้ไม่ได้ชั่วคราวค่ะ")
             return
+    elif not _can_control_voice_room(ctx):
+        await ctx.send("ต้องอยู่ในห้องเสียงเดียวกับฉันหรือมีสิทธิ์จัดการห้องเสียงถึงจะเริ่มจดประชุมได้นะคะ")
+        return
 
     await start_voice_scribe_session(
         ctx.guild,
@@ -1996,6 +2158,7 @@ async def ask_fast(ctx, *, prompt: str = ""):
             )
         finally:
             await heavy_tracker.cleanup()
+        answer = defuse_ot_markers(answer, tool_ctx)
 
         use_reply = should_reply_to_message(
             effective_prompt,
@@ -2059,6 +2222,7 @@ async def ask_code(ctx, *, prompt: str = "วิเคราะห์โค้�
             )
         finally:
             await heavy_tracker.cleanup()
+        answer = defuse_ot_markers(answer, tool_ctx)
 
         view = (
             CodeReviewActionView(ctx.author.id, ctx.channel.id, prompt, answer)
@@ -2093,7 +2257,7 @@ async def source_command(ctx, *, question: str = ""):
         user_q = question.strip() or (
             "ช่วยระบุที่มาของภาพและลิงก์นี้อย่างละเอียด: "
             "หากเป็นภาพวาด/อนิเมะ/มังงะ ให้บอกชื่อเรื่อง ชื่อตัวละคร ตอนที่/Chapter ชื่อผู้วาด และแนบลิงก์ที่มา (เช่น Pixiv/X/MyAnimeList) ถ้ามี "
-            "หากเป็นภาพถ่ายสิ่งของหรืออุปกรณ์ ให้ระบุยี่ห้อ รุ่น และรายละเอียดสำคัญของสิ่งนั้นค่ะ"
+            "หากเป็นภาพถ่ายสิ่งของหรืออุปกรณ์ ให้ระบุยี่ห้อ รุ่น และรายละเอียดสำคัญของสิ่งนั้น"
         )
         tool_ctx = ToolExecutionContext(
             channel_id=ctx.channel.id,
@@ -2120,6 +2284,7 @@ async def source_command(ctx, *, question: str = ""):
             )
         finally:
             await heavy_tracker.cleanup()
+        answer = defuse_ot_markers(answer, tool_ctx)
 
         view = (
             build_contextual_suggestion_view(
@@ -2226,9 +2391,10 @@ async def calc_exp(ctx, *, expr: str = ""):
         res_str = str(res)
         if len(res_str) > 1500:
             res_str = res_str[:1500] + "... (truncated)"
-        await ctx.send(f"ได้ `{res_str}` ค่ะ")
+        await ctx.send(defuse_ot_markers(f"ได้ `{res_str}` ค่ะ"))
     except Exception as e:
-        await ctx.send(f"คิดเลขไม่ได้ค่ะ (`{e}`)")
+        api_log(f"Calc failed -> {type(e).__name__}: {str(e)[:160]}")
+        await ctx.send(f"คิดเลขไม่ได้ค่ะ (`{type(e).__name__}`)")
 
 
 @bot.command(name="ot")

@@ -38,7 +38,7 @@ m = hf_hub_download('pythainlp/MakHamTTS', 'paradee_thai/paradee_thai_int8.onnx'
 c = hf_hub_download('pythainlp/MakHamTTS', 'paradee_thai/config.json'); \
 shutil.copy2(m, os.path.join(out, 'paradee_thai_int8.onnx')); \
 shutil.copy2(c, os.path.join(out, 'config.json')); \
-print('Baked MakHamTTS Paradee INT8 model successfully')" || true
+print('Baked MakHamTTS Paradee INT8 model successfully')" || echo "WARNING: Paradee model pre-bake failed; it will download on first use"
 
 COPY . .
 

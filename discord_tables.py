@@ -586,13 +586,12 @@ def format_markdown_tables_for_discord(text: str, max_width: int = 74) -> str:
         return text
 
     parts = _CODE_FENCE_SPLIT_REGEX.split(text)
-    if len(parts) == 1:
-        return _convert_tables_in_prose_segment(text, max_width=max_width)
-
     rebuilt: list[str] = []
     for idx, part in enumerate(parts):
         if idx % 2 == 1:
             rebuilt.append(part)
-        else:
-            rebuilt.append(_convert_tables_in_prose_segment(part, max_width=max_width))
+            continue
+        # An unclosed fence (truncated output): leave everything after it as written
+        prose, fence, tail = part.partition("```")
+        rebuilt.append(_convert_tables_in_prose_segment(prose, max_width=max_width) + fence + tail)
     return "".join(rebuilt)

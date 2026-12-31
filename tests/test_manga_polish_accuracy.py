@@ -1479,10 +1479,30 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
             )
         self.assertEqual(len(out_p7[1][0]), 3)
 
-        # 5) Thai `-ei -> -เย์` phonetic guidance present in Stage 1/2 prompts & `media_context.py`
+        # 5) Thai `-ei -> -เย์` phonetic guidance present in Stage 1/2 prompts & the multi-image OCR prompt
         import media_context as mc_mod
         self.assertIn("-เย์", mt._build_english_preservation_prompt_rule("Thai"))
-        self.assertIn("เรย์", open(mc_mod.__file__, encoding="utf-8").read())
+
+        prompts = []
+
+        async def _fake_triage(*args, **kwargs):
+            return {}
+
+        async def _fake_gemini_batch(encoded, batch_prompt, **kwargs):
+            prompts.append(batch_prompt)
+            return "ok"
+
+        with (
+            patch.object(mc_mod, "GEMINI_API_KEY", "k"),
+            patch.object(mc_mod, "_compress_image_for_vision_ocr_sync", return_value=("AAA", "image/jpeg", True)),
+            patch.object(mc_mod, "triage_image_with_decision_1", side_effect=_fake_triage),
+            patch.object(mc_mod, "_call_gemini_multi_image_batch", side_effect=_fake_gemini_batch),
+            patch.object(mc_mod, "get_google_model_cooldown", return_value=0.0),
+        ):
+            asyncio.run(mc_mod._extract_multi_images_single_vision_batch(
+                [(b"a", "p1.jpg", "https://x.com/1"), (b"b", "p2.jpg", "https://x.com/2")]
+            ))
+        self.assertIn("เรย์", prompts[0])
 
 
     def test_v17_42_codename_false_match_guard_spaced_furi_demonstrative_fix_dark_aura_and_ocr_budget(self):
@@ -1581,9 +1601,30 @@ class MangaPolishAccuracyAndFallbackTests(unittest.TestCase):
 
         # 5) `media_context.py` gives 12p MultiImageOCR adequate wall budget (`>=105s`) & 45s CF 6p sub-chunk timeout
         import media_context as mc_mod
-        mc_src = open(mc_mod.__file__, encoding="utf-8").read()
-        self.assertIn("max_wall_sec=110.0", mc_src)
-        self.assertIn("min(45.0, float(timeout_sec))", mc_src)
+        wall_budgets, sub_timeouts = [], []
+
+        async def _fake_gemini(payload, **kwargs):
+            wall_budgets.append(kwargs["max_wall_sec"])
+            return None
+
+        class _FakeSession:
+            def post(self, url, **kwargs):
+                sub_timeouts.append(kwargs["timeout"])
+                raise TimeoutError
+
+        imgs = [("AAA", "image/jpeg", f"p{i}.jpg") for i in range(12)]
+        with (
+            patch.object(mc_mod, "GEMINI_API_KEY", "k"),
+            patch.object(mc_mod, "CF_ACCOUNT_ID", "a"),
+            patch.object(mc_mod, "CF_API_TOKEN", "t"),
+            patch.object(mc_mod, "call_gemini_generate_content_self_healing", side_effect=_fake_gemini),
+            patch.object(mc_mod, "get_http_session", return_value=_FakeSession()),
+            patch.object(mc_mod.aiohttp, "ClientTimeout", side_effect=lambda total: total),
+        ):
+            asyncio.run(mc_mod._call_gemini_multi_image_batch(imgs, "prompt"))
+            asyncio.run(mc_mod._call_cf_multi_image_batch(imgs, "prompt", timeout_sec=60))
+        self.assertGreaterEqual(wall_budgets[0], 105.0)
+        self.assertEqual(sub_timeouts, [45.0, 45.0])
 
 
     def test_v17_43_katakana_bpe_glossary_guard_and_dark_halo_merged_recovery(self):

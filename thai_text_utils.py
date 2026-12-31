@@ -225,8 +225,15 @@ def split_thai_text_ratio(
             best_k = k
     if best_k is None:
         return None
-    p1 = "".join(words[:best_k]).strip()
-    p2 = "".join(words[best_k:]).strip()
+    # Cut the original string, so spaces between words survive
+    remaining = sum(len(re.sub(r"\s", "", w)) for w in words[:best_k])
+    cut = 0
+    while cut < len(s) and remaining > 0:
+        if not s[cut].isspace():
+            remaining -= 1
+        cut += 1
+    p1 = s[:cut].strip()
+    p2 = s[cut:].strip()
     if len(p1) >= 4 and len(p2) >= 4:
         return p1, p2
     return None
@@ -270,6 +277,8 @@ def split_thai_text_for_chunks(
                 cur = seg
                 continue
             sub_toks = tokenize_thai_words(seg, fallback_fn=fallback_fn, attach_punct=True)
+            # Without pythainlp a whole Thai run is one token, so slice anything over the cap
+            sub_toks = [t[i : i + cap] for t in sub_toks for i in range(0, len(t), cap)]
             for tok in sub_toks:
                 if cur and len(cur) + len(tok) > cap:
                     chunks.append(cur.strip())
