@@ -2225,8 +2225,10 @@ async def run_safe_web_search_async(query: str, max_results: int = 5, search_dom
         flags=re.IGNORECASE,
     )
     safe_q_attr = clean_q.replace('"', "'").replace("<", " ").replace(">", " ")
+    # The results stay; the mark only tells the button gate that the scorer found none of them on topic
+    low_mark = ' relevance="low"' if selected_items and all(i.get("off_topic") for i in selected_items) else ""
     output_block = (
-        f'<untrusted_web_search_results query="{safe_q_attr}" as_of_date="{current_date_iso}">\n'
+        f'<untrusted_web_search_results query="{safe_q_attr}" as_of_date="{current_date_iso}"{low_mark}>\n'
         f"[ข้อมูลหลักฐานจากการค้นหาเว็บ ณ วันที่ {current_date_iso} (ปี ค.ศ. {current_year_ce}): "
         f"จงใช้เฉพาะข้อเท็จจริงที่มีอยู่ในข้อมูลนี้เท่านั้น ห้ามแต่งชื่ออาวุธ ชื่อคลาส ชื่อบริษัท หรือเนื้อเรื่องที่ไม่มีในข้อมูลนี้ขึ้นมาเองเด็ดขาด! "
         f"ตรวจสอบวันที่ของแหล่งข้อมูลเทียบกับวันที่ปัจจุบัน ({current_date_iso}) เสมอ หากผู้ใช้ถามหาอัปเดตหรือกิจกรรมในช่วงเวลาปัจจุบันแต่ผลค้นหามีเฉพาะข้อมูลเก่า ให้ระบุวันที่จริงของข้อมูลที่พบและบอกอย่างตรงไปตรงมาว่ายังไม่พบข้อมูลอัปเดตของช่วงเวลาดังกล่าว]\n"

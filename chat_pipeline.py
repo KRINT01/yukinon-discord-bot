@@ -1678,9 +1678,11 @@ async def query_ai_chat(
         channel_memory[channel_id].append({"role": "user", "content": f"{speaker_tag} {raw_user_query[:1800]}"})
         channel_memory[channel_id].append({"role": "assistant", "content": answer[:3000]})
 
-    # Callers pass the same plan to the button gate: an empty search gets no follow-up buttons
-    searched_empty = 'status="no_results"' in working_prompt or bool(tool_ctx and tool_ctx.search_no_results)
-    found = bool(_SEARCH_EVIDENCE_REGEX.search(working_prompt)) or bool(tool_ctx and tool_ctx.search_found)
+    # Callers pass the same plan to the button gate: an empty or off-topic search gets no follow-up buttons
+    tags = re.findall(r"<untrusted_web_search_results\s+query=[^>]*>", working_prompt)
+    misses = [t for t in tags if 'status="no_results"' in t or 'relevance="low"' in t]
+    searched_empty = bool(misses) or bool(tool_ctx and tool_ctx.search_no_results)
+    found = len(tags) > len(misses) or bool(tool_ctx and tool_ctx.search_found)
     if isinstance(decision_plan, dict) and searched_empty and not found:
         decision_plan["search_no_results"] = True
     return answer, did_search

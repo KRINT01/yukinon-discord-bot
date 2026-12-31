@@ -474,7 +474,8 @@ async def execute_tool_call(
             res = await run_safe_web_search_async(query, max_results=max_res)
             if res:
                 ctx.did_search = True
-            if res and 'status="no_results"' not in res:
+            opening_tag = (res or "").split(">", 1)[0]
+            if res and 'status="no_results"' not in opening_tag and 'relevance="low"' not in opening_tag:
                 ctx.search_found = True
             else:
                 ctx.search_no_results = True

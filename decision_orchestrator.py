@@ -1354,6 +1354,9 @@ async def filter_search_snippets_with_decision_1(
             # Safety fallback: never return empty when search returned raw hits — keep top 2 by effective score
             scored_rows.sort(key=lambda x: (-x[0], x[3]))
             kept = [row[4] for row in scored_rows[: min(2, max_keep)]]
+            # Not even loosely related (1.0): the reply built on these gets no follow-up buttons
+            if max(row[1] for row in scored_rows) < 1.0:
+                kept = [dict(item, off_topic=True) for item in kept]
             state.record_search_filter_stats(len(kept), max(0, len(candidates) - len(kept)))
             api_log(
                 f"SearchFilter -> fallback kept {len(kept)}/{len(candidates)} snippets "
