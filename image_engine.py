@@ -302,7 +302,33 @@ async def send_chunked_response(
 # ==============================================================================
 # CLOUDFLARE WORKERS AI IMAGE GENERATION (100% FREE NEURONS TIER)
 # ==============================================================================
-def _clean_conversational_image_prefix(raw_text: str) -> str:
+_PICTURE_COUNT = r"([0-9๐-๙]+|หนึ่ง|สอง|สาม|สี่|ห้า|หก|เจ็ด|แปด|เก้า|สิบ|หลาย)"
+_EN_COUNT = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|several)"
+# How many PICTURES were asked for. Counts of the subject (แมว 3 ตัว) use other counting words and stay.
+# shortcut: only a count at the start or end of the request is read; one in mid-sentence stays in the prompt
+_PICTURE_COUNT_REGEXES = (
+    re.compile(
+        rf"(?:\s*(?:ให้|มา|ขอ|เอา|สัก|อีก|จำนวน))*\s*{_PICTURE_COUNT}\s*(?:รูป|ภาพ)"
+        rf"(?=\s*(?:ให้|หน่อย|ดู|ที|นะ|คะ|ครับ|ค่ะ|ด้วย|เลย|$|[,.!?]))"
+    ),
+    re.compile(rf"^(?:ให้\s*)?{_PICTURE_COUNT}\s*(?:รูป|ภาพ)(?=\s|ของ)\s*(?:ของ)?"),
+    re.compile(rf"^{_EN_COUNT}\s+(?:pictures|images|drawings)\s+of\s+", re.IGNORECASE),
+    re.compile(rf",?\s*\b{_EN_COUNT}\s+(?:pictures|images|drawings)(?:\s+please)?\s*$", re.IGNORECASE),
+)
+_SEVERAL_PICTURES_NOTE = "-# ฉันวาดได้ทีละรูปนะคะ"
+
+
+def _strip_picture_count(text: str) -> tuple[str, bool]:
+    """Returns the text without the number of pictures, and whether more than one was asked for."""
+    several = False
+    for regex in _PICTURE_COUNT_REGEXES:
+        for match in regex.finditer(text):
+            several = several or match.group(1).lower() not in ("1", "๑", "หนึ่ง", "one")
+        text = regex.sub("", text).strip()
+    return text, several
+
+
+def _split_image_request(raw_text: str) -> tuple[str, bool]:
     cleaned = raw_text.strip()
     cleaned = re.sub(
         r"^(?:ยูกิโนะ|ยูกิน่อน|บอท)?\s*(?:ช่วย|ลอง|ช่วยลอง|อยากให้|ไหนลอง)?\s*"
@@ -318,7 +344,13 @@ def _clean_conversational_image_prefix(raw_text: str) -> str:
         "",
         cleaned,
     ).strip()
-    return cleaned or raw_text.strip()
+    subject, several = _strip_picture_count(cleaned)
+    # A bare count ('วาดรูป 3 รูป') names no subject at all
+    return subject or ("ภาพสวยๆ" if cleaned else raw_text.strip()), several
+
+
+def _clean_conversational_image_prefix(raw_text: str) -> str:
+    return _split_image_request(raw_text)[0]
 
 
 async def translate_prompt_to_english_for_flux(raw_prompt: str, is_anime_style: bool = False) -> str:
@@ -518,6 +550,8 @@ async def send_generated_image_to_channel(
             en_prompt_tag,
             speaker_user=speaker_user or getattr(reply_to, "author", None),
         )
+        if _split_image_request(prompt_text)[1]:
+            caption = f"{caption}\n{_SEVERAL_PICTURES_NOTE}"
         await _send_or_reply(
             channel,
             reply_to,
