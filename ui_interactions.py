@@ -481,7 +481,9 @@ def should_attach_interactive_view(
     if not valid_ctx and not use_coder and (
         _SUBJECT_NOT_FOUND_REGEX.search(answer[:1200]) or re.search(r"ไม่พบ(?!ปัญหา|ข้อผิดพลาด)", answer[:300])
         # Only a short reply that opens this way is a miss; a long one has other content
-        or (len(answer) < 600 and re.search(r"ผลการค้นหา\S{0,20}ไม่ปรากฏข้อมูล", answer[:120]))
+        or (len(answer) < 600 and "แต่" not in answer and re.search(
+            r"ผลการค้นหา\S{0,20}ไม่ปรากฏข้อมูล|ข้อมูล[^\n]{0,60}?ยังไม่มีบันทึกไว้ในแหล่งข้อมูล", answer[:160]
+        ))
     ):
         return False
     if extracted_ctx and extracted_ctx.strip() and not valid_ctx and not did_search:
