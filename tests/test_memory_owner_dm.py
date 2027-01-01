@@ -53,6 +53,31 @@ class MemoryNoticeTests(unittest.TestCase):
             self.assertEqual(ctx.memory_updated_uid, "" if action == "view" else "5")
         user.send.assert_not_awaited()
 
+    def test_owner_card_stays_away_from_the_model_outside_a_dm(self):
+        def call(action, value, guild):
+            ctx = tools.ToolExecutionContext(speaker_user=_user(99), message=SimpleNamespace(guild=guild), guild=guild)
+            args = {"action": action, "value": value}
+            return asyncio.run(tools.execute_tool_call("manage_user_memory", args, ctx)), ctx
+
+        profile = {"pinned_facts": ["SECRET tea", "SECRET coffee"], "custom_notes": ["SECRET note"]}
+        server = SimpleNamespace(id=1)
+        with patch.dict(user_memory.user_profiles, {OWNER: profile}), \
+                patch.object(user_memory, "update_user_memory_fields", AsyncMock()):
+            for action, value, outcome in (
+                ("pin_fact", "likes espresso", "Pinned permanent fact"),
+                ("delete_fact", "tea", "Updated pinned facts"),
+                ("delete_note", "1", "Updated rolling notes"),
+                ("delete_fact", "zzz", "No entry matches"),
+                ("delete_fact", "ec", "too short and matches several"),
+                ("delete_fact", "", "Nothing was changed"),
+            ):
+                out, ctx = call(action, value, server)
+                self.assertNotIn("SECRET", out, (action, value))
+                self.assertIn(outcome, out, (action, value))
+            self.assertEqual(ctx.memory_updated_uid, "")
+            # A direct message is unchanged
+            self.assertIn("SECRET", call("delete_fact", "tea", None)[0])
+
     def test_voice_gives_a_non_owner_no_dm(self):
         user = _user()
         with patch.object(voice_engine, "speak_in_voice_channel", AsyncMock()), \

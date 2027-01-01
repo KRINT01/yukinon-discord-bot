@@ -60,14 +60,19 @@ def _untrusted_page(url: str, text: str) -> str:
     return head + body[: max(0, MAX_TOOL_OUTPUT_CHARS - len(head) - len(closing))] + closing
 
 
+def _is_direct_message(ctx: "ToolExecutionContext") -> bool:
+    """True only when this turn is known to be a direct message."""
+    msg_or_channel = ctx.message or ctx.channel
+    return msg_or_channel is not None and getattr(msg_or_channel, "guild", None) is None and ctx.guild is None
+
+
 async def _deliver_memory_card(ctx: "ToolExecutionContext", card: str) -> str:
     """A memory card is private: only the owner gets it, by DM unless this turn is already one."""
     from persona import is_owner_user
 
     if not is_owner_user(ctx.speaker_user):
         return "[Memory Notice: The memory card is not shown here. Tell the user to use /memory in the server. Do not list memory here.]"
-    msg_or_channel = ctx.message or ctx.channel
-    if msg_or_channel is not None and getattr(msg_or_channel, "guild", None) is None and ctx.guild is None:
+    if _is_direct_message(ctx):
         return card[:MAX_TOOL_OUTPUT_CHARS]
     try:
         for start in range(0, len(card), 1900):
@@ -604,6 +609,13 @@ async def execute_tool_call(
                 ctx.memory_updated_uid = target_uid
                 if not is_owner_user(ctx.speaker_user):
                     res_text = "[Memory Notice: Done. Do not repeat or list memory here. Tell the user to check it with /memory in the server.]"
+                elif not _is_direct_message(ctx):
+                    # The owner's card stays away from the model too, which could post it; the outcome line is kept
+                    outcome = res_text.split("🧠", 1)[0].strip()
+                    if not outcome:
+                        ctx.memory_updated_uid = ""
+                        outcome = "[Memory Notice: Nothing was changed.]"
+                    res_text = outcome + "\n[Memory Notice: Say whether it worked. Do not list memory here.]"
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> manage_user_memory({action}, '{value[:35]}') ({time.monotonic() - t0:.2f}s)")
             return res_text[:MAX_TOOL_OUTPUT_CHARS]
