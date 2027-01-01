@@ -98,7 +98,8 @@ class MemoryPrivacyTests(unittest.TestCase):
         channel, dm = SimpleNamespace(id=1, send=AsyncMock()), SimpleNamespace(id=2, send=AsyncMock())
         user = MagicMock(id=5)
         user.create_dm = AsyncMock(return_value=dm)
-        with patch.object(voice_engine, "speak_in_voice_channel", AsyncMock()) as speak:
+        with patch.object(voice_engine, "speak_in_voice_channel", AsyncMock()) as speak, \
+                patch("persona.OWNER_USER_ID", "5"):
             notice = asyncio.run(voice_engine._deliver_memory_reply(
                 _guild(), channel, user, "A", "secret memory card"))
         self.assertIn("secret memory card", _sent_text(dm))

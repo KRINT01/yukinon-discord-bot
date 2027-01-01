@@ -60,6 +60,7 @@ from user_memory import (
     ensure_user_profile_exists,
     update_user_memory_fields,
     format_user_memory_card,
+    memory_notice_without_card,
     process_memory_request,
     process_ot_request,
     build_monthly_ot_summary_markdown,
@@ -1794,6 +1795,11 @@ def build_contextual_suggestion_view(
 # ==============================================================================
 # 3. INTERACTIVE PERSISTENT USER MEMORY MODAL & ACTION BUTTONS (5-Field Structured)
 # ==============================================================================
+def _withholds_memory_card(interaction: discord.Interaction) -> bool:
+    """Outside a server a reply cannot be hidden, and only the owner may get a memory card by DM."""
+    return interaction.guild is None and not is_owner_user(interaction.user)
+
+
 class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำถาวร (User Memory)"):
     # All modal TextInput labels strictly <= 45 chars (Discord Form Body limit!)
     display_name_input = discord.ui.TextInput(
@@ -1878,6 +1884,9 @@ class MemoryEditModal(discord.ui.Modal, title="แก้ไขความจำ
             self.target_uid,
             header_title="บันทึกการแก้ไขความจำถาวร (#yukinon-memory) เรียบร้อยแล้วค่ะ",
         )
+        if _withholds_memory_card(interaction):
+            await interaction.followup.send(memory_notice_without_card(card_text))
+            return
         view = MemoryActionView(requester_id=interaction.user.id, target_uid=self.target_uid)
         await _send_interaction_with_auto_view(
             interaction,
@@ -1912,6 +1921,10 @@ class MemoryActionView(AutoDisappearingView):
 
     @discord.ui.button(label="แก้ไขความจำ (Edit)", style=discord.ButtonStyle.primary, emoji="✏️")
     async def btn_edit_memory(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if _withholds_memory_card(interaction):
+            # The edit form is pre-filled with the stored memory
+            await interaction.response.send_message(memory_notice_without_card(""))
+            return
         await interaction.response.send_modal(MemoryEditModal(target_uid=self.target_uid))
 
     @discord.ui.button(label="ล้างเรื่องล่าสุด", style=discord.ButtonStyle.secondary, emoji="🧹")
@@ -1925,6 +1938,9 @@ class MemoryActionView(AutoDisappearingView):
 
     async def _send_card_privately(self, interaction: discord.Interaction, card_text: str) -> None:
         """Edits in place only where the message is already private; a public answer is never replaced."""
+        if _withholds_memory_card(interaction):
+            await interaction.followup.send(memory_notice_without_card(card_text))
+            return
         if interaction.guild is None or interaction.message.flags.ephemeral:
             await _safe_edit_or_followup_after_defer(
                 interaction, card_text, self, ephemeral=(interaction.guild is not None)
@@ -2206,6 +2222,9 @@ def register_app_commands(bot: commands.Bot):
 
         # Modals MUST be sent as the immediate initial response (never deferred beforehand)
         if action == "edit_modal":
+            if _withholds_memory_card(interaction):
+                await interaction.response.send_message(memory_notice_without_card(""))
+                return
             await interaction.response.send_modal(MemoryEditModal(target_uid=target_uid))
             return
 
@@ -2231,6 +2250,9 @@ def register_app_commands(bot: commands.Bot):
             cmd_str = f"{mention_prefix}ดูความจำ"
 
         reply, resolved_uid = await process_memory_request(_ProxyMemMsg(), cmd_str)
+        if _withholds_memory_card(interaction):
+            await interaction.followup.send(memory_notice_without_card(reply))
+            return
         view = MemoryActionView(requester_id=interaction.user.id, target_uid=resolved_uid)
         await _send_interaction_with_auto_view(
             interaction,

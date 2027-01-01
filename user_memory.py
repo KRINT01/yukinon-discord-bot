@@ -1943,6 +1943,20 @@ def format_user_memory_card(target_uid: str, header_title: str = "ข้อม�
     )
 
 
+_MEMORY_USE_SLASH_TH = "ดูความจำได้ด้วยคำสั่ง /memory ในเซิร์ฟเวอร์นะคะ (เห็นเฉพาะคุณค่ะ)"
+
+
+def memory_notice_without_card(reply_text: str) -> str:
+    """Only the owner gets memory cards: keeps the outcome of a memory reply and drops the stored content."""
+    first = (reply_text or "").split("\n", 1)[0]
+    header = re.match(r"^🧠 \*\*\[(.+)\]\*\*$", first)
+    if header:
+        outcome = "" if header.group(1) == "ข้อมูลความจำ (User Memory)" else header.group(1)
+    else:
+        outcome = reply_text if reply_text == _PINNED_FULL_REPLY_TH else ""
+    return f"{outcome}\n{_MEMORY_USE_SLASH_TH}".strip()
+
+
 def _remove_matching(items: list[str], token: str) -> list[str] | None:
     """Substring delete. Returns None when a very short token would wipe several entries."""
     low = token.lower()

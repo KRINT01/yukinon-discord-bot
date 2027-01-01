@@ -133,7 +133,8 @@ class ToolFixes(unittest.TestCase):
                 sent.append(text)
 
         ctx = tools.ToolExecutionContext(speaker_user=User())
-        out = asyncio.run(tools._deliver_memory_card(ctx, "SECRET CARD"))
+        with patch("persona.OWNER_USER_ID", "5"):
+            out = asyncio.run(tools._deliver_memory_card(ctx, "SECRET CARD"))
         self.assertNotIn("SECRET", out)
         self.assertEqual(sent, ["SECRET CARD"])
 

@@ -106,6 +106,7 @@ from user_memory import (
     process_ot_request,
     is_memory_command_text,
     process_memory_request,
+    memory_notice_without_card,
     build_monthly_ot_summary_markdown,
     _parse_stored_ot_date,
     user_profiles,
@@ -746,6 +747,9 @@ async def _send_reminder_reply(channel, reply_to, author_id: int, reply_text: st
 
 async def _send_memory_response(channel, reply_to, author, reply_text: str, target_uid: str):
     """Delivers memory cards privately via DM when invoked from a guild channel (never leaks publicly)."""
+    if not is_owner_user(author):
+        await _send_or_reply(channel, reply_to, content=memory_notice_without_card(reply_text))
+        return
     mem_view = MemoryActionView(requester_id=author.id, target_uid=target_uid)
     if getattr(reply_to, "guild", None) is None:
         await _send_response_with_interactive_view(channel, reply_text, mem_view, reply_to=reply_to)
@@ -1757,7 +1761,13 @@ async def on_message(message: discord.Message):
         elif tool_ctx.ot_reply_meta and not is_failure_or_refusal_reply(answer):
             rec_d, rec_s, rec_det = tool_ctx.ot_reply_meta
             action_view = OTActionView(message.author.id, rec_d, rec_s, rec_det)
-        elif tool_ctx.memory_updated_uid and not is_failure_or_refusal_reply(answer) and not tool_ctx.did_search and not use_coder:
+        elif (
+            tool_ctx.memory_updated_uid
+            and (message.guild or is_owner_user(message.author))
+            and not is_failure_or_refusal_reply(answer)
+            and not tool_ctx.did_search
+            and not use_coder
+        ):
             action_view = MemoryActionView(requester_id=message.author.id, target_uid=tool_ctx.memory_updated_uid)
         elif should_attach_interactive_view(
             user_request,

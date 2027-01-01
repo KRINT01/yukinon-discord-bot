@@ -1521,7 +1521,14 @@ async def _post_voice_text(channel, text: str) -> None:
 
 
 async def _deliver_memory_reply(guild, text_channel, speaker_user, speaker_name: str, mem_reply: str) -> str:
-    """Sends a memory card by DM only; returns the short line that is safe to post and speak."""
+    """Sends the owner's memory card by DM; returns the short line that is safe to post and speak."""
+    if not is_owner_user(speaker_user):
+        from user_memory import memory_notice_without_card
+
+        notice = memory_notice_without_card(mem_reply)
+        await _post_voice_text(text_channel, f"**[🎙 `{speaker_name}`]:** {notice}")
+        await speak_in_voice_channel(guild, notice, fallback_channel=text_channel, speaker_user=speaker_user)
+        return notice
     try:
         from image_engine import send_chunked_response
 

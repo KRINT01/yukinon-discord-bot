@@ -240,6 +240,14 @@ def _describe_side_effects(target_language: str, tool_ctx) -> str:
         }[lang])
     if tool_ctx.memory_updated_uid:
         lines.append({"th": "บันทึกความจำให้แล้วค่ะ", "en": "Your memory is updated.", "ja": "記憶は更新したわ。"}[lang])
+        from persona import is_owner_user
+
+        if not is_owner_user(tool_ctx.speaker_user):
+            lines.append({
+                "th": "ดูได้ด้วยคำสั่ง /memory ในเซิร์ฟเวอร์ค่ะ",
+                "en": "Use /memory in the server to see it.",
+                "ja": "サーバーで /memory を使うと確認できるわ。",
+            }[lang])
     if tool_ctx.generated_images:
         lines.append({"th": "กำลังวาดรูปให้อยู่ค่ะ", "en": "I'm drawing your image now.", "ja": "今、絵を描いているわ。"}[lang])
     if not lines:

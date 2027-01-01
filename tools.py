@@ -61,7 +61,11 @@ def _untrusted_page(url: str, text: str) -> str:
 
 
 async def _deliver_memory_card(ctx: "ToolExecutionContext", card: str) -> str:
-    """A memory card is private: unless this turn is a known direct message, send it by DM."""
+    """A memory card is private: only the owner gets it, by DM unless this turn is already one."""
+    from persona import is_owner_user
+
+    if not is_owner_user(ctx.speaker_user):
+        return "[Memory Notice: The memory card is not shown here. Tell the user to use /memory in the server. Do not list memory here.]"
     msg_or_channel = ctx.message or ctx.channel
     if msg_or_channel is not None and getattr(msg_or_channel, "guild", None) is None and ctx.guild is None:
         return card[:MAX_TOOL_OUTPUT_CHARS]
@@ -591,10 +595,15 @@ async def execute_tool_call(
             from user_memory import apply_tool_memory_action
 
             res_text, target_uid = await apply_tool_memory_action(ctx.speaker_user, action, value)
-            if action == "view" and target_uid:
+            from persona import is_owner_user
+
+            # For others, a result that starts with the card changed nothing
+            if target_uid and (action == "view" or (not is_owner_user(ctx.speaker_user) and res_text.startswith("🧠"))):
                 res_text = await _deliver_memory_card(ctx, res_text)
             elif target_uid:
                 ctx.memory_updated_uid = target_uid
+                if not is_owner_user(ctx.speaker_user):
+                    res_text = "[Memory Notice: Done. Do not repeat or list memory here. Tell the user to check it with /memory in the server.]"
             ctx.tools_used.append(t_name)
             api_log(f"ToolExec -> manage_user_memory({action}, '{value[:35]}') ({time.monotonic() - t0:.2f}s)")
             return res_text[:MAX_TOOL_OUTPUT_CHARS]
