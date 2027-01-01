@@ -859,6 +859,9 @@ class CodeReviewActionView(AutoDisappearingView):
         self.channel_id = channel_id
         self.original_prompt = original_prompt[:2500]
         self.original_answer = original_answer[:3500]
+        # Taken from the whole reply, so code that is long or follows long prose is not cut off
+        # shortcut: capped at 30k characters, enough for any reply seen; raise it if code arrives cut
+        self.answer_code = "\n\n".join(re.findall(r"```[\s\S]*?(?:```|\Z)", original_answer))[:30000]
 
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
         if interaction.user.id != self.author_id and not is_owner_user(interaction.user):
@@ -889,10 +892,11 @@ class CodeReviewActionView(AutoDisappearingView):
             context += f"\n### [ไฟล์โค้ด/Log ที่แนบไว้ในห้องแชท]:\n{cached_files[-35000:]}"
         if context_first:
             # The live model answered "no code given" when the request said "above" and the code came after it
-            composed = (
-                f"{context}\n\n{followup_instruction}\n"
-                "The code to work on is above, in this same message. Work on it and do not ask for it."
-            )
+            if self.answer_code:
+                context += f"\n### [โค้ดทั้งหมดจากคำตอบ]:\n{self.answer_code}\n"
+            composed = f"{context}\n\n{followup_instruction}"
+            if self.answer_code or cached_files:
+                composed += "\nThe code to work on is above, in this same message. Work on it and do not ask for it."
         else:
             composed = f"{followup_instruction}\n\n{context}"
 
