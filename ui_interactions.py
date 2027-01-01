@@ -868,20 +868,33 @@ class CodeReviewActionView(AutoDisappearingView):
             return False
         return True
 
-    async def _run_followup(self, interaction: discord.Interaction, followup_instruction: str):
-        await self._run_exclusive(interaction, lambda: self._do_followup(interaction, followup_instruction))
+    async def _run_followup(
+        self, interaction: discord.Interaction, followup_instruction: str, context_first: bool = False
+    ):
+        await self._run_exclusive(
+            interaction, lambda: self._do_followup(interaction, followup_instruction, context_first)
+        )
 
-    async def _do_followup(self, interaction: discord.Interaction, followup_instruction: str):
+    async def _do_followup(
+        self, interaction: discord.Interaction, followup_instruction: str, context_first: bool = False
+    ):
         await interaction.response.defer(thinking=True)
         cached_files = get_cached_channel_attachments(self.channel_id, max_total_chars=45000, code_only=True)
-        composed = (
-            f"{followup_instruction}\n\n"
+        context = (
             f"### [บริบทคำถามและการวิเคราะห์ก่อนหน้า]:\n"
             f"คำถามเดิม: {self.original_prompt}\n"
             f"คำตอบที่วิเคราะห์ไว้: {self.original_answer[:2500]}\n"
         )
         if cached_files:
-            composed += f"\n### [ไฟล์โค้ด/Log ที่แนบไว้ในห้องแชท]:\n{cached_files[-35000:]}"
+            context += f"\n### [ไฟล์โค้ด/Log ที่แนบไว้ในห้องแชท]:\n{cached_files[-35000:]}"
+        if context_first:
+            # The live model answered "no code given" when the request said "above" and the code came after it
+            composed = (
+                f"{context}\n\n{followup_instruction}\n"
+                "The code to work on is above, in this same message. Work on it and do not ask for it."
+            )
+        else:
+            composed = f"{followup_instruction}\n\n{context}"
 
         tool_ctx = ToolExecutionContext(
             channel_id=self.channel_id,
@@ -945,6 +958,7 @@ class CodeReviewActionView(AutoDisappearingView):
             "ช่วย **ปรับปรุงประสิทธิภาพและโครงสร้าง (Optimize)** ของโค้ด คิวรี SQL หรือคอนฟิกข้างต้น:\n"
             "- วิเคราะห์จุดคอขวด (เช่น Oracle SQL Execution Plan, Missing Foreign Key/Composite Index, Implicit Type Conversion, JPA/Hibernate N+1, ลูปซ้ำซ้อน, Blocking Async I/O, React Re-render หรือ Resource Limits)\n"
             "- มอบโค้ด/SQL/คอนฟิกที่ Refactor และ Optimize แล้วให้พร้อมนำไปใช้งานจริง โดยระบุชื่อไฟล์ไว้ในบรรทัดแรกของบล็อกโค้ดด้วย",
+            context_first=True,
         )
 
 
