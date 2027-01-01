@@ -797,6 +797,8 @@ def handle_debug_command_args(raw_args: str, channel_id: int | None) -> tuple[st
         tid, text_out = format_channel_trace(channel_id, index_from_last=idx, verbose=verbose_flag)
         if not text_out:
             return "ยังไม่มีบันทึก trace ในห้องแชทนี้เลยค่ะ ลองส่งข้อความให้ฉันตอบสักรอบก่อนนะคะ", None, ""
+        # A fence inside a preview would close the block early; zero-width spaces break it up
+        text_out = text_out.replace("```", "`\u200b`\u200b`")
         if len(text_out) <= 1850:
             return f"```text\n{text_out}\n```", None, ""
         return (
